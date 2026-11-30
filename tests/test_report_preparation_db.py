@@ -116,6 +116,11 @@ def test_projection_crosses_unicode_source_frames_and_preserves_xlsx_prefix(tmp_
                 await conn.execute('UPDATE vehicles SET name=%s WHERE account_id=%s',(large_name,account_id(conn)))
                 await conn.execute('UPDATE trips SET notes=%s,purpose=%s WHERE account_id=%s',('車' * 32767 + '\x01beyond old XLSX prefix','\u2003' * 40000,account_id(conn)))
                 await conn.execute('UPDATE account_settings SET display_tz=%s WHERE account_id=%s',(str(TZ),account_id(conn)))
+                # Fully-business fuel stays out of the standard total, so both
+                # paths must carry each expense's category.
+                await conn.execute("INSERT INTO expenses(account_id,vehicle_id,incurred_on,category,amount,treatment) "
+                    "SELECT DISTINCT account_id,vehicle_id,'2026-06-20'::date,'fuel'::expense_category,30,'fully_business'::expense_treatment "
+                    "FROM trips WHERE account_id=%s AND vehicle_id IS NOT NULL",(account_id(conn),))
             start,end = date(2026,1,1),date(2026,12,31)
             async with pool.connection() as conn:
                 rows = await _full_rows(conn,start,end)

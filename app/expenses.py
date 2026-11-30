@@ -8,13 +8,16 @@ a filing method.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 
 from app.rates import YearRate, deduction
 
 CENT = Decimal("0.01")
+# The nearer of two readings around a boundary must be this close to it.
+ANCHOR_WINDOW = timedelta(days=31)
+STANDARD_EXTRA_CATEGORIES = ("parking", "tolls")
 
 EXPENSE_CATEGORIES = (
     "fuel", "maintenance_repairs", "tires", "insurance",
@@ -103,6 +106,11 @@ class ExpenseComparison:
     actual_total: Decimal | None
     difference: Decimal | None
     larger_estimate: str | None
+    # Fully-business parking and tolls, which the standard method adds.
+    standard_extras: Decimal = Decimal("0.00")
+    # An Odometer-backed share whose span was estimated or anchored at a
+    # first or last reading inside the year.
+    interpolated: bool = False
 
 
 @dataclass(frozen=True)
@@ -148,6 +156,18 @@ def comparison_caveat_lines(lines: list[ExpenseComparison]) -> list[str]:
         caveats.append(
             "Provisional comparisons use GPS-detected total miles; missed driving can make the business-use percentage and actual-method estimate too high."
         )
+    if any(line.interpolated for line in lines):
+        caveats.append(
+            "An Odometer-backed share estimates the reading at January 1 from the readings around it, or starts or ends at a vehicle's first or last reading when it was not driven before or after."
+        )
+    other_fully = sum(
+        (line.fully_business_expenses - line.standard_extras for line in lines),
+        Decimal("0"),
+    )
+    if other_fully > 0:
+        caveats.append(
+            f"Fully-business expenses other than parking and tolls (${other_fully:,.2f}) count toward the actual-method total only; the standard mileage rate already covers them."
+        )
     if any(line.invalid_odometer for line in lines):
         caveats.append(
             "An inconsistent full-year odometer span (one or more readings did not increase, or the span was smaller than recorded business miles) was ignored and the comparison fell back to GPS-detected miles."
@@ -157,6 +177,94 @@ def comparison_caveat_lines(lines: list[ExpenseComparison]) -> list[str]:
             "A comparison is unavailable when total vehicle miles are zero; fully-business expenses remain listed separately."
         )
     return caveats
+
+
+def _microseconds(value: timedelta) -> int:
+    return value // timedelta(microseconds=1)
+
+
+def _utc(value: datetime) -> datetime:
+    # Same-tzinfo subtraction is wall-clock arithmetic; elapsed time is not.
+    return value.astimezone(timezone.utc)
+
+
+def _interpolate(boundary: datetime, before: dict, after: dict) -> Decimal | None:
+    boundary, start, end = _utc(boundary), _utc(before["recorded_at"]), _utc(after["recorded_at"])
+    if min(boundary - start, end - boundary) > ANCHOR_WINDOW:
+        return None
+    low, high = _decimal(before["odometer_m"]), _decimal(after["odometer_m"])
+    fraction = Decimal(_microseconds(boundary - start)) / Decimal(_microseconds(end - start))
+    return low + (high - low) * fraction
+
+
+@dataclass(frozen=True)
+class OdometerSpan:
+    start_m: Decimal
+    end_m: Decimal
+    # Readings bounding the rollback check, inclusive.
+    first_used: dict
+    last_used: dict
+    interpolated: bool
+
+
+def odometer_span(
+    year_start: datetime,
+    next_year_start: datetime,
+    start_before: dict | None,
+    start_after: dict | None,
+    end_before: dict | None,
+    end_after: dict | None,
+    first_trip: datetime | None,
+    last_trip: datetime | None,
+) -> OdometerSpan | None:
+    """Anchor a vehicle's odometer at both year boundaries, or return None.
+
+    start_before is the last reading at or before the year start and
+    start_after the first after it; end_before is the last reading before
+    the next year start and end_after the first at or after it. first_trip
+    and last_trip are the vehicle's earliest and latest counted trip starts
+    in the year.
+    """
+    interpolated = False
+    if start_before is not None and start_before["recorded_at"] == year_start:
+        start_m, first_used = _decimal(start_before["odometer_m"]), start_before
+    elif start_before is not None:
+        if start_after is None:
+            return None
+        start_m = _interpolate(year_start, start_before, start_after)
+        if start_m is None:
+            return None
+        first_used, interpolated = start_before, True
+    elif (
+        start_after is not None
+        and start_after["recorded_at"] < next_year_start
+        and (first_trip is None or first_trip >= start_after["recorded_at"])
+    ):
+        start_m, first_used, interpolated = _decimal(start_after["odometer_m"]), start_after, True
+    else:
+        return None
+
+    if end_after is not None and end_after["recorded_at"] == next_year_start:
+        end_m, last_used = _decimal(end_after["odometer_m"]), end_after
+    elif end_after is not None:
+        if end_before is None:
+            return None
+        end_m = _interpolate(next_year_start, end_before, end_after)
+        if end_m is None:
+            return None
+        last_used, interpolated = end_after, True
+    elif (
+        end_before is not None
+        and end_before["recorded_at"] >= year_start
+        and (last_trip is None or last_trip <= end_before["recorded_at"])
+    ):
+        end_m, last_used, interpolated = _decimal(end_before["odometer_m"]), end_before, True
+    else:
+        return None
+    if first_used is last_used:
+        # One reading at both boundaries measures no span.
+        return None
+    return OdometerSpan(start_m, end_m, first_used, last_used, interpolated)
 
 
 def build_expense_report(
@@ -180,6 +288,7 @@ def build_expense_report(
     business_m: dict[int, float] = {}
     gps_total_m: dict[int, float] = {}
     business_by_month: dict[int, dict[int, float]] = {}
+    trip_span: dict[int, tuple[datetime, datetime]] = {}
     trips_by_id = {
         trip["id"]: trip for trip in trips if trip.get("id") is not None
     }
@@ -200,6 +309,9 @@ def build_expense_report(
         if exclusion == "not_my_vehicle":
             continue
         names[vehicle_id] = trip.get("vehicle_name") or f"Vehicle {vehicle_id}"
+        started_at = trip["started_at"]
+        first, last = trip_span.get(vehicle_id, (started_at, started_at))
+        trip_span[vehicle_id] = (min(first, started_at), max(last, started_at))
         distance_m = float(trip["display_distance_m"])
         gps_total_m[vehicle_id] = gps_total_m.get(vehicle_id, 0.0) + distance_m
         if exclusion != "not_deductible" and trip["category"] == "business":
@@ -210,6 +322,7 @@ def build_expense_report(
     category_totals: dict[str, Decimal] = {}
     allocated_by_vehicle: dict[int, Decimal] = {}
     fully_by_vehicle: dict[int, Decimal] = {}
+    extras_by_vehicle: dict[int, Decimal] = {}
     trip_expenses: dict[int, Decimal] = {}
     attributions: list[ExpenseAttribution] = []
     for expense in expenses:
@@ -222,6 +335,8 @@ def build_expense_report(
         category_totals[category] = category_totals.get(category, Decimal("0")) + amount
         target = fully_by_vehicle if expense["treatment"] == "fully_business" else allocated_by_vehicle
         target[vehicle_id] = target.get(vehicle_id, Decimal("0")) + amount
+        if expense["treatment"] == "fully_business" and category in STANDARD_EXTRA_CATEGORIES:
+            extras_by_vehicle[vehicle_id] = extras_by_vehicle.get(vehicle_id, Decimal("0")) + amount
         trip_id = expense.get("trip_id")
         if trip_id is not None:
             trip_expenses[trip_id] = trip_expenses.get(trip_id, Decimal("0")) + amount
@@ -251,42 +366,59 @@ def build_expense_report(
     vehicle_ids = set(gps_total_m) | set(allocated_by_vehicle) | set(fully_by_vehicle)
     for vehicle_id in vehicle_ids:
         biz_m = business_m.get(vehicle_id, 0.0)
-        readings = sorted(readings_by_vehicle.get(vehicle_id, []), key=lambda row: row["recorded_at"])
-        starts = [row for row in readings if row["recorded_at"] <= year_start]
-        ends = [row for row in readings if row["recorded_at"] >= next_year_start]
+        readings = sorted(
+            readings_by_vehicle.get(vehicle_id, []),
+            key=lambda row: (row["recorded_at"], row.get("id") or 0),
+        )
+        start_before = start_after = end_before = end_after = None
+        for row in readings:
+            stamp = row["recorded_at"]
+            if stamp <= year_start:
+                start_before = row
+            elif start_after is None:
+                start_after = row
+            if stamp < next_year_start:
+                end_before = row
+            elif end_after is None:
+                end_after = row
+        first_trip, last_trip = trip_span.get(vehicle_id, (None, None))
+        span = odometer_span(
+            year_start, next_year_start, start_before, start_after,
+            end_before, end_after, first_trip, last_trip,
+        )
         invalid_odometer = False
+        interpolated = False
         denominator_source = "gps"
         denominator_m = gps_total_m.get(vehicle_id, 0.0)
         denominator_decimal = _decimal(denominator_m)
         provisional = True
-        if starts and ends:
-            start_anchor = starts[-1]
-            end_anchor = ends[0]
-            bracket = [
-                row for row in readings
-                if start_anchor["recorded_at"] <= row["recorded_at"] <= end_anchor["recorded_at"]
-            ]
-            has_non_increasing_interval = any(
-                _decimal(current["odometer_m"]) <= _decimal(previous["odometer_m"])
-                for previous, current in zip(bracket, bracket[1:])
+        if span is not None:
+            first_index = next(i for i, row in enumerate(readings) if row is span.first_used)
+            last_index = next(i for i, row in enumerate(readings) if row is span.last_used)
+            used = readings[first_index:last_index + 1]
+            has_rollback = any(
+                _decimal(current["odometer_m"]) < _decimal(previous["odometer_m"])
+                for previous, current in zip(used, used[1:])
             )
-            delta = _decimal(end_anchor["odometer_m"]) - _decimal(start_anchor["odometer_m"])
+            delta = span.end_m - span.start_m
             # A positive delta can still be impossible: business mileage is a
             # subset of total mileage, so it cannot exceed the odometer span.
             # An endpoint-only check also hides an internal rollback, which
             # makes the overall delta untrustworthy even when it stays positive.
             # Falling back preserves the approved all-category GPS denominator.
-            if not has_non_increasing_interval and delta >= _decimal(biz_m) and delta > 0:
+            if not has_rollback and delta >= _decimal(biz_m) and delta > 0:
                 denominator_decimal = delta
                 denominator_m = float(delta)
                 denominator_source = "odometer"
                 provisional = False
+                interpolated = span.interpolated
             else:
                 invalid_odometer = True
 
         pct = _decimal(biz_m) / denominator_decimal if denominator_decimal > 0 else None
         allocated = _money(allocated_by_vehicle.get(vehicle_id, Decimal("0")))
         fully = _money(fully_by_vehicle.get(vehicle_id, Decimal("0")))
+        extras = _money(extras_by_vehicle.get(vehicle_id, Decimal("0")))
         standard_base = Decimal("0")
         any_rate = False
         for month, meters in business_by_month.get(vehicle_id, {}).items():
@@ -294,7 +426,7 @@ def build_expense_report(
             if value is not None:
                 standard_base += _decimal(value)
                 any_rate = True
-        standard_total = _money(standard_base + fully) if any_rate or biz_m == 0 else None
+        standard_total = _money(standard_base + extras) if any_rate or biz_m == 0 else None
         actual_total = _money(allocated * pct + fully) if pct is not None else None
         difference = None
         leader = None
@@ -321,6 +453,8 @@ def build_expense_report(
             actual_total=actual_total,
             difference=difference,
             larger_estimate=leader,
+            standard_extras=extras,
+            interpolated=interpolated,
         ))
 
     comparisons.sort(key=lambda line: (line.vehicle_name.casefold(), line.vehicle_id))

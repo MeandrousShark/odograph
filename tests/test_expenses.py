@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -95,11 +95,14 @@ def test_nearest_full_year_odometer_bracket_is_preferred():
         2026, [_trip(miles=50)], [_expense(amount="400")], readings, RATES, TZ
     )
     line = report.comparisons[0]
+    # January 1, 2026 is interpolated one day into the 366-day bracket.
+    span_m = (200 - Decimal(200) / 366) * Decimal(str(MILE))
     assert line.denominator_source == "odometer"
-    assert line.denominator_m == pytest.approx(200 * MILE)
-    assert line.business_pct == Decimal("0.25")
-    assert line.actual_total == Decimal("100.00")
+    assert line.denominator_m == pytest.approx(float(span_m))
+    assert line.business_pct == pytest.approx(Decimal(str(50 * MILE)) / span_m)
+    assert line.actual_total == Decimal("100.27")
     assert line.provisional is False
+    assert line.interpolated is True
 
 
 def test_invalid_full_year_odometer_span_falls_back_to_gps():
@@ -172,9 +175,12 @@ def test_rollbacks_outside_selected_closest_anchors_do_not_invalidate_bracket():
     line = build_expense_report(
         2026, trips, [_expense(amount="400")], readings, RATES, TZ
     ).comparisons[0]
+    # January 1 lies one day into the bracket ending June 1, 2026 (152 days
+    # less the DST hour).
+    elapsed = datetime(2026, 6, 1, tzinfo=TZ).astimezone(timezone.utc) - datetime(2025, 12, 31, tzinfo=TZ).astimezone(timezone.utc)
+    start_mi = 1000 + Decimal(100) * Decimal(86400) / Decimal(elapsed.total_seconds())
     assert line.denominator_source == "odometer"
-    assert line.denominator_m == pytest.approx(200 * MILE)
-    assert line.business_pct == Decimal("0.25")
+    assert line.denominator_m == pytest.approx(float((1200 - start_mi) * Decimal(str(MILE))))
     assert line.invalid_odometer is False
 
 

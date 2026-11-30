@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 from app.preparation_sort import CHUNK_BYTES, SortedRecords
 from app.report import AnnualReport, RangeReport, MonthLine, VehicleLine, ReportCaveats, NO_VEHICLE_LABEL, _rate_periods, sum_month_deductions, next_year_disabled, range_filename_slug, range_label
 from app.rates import YearRate, carried_rate, deduction, rate_for
-from app.expenses import ExpenseReport, ExpenseComparison, _money, _decimal
+from app.expenses import ExpenseReport, ExpenseComparison, STANDARD_EXTRA_CATEGORIES, _money, _decimal, odometer_span
 from app.odometer import VehicleCoverage
 
 _TOKEN = re.compile(rb'__ODOGRAPH_TEXT_([0-9a-f]{16})_([0-9a-f]{16})(?:_([0-9a-f]+)_([0-9a-f]{16}))?__')
@@ -52,9 +52,9 @@ class Fold:
         if not self.start <= local.date() <= self.end:
             return False
         category, exclusion = row['category'], row.get('exclusion')
-        self.unclassified += category == 'unclassified'
         if exclusion == 'not_my_vehicle':
             return False
+        self.unclassified += category == 'unclassified'
         self.count += 1
         distance = row['display_distance_m']
         self.gps += float(distance)
@@ -223,11 +223,12 @@ class Renderer:
         self.group = vehicle
         self.fold = Fold(self.start, self.end, self.tz)
         self.trip_file = self.budget.open('report-interval-trips')
-        self.allocated = self.fully = Decimal('0')
+        self.allocated = self.fully = self.extras = Decimal('0')
         self.allocated_rank = self.fully_rank = None
         self.has_expenses = False
-        self.anchor = self.last_reading = self.end_anchor = None
-        self.invalid = False
+        self.first_trip = self.last_trip = None
+        self.start_before = self.start_after = self.end_before = self.end_after = self.previous = None
+        self.rollback = False
         self.coverage_previous = self.coverage_first = self.coverage_last = None
         self.coverage_count = 0
         self.coverage_delta = self.coverage_detected = 0.0
@@ -243,7 +244,12 @@ class Renderer:
         return _decode(row)
 
     def group_trip(self, row):
-        if self.fold.add(row) and self.annual and self.group is not None and self.refs['vehicle_name'][1]:
+        if not self.fold.add(row):
+            return
+        # Trips arrive in started_at order, before the vehicle's readings.
+        self.first_trip = self.first_trip or row['started_at']
+        self.last_trip = row['started_at']
+        if self.annual and self.group is not None and self.refs['vehicle_name'][1]:
             self.trip_file.write(json.dumps([row['started_at'].isoformat(), row['display_distance_m'].hex()]).encode() + b'\n')
 
     def group_expense(self, row):
@@ -254,6 +260,8 @@ class Renderer:
         if row['treatment'] == 'fully_business':
             self.fully += row['amount']
             self.fully_rank = self.fully_rank or rank
+            if row['category'] in STANDARD_EXTRA_CATEGORIES:
+                self.extras += row['amount']
         else:
             self.allocated += row['amount']
             self.allocated_rank = self.allocated_rank or rank
@@ -269,15 +277,20 @@ class Renderer:
         stamp, meters = row['recorded_at'], row['odometer_m']
         beginning = datetime(self.year, 1, 1, tzinfo=self.tz)
         ending = datetime(self.year + 1, 1, 1, tzinfo=self.tz)
-        if self.end_anchor is None:
+        # Readings arrive in recorded_at order. The rollback flag covers the
+        # pairs from the first reading odometer_span can use to the last.
+        if self.end_after is None:
             if stamp <= beginning:
-                self.anchor, self.last_reading, self.invalid = row, row, False
+                self.start_before, self.rollback = row, False
             else:
-                if self.anchor is not None:
-                    self.invalid |= _decimal(meters) <= _decimal(self.last_reading['odometer_m'])
-                    self.last_reading = row
-                if stamp >= ending:
-                    self.end_anchor = row
+                self.start_after = self.start_after or row
+                if self.previous is not None:
+                    self.rollback |= _decimal(meters) < _decimal(self.previous['odometer_m'])
+            if stamp < ending:
+                self.end_before = row
+            else:
+                self.end_after = row
+            self.previous = row
         if not beginning <= stamp <= ending:
             return
         self.coverage_count += 1
@@ -334,27 +347,32 @@ class Renderer:
         biz, denominator, source, provisional = self.fold.business, self.fold.gps, 'gps', True
         denominator_decimal = _decimal(denominator)
         invalid = False
-        if self.anchor is not None and self.end_anchor is not None:
-            delta = _decimal(self.end_anchor['odometer_m']) - _decimal(self.anchor['odometer_m'])
-            if not self.invalid and delta >= _decimal(biz) and delta > 0:
+        interpolated = False
+        span = odometer_span(datetime(self.year, 1, 1, tzinfo=self.tz), datetime(self.year + 1, 1, 1, tzinfo=self.tz),
+                             self.start_before, self.start_after, self.end_before, self.end_after, self.first_trip, self.last_trip)
+        if span is not None:
+            delta = span.end_m - span.start_m
+            if not self.rollback and delta >= _decimal(biz) and delta > 0:
                 denominator_decimal, denominator, source, provisional = delta, float(delta), 'odometer', False
+                interpolated = span.interpolated
             else:
                 invalid = True
         pct = _decimal(biz) / denominator_decimal if denominator_decimal > 0 else None
-        allocated, fully = _money(self.allocated), _money(self.fully)
+        allocated, fully, extras = _money(self.allocated), _money(self.fully), _money(self.extras)
         standard, any_rate = Decimal('0'), False
         for month, meters in self.fold.months.items():
             value = deduction(meters, self.year, self.rates, month)
             if value is not None:
                 standard += _decimal(value)
                 any_rate = True
-        standard = _money(standard + fully) if any_rate or biz == 0 else None
+        standard = _money(standard + extras) if any_rate or biz == 0 else None
         actual = _money(allocated * pct + fully) if pct is not None else None
         difference = leader = None
         if standard is not None and actual is not None:
             difference = _money(abs(actual - standard))
             leader = 'actual' if actual > standard else 'standard' if standard > actual else 'tie'
-        return ExpenseComparison(self.group, self.name(ref, f'Vehicle {self.group}'), biz, denominator, source, provisional, invalid, pct, allocated, fully, standard, actual, difference, leader)
+        return ExpenseComparison(self.group, self.name(ref, f'Vehicle {self.group}'), biz, denominator, source, provisional, invalid, pct, allocated, fully, standard, actual, difference, leader,
+                                 standard_extras=extras, interpolated=interpolated)
 
     @staticmethod
     def serial(row):
@@ -401,7 +419,7 @@ class Renderer:
     def _comparison(self, row):
         ref = row.pop('_name')
         row['vehicle_name'] = self.name(ref, f"Vehicle {row['vehicle_id']}", xlsx=self.xlsx)
-        for field in ('business_pct', 'allocated_expenses', 'fully_business_expenses', 'standard_total', 'actual_total', 'difference'):
+        for field in ('business_pct', 'allocated_expenses', 'fully_business_expenses', 'standard_total', 'actual_total', 'difference', 'standard_extras'):
             if row[field] is not None:
                 row[field] = Decimal(row[field])
         return ExpenseComparison(**row)
