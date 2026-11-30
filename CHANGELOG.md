@@ -9,6 +9,41 @@ reproduced here.
 
 ## [Unreleased]
 
+The expense comparison's figures change for every year, including years
+already filed (see Fixed). If you filed from the comparison, recheck the
+business share and the standard-method estimate.
+
+### Added
+
+- The API's week dashboard, stats and expense comparison responses carry
+  `carried_rate_year`: the year whose mileage rate priced the response's
+  year when that year has no rate of its own, otherwise null.
+
+### Fixed
+
+- The odometer-backed business share in the expense comparison no longer
+  spans more than the year. It used the nearest readings on either side of
+  January 1, so quarterly readings entered a few days late stretched the
+  odometer span to about 15 months and read the share about a fifth low.
+  The reading at January 1 is now estimated from the readings either side
+  when one is within 31 days of it, a vehicle with no reading before (or
+  after) the year starts (or ends) at its first (or last) reading if it has
+  no trips outside it, and equal readings no longer mark the span
+  inconsistent. A report note says when a share was estimated this way.
+- The standard-method estimate adds only Fully business parking and tolls
+  to the mileage deduction. Other Fully business expenses, such as fuel,
+  were added too, although the standard rate already covers them; they now
+  count toward the actual-expense estimate only, with a report note. The
+  API's `standard_total` carries the corrected value.
+- A mileage rate above 5 per mile asks for confirmation before it is saved,
+  and a year outside 1 to 9999 is refused with a message instead of a
+  server error, in Settings and in bundle import.
+- The trip archive's month summary says when no rate gives a deduction, and
+  its trip count leaves out trips marked Not one of my vehicles, as its
+  miles already did.
+- The report's unclassified-trips note no longer counts trips marked Not one
+  of my vehicles.
+
 ## [1.6.0] - 2026-11-20
 
 Nothing in this release runs on its own. One step is for you to choose:
