@@ -67,7 +67,7 @@ async def _seed_world(world, state) -> dict[str, object]:
     return refs
 
 
-_EXPENSES = ("fuel", "parking", "conflicted", "insurance", "old")
+_EXPENSES = ("fuel", "parking", "conflicted", "fuel_business", "insurance", "old")
 
 
 @asynccontextmanager

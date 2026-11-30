@@ -200,8 +200,8 @@ def _shape(node):
     return None
 
 
-def test_carried_rate_year_adds_no_json_field():
-    # 2026 priced with the 2025 rate: the figures carry no note in JSON.
+def test_carried_rate_keeps_the_response_shape():
+    # 2026 priced with the 2025 rate: same shape as the fixtures, deductions still priced.
     async def check(state):
         await _seed(state)
         async with state.pools[state.owner].connection() as conn:
@@ -214,4 +214,21 @@ def test_carried_rate_year_adds_no_json_field():
                 assert body["deduction"] is not None
             else:
                 assert any(item["deduction"] is not None for item in body["vehicles"]["items"])
+    _run(check)
+
+
+def test_carried_rate_year_names_the_year_whose_rate_priced_the_response():
+    async def check(state):
+        await _seed(state)
+        # 2026 has its own rate.
+        assert (await _get(state, "/api/v1/dashboard/week", date="2026-04-15")).json()["carried_rate_year"] is None
+        assert (await _get(state, "/api/v1/stats", year=2026)).json()["carried_rate_year"] is None
+        async with state.pools[state.owner].connection() as conn:
+            await conn.execute("DELETE FROM mileage_rates WHERE year >= 2026")
+        assert (await _get(state, "/api/v1/dashboard/week", date="2026-04-15")).json()["carried_rate_year"] == 2025
+        assert (await _get(state, "/api/v1/stats", year=2026)).json()["carried_rate_year"] == 2025
+        async with state.pools[state.owner].connection() as conn:
+            await conn.execute("DELETE FROM mileage_rates")
+        assert (await _get(state, "/api/v1/dashboard/week", date="2026-04-15")).json()["carried_rate_year"] is None
+        assert (await _get(state, "/api/v1/stats", year=2026)).json()["carried_rate_year"] is None
     _run(check)

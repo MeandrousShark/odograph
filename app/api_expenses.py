@@ -33,6 +33,7 @@ from app.expense_ledger import (
     update_expense, validate_expense,
 )
 from app.expenses import EXPENSE_CATEGORIES, ExpenseReport, expense_conflicts
+from app.rates import CarriedRate, carried_rate
 from app.report_data import build_comparison, fetch_comparison_inputs
 
 DEFAULT_PAGE_SIZE = 50
@@ -123,6 +124,7 @@ class ExpenseComparison(BaseModel):
     allocated_total: str
     fully_business_total: str
     ledger_total: str
+    carried_rate_year: int | None
 
 
 def _write_values(values: dict) -> dict:
@@ -162,7 +164,7 @@ def expense_item(row: dict, tz) -> Expense:
     )
 
 
-def _comparison(year: int, report: ExpenseReport) -> ExpenseComparison:
+def _comparison(year: int, report: ExpenseReport, carried: CarriedRate | None) -> ExpenseComparison:
     return ExpenseComparison(
         year=year,
         vehicles=[
@@ -185,6 +187,7 @@ def _comparison(year: int, report: ExpenseReport) -> ExpenseComparison:
         allocated_total=money(report.allocated_total),
         fully_business_total=money(report.fully_business_total),
         ledger_total=money(report.ledger_total),
+        carried_rate_year=None if carried is None else carried.source_year,
     )
 
 
@@ -234,7 +237,7 @@ def make_router() -> APIRouter:
         async with request.state.account_pool.connection(consistent_snapshot=True) as conn:
             inputs = await fetch_comparison_inputs(conn, year, tz)
         report = await build_comparison(inputs, year, tz)
-        return _comparison(year, report)
+        return _comparison(year, report, carried_rate(inputs.rates, year))
 
     @router.post("/api/v1/expenses", status_code=201, response_model=Expense,
                  responses={200: {"model": Expense, "description": "Replayed"},
