@@ -267,6 +267,9 @@ def _normalize_mileage_rates(raw: Any, issues: list[str]) -> list[dict]:
         if not _plain_int(year):
             issues.append(f"mileage_rates[{i}].year must be an integer")
             continue
+        if not 1 <= year <= 9999:
+            issues.append(f"mileage_rates[{i}].year must be between 1 and 9999")
+            continue
         if year in seen_years:
             issues.append(f"mileage_rates[{i}].year {year} is a duplicate")
             continue
