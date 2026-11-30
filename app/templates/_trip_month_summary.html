@@ -8,5 +8,7 @@
   {{ month.business_m | mi }} mi business
   {% if month.business_deduction is not none %}
   · {{ month.business_deduction | usd }} deduction{% if month.carried_rate %} {{ month.carried_rate.short }}{% endif %}
+  {% else %}
+  · deduction unavailable: no mileage rate on file for this month; <a href="/settings">add one</a>
   {% endif %}
 </div>
