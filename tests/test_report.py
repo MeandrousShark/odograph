@@ -248,7 +248,7 @@ def test_not_deductible_wins_before_business_category():
     assert report.caveats.unclassified_trips == 0
 
 
-def test_excluded_unclassified_trips_still_appear_in_classification_caveat():
+def test_only_counted_unclassified_trips_appear_in_classification_caveat():
     trips = [
         _at(
             6, category="unclassified", exclusion="not_my_vehicle",
@@ -261,7 +261,8 @@ def test_excluded_unclassified_trips_still_appear_in_classification_caveat():
     ]
     report = build_annual_report(trips, {2026: YearRate(0.70)}, TZ, 2026)
 
-    assert report.caveats.unclassified_trips == 2
+    # The not-my-vehicle trip is not counted; the not-deductible one is.
+    assert report.caveats.unclassified_trips == 1
     assert report.trip_count == 1
     assert report.total_m == pytest.approx(3 * 1609.344)
     assert report.business_m == 0

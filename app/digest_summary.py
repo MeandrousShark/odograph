@@ -40,10 +40,10 @@ class DigestSummary:
             local = started_at.astimezone(tz)
             if not start <= local.date() <= end:
                 continue
-            if category == "unclassified":
-                self.unclassified_trips += 1
             if exclusion == "not_my_vehicle":
                 continue
+            if category == "unclassified":
+                self.unclassified_trips += 1
             if exclusion == "not_deductible":
                 self.nondeductible_m += distance_m
             elif category == "business":

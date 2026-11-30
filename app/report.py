@@ -312,10 +312,10 @@ def build_range_report(
             continue
         exclusion = trip.get("exclusion")
         category = trip["category"]
-        if category == "unclassified":
-            unclassified_trips += 1
         if exclusion == "not_my_vehicle":
             continue
+        if category == "unclassified":
+            unclassified_trips += 1
         trip_count += 1
         month = local_start.month
         distance_m = trip["display_distance_m"]

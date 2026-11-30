@@ -275,7 +275,7 @@ def test_complete_digest_body_matches_existing_template(renderer,kind,url):
         context = dict(business_mi=format_miles(oracle.business_m),nondeductible_mi=format_miles(oracle.nondeductible_m),
             deduction=format_usd(oracle.total_deduction))
         if kind == 'monthly_summary':
-            context.update(month_label=f"{MONTH_ABBR[bounds['month']]} {bounds['year']}",unclassified=1,
+            context.update(month_label=f"{MONTH_ABBR[bounds['month']]} {bounds['year']}",unclassified=0,
                 report_url=url+f"/report/range?from={bounds['start']}&to={bounds['end']}" if url else '')
             subject = f"Odograph: {MONTH_ABBR[bounds['month']]} summary"
         else:
