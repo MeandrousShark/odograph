@@ -198,7 +198,7 @@ async def _trip_position(conn, trip_id: int) -> tuple[datetime, int] | None:
 
 
 # Shared with the single-month recompute below so a month's trip_count/
-# total_m/business_m can never be computed with different SQL in the two
+# row_count/total_m/business_m can never be computed with different SQL in the two
 # places that need them.
 _MONTH_AGGREGATE_COLUMNS_SQL = MONTH_AGGREGATE_COLUMNS_SQL
 
@@ -247,7 +247,7 @@ async def _fetch_month_summary(
     cur = conn.cursor(row_factory=dict_row)
     await cur.execute(f"SELECT {_MONTH_AGGREGATE_COLUMNS_SQL} FROM trips {where}", params)
     row = await cur.fetchone()
-    if not row or not row["trip_count"]:
+    if not row or not row["row_count"]:
         return None
     return _build_month_summary(year, month, row, rates)
 

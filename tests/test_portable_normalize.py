@@ -482,3 +482,19 @@ def test_trip_endpoint_labels_already_trimmed_values_are_accepted():
     assert issues == []
     assert normalized["trips"][0]["start_label"] == "Depot"
     assert normalized["trips"][0]["end_label"] == "Grandma's house"
+
+
+@pytest.mark.parametrize("year", [0, -1, 10000])
+def test_mileage_rate_year_outside_1_to_9999_is_refused(year):
+    rate = {"year": year, "rate_per_mi": 0.7, "rate_h2_per_mi": None, "h2_start_month": None}
+    normalized, issues = normalize_bundle(_bundle(mileage_rates=[rate]))
+    assert normalized is None
+    assert issues == ["mileage_rates[0].year must be between 1 and 9999"]
+
+
+@pytest.mark.parametrize("year", [1, 9999])
+def test_mileage_rate_year_at_the_range_edges_is_accepted(year):
+    rate = {"year": year, "rate_per_mi": 70.0, "rate_h2_per_mi": None, "h2_start_month": None}
+    normalized, issues = normalize_bundle(_bundle(mileage_rates=[rate]))
+    assert issues == []
+    assert normalized["mileage_rates"][0]["rate_per_mi"] == 70.0

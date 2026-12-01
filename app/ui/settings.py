@@ -42,6 +42,30 @@ async def _fetch_rates_rows(conn) -> list[dict]:
     return rows
 
 
+# A rate above this is far past any IRS mileage rate, so it is held for
+# confirmation: it is nearly always cents typed where dollars belong.
+HIGH_RATE_PER_MI = 5.0
+RATE_YEAR_MIN, RATE_YEAR_MAX = 1, 9999
+
+
+def _suggested_rate(rate: float) -> str:
+    """The rate read as cents, with at least two decimals ("70" -> "0.70")."""
+    text = f"{rate / 100:.4f}"
+    whole, frac = text.split(".")
+    return f"{whole}.{frac.rstrip('0').ljust(2, '0')}"
+
+
+def _high_rate_notices(rate: float, h2_rate: float | None) -> list[str]:
+    notices = []
+    for value, label in ((rate, "per mile"), (h2_rate, "per mile (second half)")):
+        if value is not None and value > HIGH_RATE_PER_MI:
+            notices.append(
+                f"${value:.4f} {label} is unusually high. "
+                f"Did you mean {_suggested_rate(value)}?"
+            )
+    return notices
+
+
 def _current_year_carried(rows: list[dict], tz):
     """The rates table's note when this year has no rate of its own and is
     priced with an earlier one, built from the rows the table shows."""
@@ -420,8 +444,14 @@ def register(router: APIRouter) -> None:
             mid_year: str = Form(""),
             rate_h2_per_mi: str = Form(""),
             h2_start_month: int = Form(7),
+            confirm_high_rate: str = Form(""),
             user: dict = Depends(require_user),
         ):
+            if not (RATE_YEAR_MIN <= year <= RATE_YEAR_MAX):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Year must be between {RATE_YEAR_MIN} and {RATE_YEAR_MAX}",
+                )
             parsed_rate = parse_finite_number(rate_per_mi)
             if parsed_rate is None or parsed_rate <= 0:
                 raise HTTPException(status_code=400, detail="Rate must be positive")
@@ -446,6 +476,25 @@ def register(router: APIRouter) -> None:
                 if not (1 <= h2_start_month <= 12):
                     raise HTTPException(status_code=400, detail="Invalid mid-year start month")
                 h2_month = h2_start_month
+            notices = _high_rate_notices(rate_per_mi, h2_rate)
+            if notices and confirm_high_rate != "1":
+                # A 4xx would not swap into the table, so the held save is a
+                # 200 that re-renders it with the notice and a confirm button.
+                async with request.state.account_pool.connection() as conn:
+                    db_rates = await _fetch_rates_rows(conn)
+                return await render_template(
+                    request, "_rates_table.html", {
+                        "rates": db_rates,
+                        "rates_carried": _current_year_carried(db_rates, request.state.config.display_tz),
+                        "rate_confirm": {
+                            "notices": notices, "year": year,
+                            "rate_per_mi": repr(rate_per_mi),
+                            "mid_year": "1" if h2_rate is not None else "",
+                            "rate_h2_per_mi": repr(h2_rate) if h2_rate is not None else "",
+                            "h2_start_month": h2_month or h2_start_month,
+                        },
+                    },
+                )
             async with request.state.account_pool.connection() as conn:
                 await conn.execute(
                     "INSERT INTO mileage_rates (account_id, year, rate_per_mi, rate_h2_per_mi, h2_start_month)"

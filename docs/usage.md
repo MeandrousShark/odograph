@@ -194,7 +194,9 @@ when you choose **Check now**.
 Expenses are recorded by vehicle, date, category and amount. The tax
 treatment is **Business-use allocated** (scaled by business share) or
 **Fully business**; Parking and Tolls default to Fully business, and Other
-needs a choice. An expense can be linked to the trip that caused it; Odograph
+needs a choice. The standard mileage rate already covers running costs, so
+the standard-method estimate adds only Fully business parking and tolls;
+other Fully business expenses count toward the actual-expense estimate only. An expense can be linked to the trip that caused it; Odograph
 warns when the linked trip's vehicle or local date differs, or the trip is
 **Not one of my vehicles**, and changes neither record.
 
@@ -205,7 +207,11 @@ Between two readings, Odograph compares the odometer distance with detected
 mileage and shows coverage and unaccounted miles, which reveal driving the
 tracker missed. The annual report shows the same coverage, and the
 actual-expense comparison uses odometer miles as total miles when it has
-them. Readings never change the standard mileage deduction. To correct one,
+them. For that, the reading at January 1 is estimated from the readings on
+either side when one is within 31 days of it, and a vehicle with no
+reading before (or after) the year starts (or ends) at its first (or last)
+reading if it has no trips before (or after) that reading. Readings never
+change the standard mileage deduction. To correct one,
 delete it and add a new one.
 
 ## Report and Stats

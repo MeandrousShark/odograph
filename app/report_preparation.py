@@ -208,7 +208,7 @@ class Projection:
             FROM trips WHERE account_id=%s AND started_at >= %s AND started_at < %s"""
         params = [conn.info.parameter_status('client_encoding'),owner,bounds['start'],bounds['end']]
         if annual:
-            query += """ UNION ALL SELECT vehicle_id,1,id,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
+            query += """ UNION ALL SELECT vehicle_id,1,id,NULL,category::text,NULL,NULL,NULL,NULL,NULL,NULL,
                 incurred_on,octet_length(convert_to(amount::text,%s)),treatment::text,NULL,NULL FROM expenses
                 WHERE account_id=%s AND incurred_on >= %s AND incurred_on < %s
                 UNION ALL SELECT vehicle_id,2,id,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
@@ -227,7 +227,7 @@ class Projection:
             event = row.pop('event')
             if event == 1:
                 row['amount'] = {'text':await self.text(conn,'expense_amount',row['amount_size'],'amount::text','expenses','account_id=%s AND id=%s',(owner,row['id']))}
-            fields = ('id','started_at','category','exclusion','display_distance_m','purpose','has_gap','snap_status','source') if event == 0 else ('id','incurred_on','amount','treatment') if event == 1 else ('recorded_at','odometer_m')
+            fields = ('id','started_at','category','exclusion','display_distance_m','purpose','has_gap','snap_status','source') if event == 0 else ('id','incurred_on','category','amount','treatment') if event == 1 else ('recorded_at','odometer_m')
             await self.command_row(('vehicle_trip','vehicle_expense','reading')[event],{k:row[k] for k in fields})
             del row
         if started:

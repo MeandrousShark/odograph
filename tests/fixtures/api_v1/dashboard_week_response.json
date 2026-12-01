@@ -72,5 +72,6 @@
   ],
   "expense_total": "58.01",
   "deduction": "8.48",
+  "carried_rate_year": null,
   "missing_trip_count": 0
 }

@@ -44,6 +44,7 @@ class WeekDashboardResponse(BaseModel):
     days: list[DayDistance]
     expense_total: str
     deduction: str | None
+    carried_rate_year: int | None
     missing_trip_count: int
 
 
@@ -113,6 +114,7 @@ class StatsResponse(BaseModel):
     multiyear: Multiyear
     share_trend: ShareTrend
     vehicles: VehicleBreakdown
+    carried_rate_year: int | None
 
 
 def _distance(source) -> dict:
@@ -172,6 +174,7 @@ def _stats(summary: StatsSummary) -> StatsResponse:
             ],
             unassigned_trip_count=breakdown.unassigned_trip_count,
         ),
+        carried_rate_year=None if breakdown.carried is None else breakdown.carried.source_year,
     )
 
 
@@ -204,6 +207,9 @@ def make_router() -> APIRouter:
             days=[DayDistance(date=day.day.isoformat(), **_distance(day)) for day in dashboard.daily_series],
             expense_total=money(dashboard.expense_total),
             deduction=money(dashboard.deduction.amount) if dashboard.deduction.available else None,
+            carried_rate_year=(
+                None if dashboard.deduction.carried is None else dashboard.deduction.carried.source_year
+            ),
             missing_trip_count=0 if dashboard.attention is None else dashboard.attention.missing_trip_count,
         )
 

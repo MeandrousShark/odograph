@@ -70,7 +70,7 @@ def test_every_batch_split_matches_exact_oracle_and_complete_bodies(count, rates
         assert bodies(summary, summary.unclassified_trips) == bodies(oracle, oracle.caveats.unclassified_trips)
 
 
-def test_local_boundaries_dst_unclassified_before_exclusion_and_zero_business():
+def test_local_boundaries_dst_unclassified_after_exclusion_and_zero_business():
     timestamps = [datetime(2026, 1, 1, 7, 59, tzinfo=timezone.utc),
                   datetime(2026, 1, 1, 8, tzinfo=timezone.utc),
                   datetime(2026, 3, 8, 9, 59, tzinfo=timezone.utc),
@@ -85,7 +85,7 @@ def test_local_boundaries_dst_unclassified_before_exclusion_and_zero_business():
     rates = {2025: YearRate(.4, .7, 7)}
     summary.finish(rates, 2026)
     oracle = build_range_report(trips, rates, TZ, START, END)
-    assert summary.unclassified_trips == 1
+    assert summary.unclassified_trips == 0 == oracle.caveats.unclassified_trips
     assert exact(summary.business_m) == exact(oracle.business_m)
     assert exact(summary.total_deduction) == exact(oracle.total_deduction)
 
