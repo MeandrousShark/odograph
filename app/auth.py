@@ -1480,7 +1480,11 @@ def make_router() -> APIRouter:
             raise HTTPException(status_code=403, detail=GENERIC_OIDC_ERROR)
 
         email = normalize_email(provider_email) if provider_email else ""
-        if email != cfg.allowed_email or userinfo.get("email_verified") is not True:
+        if (
+            not email
+            or email != cfg.allowed_email
+            or userinfo.get("email_verified") is not True
+        ):
             limiter.record_failure(ip)
             log.warning("Rejected legacy OIDC login from unauthorized account")
             raise HTTPException(
