@@ -85,6 +85,9 @@ async def seed_ledger(conn) -> dict[str, int]:
     # Every conflict: another vehicle, another date, a not-my-vehicle trip.
     ids["conflicted"] = await _expense(conn, van, date(2026, 4, 20), "tolls", "3.10", "fully_business",
                                        None, ids["not_mine"])
+    # A category outside the standard rate's parking and tolls extras: the
+    # comparison counts it in the actual total only.
+    ids["fuel_business"] = await _expense(conn, car, date(2026, 1, 15), "fuel", "20.00", "fully_business")
     ids["insurance"] = await _expense(conn, van, date(2026, 2, 1), "insurance", "1200.00",
                                       "business_use_allocated", "Annual")
     ids["old"] = await _expense(conn, van, date(2025, 6, 1), "maintenance_repairs", "310.99",

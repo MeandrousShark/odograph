@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from openpyxl import load_workbook
 
-from app.expenses import build_expense_report
+from app.expenses import build_expense_report, comparison_caveat_lines
 from app.export import to_report_xlsx, to_range_report_xlsx
 from app.odometer import OdometerReading, vehicle_coverage_for_report
 from app.preparation_resources import SpoolReservation, ResourceBudget
@@ -228,3 +228,243 @@ def test_html_header_uses_display_name_without_email_split(tmp_path, kind, displ
         if display_name:
             assert display_name.split()[0][0].upper() in actual.split('class="account-avatar" aria-hidden="true">', 1)[1][:16]
     finally: renderer.close(); reservation.release()
+
+
+@pytest.mark.parametrize('kind', ['annual_xlsx', 'range_xlsx'])
+def test_carried_year_parity_from_a_single_earlier_rate_row(tmp_path, kind):
+    # A 2027 report priced from the one 2026 rate row the helper receives:
+    # both folds must set the carried caveat, or the Summary sheets differ.
+    rows = [{**trip(i, 2), 'started_at': trip(i, 2)['started_at'].replace(year=2027),
+             'ended_at': trip(i, 2)['ended_at'].replace(year=2027)} for i in range(12)]
+    reservation = SpoolReservation.acquire(tmp_path / 'spool', time.monotonic() + 5)
+    renderer = Renderer(ResourceBudget(reservation.directory))
+    try:
+        text(renderer, 'display_tz', str(TZ))
+        text(renderer, 'email', 'a@example.com')
+        text(renderer, 'app_version', 'test')
+        renderer.initialize(dict(kind=kind, start='2027-01-01', end='2027-12-31', user=dict(id=1,is_admin=True,has_avatar=False,avatar_version=0), csrf='csrf', csp_nonce='nonce', review_count=1, storage=None, request_path='/report/2027'))
+        text(renderer, 'rate1', '.7'); text(renderer, 'rate2', '.8')
+        renderer.rate(dict(year=2026, has_rate2=True, h2_start_month=7))
+        for row in rows: renderer.global_fold.add(row)
+        text(renderer, 'vehicle_name', NAMES[2]); renderer.begin_group(2)
+        for row in rows: renderer.group_trip(row)
+        renderer.end_group()
+        for row in rows: renderer.detail_row(renderer.serial(row))
+        helper = renderer.global_fold.report(renderer.rates, [], kind.startswith('annual'))
+        assert helper.caveats.carried_from_year == 2026
+        assert helper.caveats.carried_rate_per_mi == .8
+        reference = build_range_report(rows, RATES, TZ, date(2027,1,1), date(2027,12,31))
+        assert helper.caveats == reference.caveats
+        result = renderer.render()
+        if kind.startswith('annual'):
+            expected = to_report_xlsx(build_annual_report(rows,RATES,TZ,2027),rows,RATES,TZ,[],build_expense_report(2027,rows,[],[],RATES,TZ),[])
+        else:
+            expected = to_range_report_xlsx(reference,rows,RATES,TZ)
+        actual = normalize(renderer.budget.path(result['path']).read_bytes())
+        assert actual == normalize(expected)
+        summary = [cell[0] for row in actual[0][1] for cell in row]
+        assert ("No 2027 mileage rate is saved. 2027 figures use the 2026 rate of "
+                "$0.8000/mi until you add one.") in summary
+    finally:
+        renderer.close(); reservation.release()
+
+
+MI = 1609.344
+
+
+def _counted(when, miles=10.0, category='business', exclusion=None, vid=2):
+    return dict(id=int(when.timestamp()), vehicle_id=vid, vehicle_name=NAMES[vid], started_at=when,
+                display_distance_m=miles * MI, category=category, exclusion=exclusion,
+                purpose_nonblank=True, has_gap=False, snap_status='ok', source='detected')
+
+
+def _odo(when, miles, vid=2):
+    return dict(vehicle_id=vid, vehicle_name=NAMES[vid], recorded_at=when, odometer_m=miles * MI)
+
+
+def _both(tmp_path, rows, expenses, readings, tz=TZ):
+    """One vehicle's comparison from build_expense_report and the streamed fold."""
+    # The projection's order: trips, expenses, then readings, each sorted.
+    rows = sorted(rows, key=lambda r: r['started_at'])
+    readings = sorted(readings, key=lambda r: r['recorded_at'])
+    reservation = SpoolReservation.acquire(tmp_path / 'spool', time.monotonic() + 5)
+    renderer = Renderer(ResourceBudget(reservation.directory))
+    try:
+        text(renderer, 'display_tz', str(tz))
+        text(renderer, 'email', 'a@example.com')
+        text(renderer, 'app_version', 'test')
+        renderer.initialize(dict(kind='annual_xlsx', start='2026-01-01', end='2026-12-31', user=dict(id=1,is_admin=True,has_avatar=False,avatar_version=0), csrf='csrf', csp_nonce='nonce', review_count=1, storage=None, request_path='/report/2026'))
+        text(renderer, 'rate1', '.7'); text(renderer, 'rate2', '.8')
+        renderer.rate(dict(year=2026, has_rate2=True, h2_start_month=7))
+        text(renderer, 'vehicle_name', NAMES[2]); renderer.begin_group(2)
+        for row in rows: renderer.group_trip(row)
+        for row in expenses: renderer.group_expense(row)
+        for row in readings: renderer.reading(row)
+        renderer.end_group()
+        renderer.comparisons.finish()
+        streamed = list(Replay(renderer.comparisons, renderer._comparison))
+    finally:
+        renderer.close(); reservation.release()
+    expected = build_expense_report(2026, rows, expenses, readings, RATES, tz).comparisons
+    assert streamed == expected
+    assert len(expected) == 1
+    return expected[0]
+
+
+def _local(*parts, tz=TZ):
+    return datetime(*parts, tzinfo=tz)
+
+
+def _year_trips(start_month=1, end_month=12):
+    return [_counted(_local(2026, m, 15, 12), 100, 'business' if m % 2 else 'personal')
+            for m in range(start_month, end_month + 1)]
+
+
+def _interpolate(boundary, before, after):
+    elapsed = Decimal((after[0] - before[0]) // timedelta(microseconds=1))
+    offset = Decimal((boundary - before[0]) // timedelta(microseconds=1))
+    return Decimal(before[1]) + (Decimal(after[1]) - Decimal(before[1])) * offset / elapsed
+
+
+def _odometer_backed(line, miles, interpolated):
+    assert line.denominator_source == 'odometer'
+    assert line.provisional is False and line.invalid_odometer is False
+    assert line.interpolated is interpolated
+    assert Decimal(str(line.denominator_m)) == pytest.approx(Decimal(str(miles)) * Decimal(str(MI)))
+
+
+def _provisional(line, invalid=False):
+    assert line.denominator_source == 'gps'
+    assert line.provisional is True
+    assert line.invalid_odometer is invalid
+    assert line.interpolated is False
+
+
+def test_anchor_reading_on_the_boundary(tmp_path):
+    readings = [_odo(_local(2026, 1, 1), 1000), _odo(_local(2026, 7, 1), 6000), _odo(_local(2027, 1, 1), 13000)]
+    line = _both(tmp_path, _year_trips(), [], readings)
+    _odometer_backed(line, 12000, False)
+    assert not any('estimates the reading' in c for c in comparison_caveat_lines([line]))
+
+
+def test_anchor_readings_two_days_late_at_both_ends_interpolate(tmp_path):
+    points = [(_local(2025, 10, 1), 0), (_local(2026, 1, 3), 3000), (_local(2026, 10, 1), 9000), (_local(2027, 1, 3), 12000)]
+    line = _both(tmp_path, _year_trips(), [], [_odo(when, miles) for when, miles in points])
+    start = _interpolate(_local(2026, 1, 1), points[0], points[1])
+    end = _interpolate(_local(2027, 1, 1), points[2], points[3])
+    assert Decimal(3000) - start < 70 and Decimal(12000) - end < 70
+    _odometer_backed(line, end - start, True)
+    assert ("An Odometer-backed share estimates the reading at January 1 from the readings around it, "
+            "or starts or ends at a vehicle's first or last reading when it was not driven before or after.") in comparison_caveat_lines([line])
+
+
+def test_anchor_nearer_reading_forty_days_out_is_provisional(tmp_path):
+    readings = [_odo(_local(2025, 11, 22), 0), _odo(_local(2026, 2, 10), 2000), _odo(_local(2027, 1, 1), 13000)]
+    _provisional(_both(tmp_path, _year_trips(), [], readings))
+
+
+def test_anchor_equal_readings_inside_span_are_valid(tmp_path):
+    readings = [_odo(_local(2026, 1, 1), 1000), _odo(_local(2026, 6, 1), 5000), _odo(_local(2026, 7, 1), 5000), _odo(_local(2027, 1, 1), 9000)]
+    _odometer_backed(_both(tmp_path, _year_trips(), [], readings), 8000, False)
+
+
+def test_anchor_equal_readings_across_a_boundary_are_valid(tmp_path):
+    readings = [_odo(_local(2025, 12, 20), 1000), _odo(_local(2026, 1, 10), 1000), _odo(_local(2027, 1, 1), 9000)]
+    _odometer_backed(_both(tmp_path, _year_trips(), [], readings), 8000, True)
+
+
+def test_anchor_rollback_inside_span_is_invalid(tmp_path):
+    readings = [_odo(_local(2026, 1, 1), 1000), _odo(_local(2026, 6, 1), 900), _odo(_local(2027, 1, 1), 9000)]
+    _provisional(_both(tmp_path, _year_trips(), [], readings), invalid=True)
+
+
+def test_anchor_rollback_between_readings_around_a_boundary_is_invalid(tmp_path):
+    readings = [_odo(_local(2025, 12, 20), 1000), _odo(_local(2026, 1, 10), 900), _odo(_local(2027, 1, 1), 9000)]
+    _provisional(_both(tmp_path, _year_trips(), [], readings), invalid=True)
+
+
+def test_anchor_rollbacks_outside_the_used_readings_are_ignored(tmp_path):
+    readings = [_odo(_local(2025, 6, 1), 5000), _odo(_local(2026, 1, 1), 1000), _odo(_local(2027, 1, 1), 9000), _odo(_local(2027, 3, 1), 100)]
+    _odometer_backed(_both(tmp_path, _year_trips(), [], readings), 8000, False)
+
+
+@pytest.mark.parametrize(('earlier', 'anchored'), [
+    (None, True),
+    (_counted(_local(2026, 5, 1, 12)), False),
+    (_counted(_local(2026, 5, 1, 12), exclusion='not_my_vehicle'), True),
+])
+def test_anchor_vehicle_bought_in_june(tmp_path, earlier, anchored):
+    rows = _year_trips(7) + ([earlier] if earlier else [])
+    readings = [_odo(_local(2026, 6, 1), 10), _odo(_local(2027, 1, 1), 5010)]
+    line = _both(tmp_path, rows, [], readings)
+    if anchored:
+        _odometer_backed(line, 5000, True)
+    else:
+        _provisional(line)
+
+
+def test_anchor_vehicle_sold_in_september_ends_at_its_last_reading(tmp_path):
+    readings = [_odo(_local(2026, 1, 1), 1000), _odo(_local(2026, 9, 1), 6000)]
+    _odometer_backed(_both(tmp_path, _year_trips(1, 8), [], readings), 5000, True)
+
+
+@pytest.mark.parametrize('with_trips', [True, False])
+def test_anchor_one_reading_in_the_year_is_provisional(tmp_path, with_trips):
+    rows = _year_trips() if with_trips else []
+    expenses = [] if with_trips else [_expense_row(1, 'fuel', '40.00', 'business_use_allocated')]
+    line = _both(tmp_path, rows, expenses, [_odo(_local(2026, 6, 1), 5000)])
+    _provisional(line)
+    assert not any('inconsistent full-year odometer span' in c for c in comparison_caveat_lines([line]))
+
+
+def test_anchor_boundary_is_local_midnight_in_a_non_utc_zone(tmp_path):
+    from datetime import timezone
+    zone = ZoneInfo('Pacific/Auckland')
+    rows = [_counted(datetime(2026, m, 15, 12, tzinfo=zone), 100, 'business' if m % 2 else 'personal') for m in range(1, 13)]
+    # Stored in UTC: 11:00 on December 31 is midnight in Auckland.
+    exact = [_odo(datetime(2025, 12, 31, 11, tzinfo=timezone.utc), 1000), _odo(datetime(2026, 12, 31, 11, tzinfo=timezone.utc), 13000)]
+    _odometer_backed(_both(tmp_path, rows, [], exact, zone), 12000, False)
+    # The same instants a day later in UTC are no longer on the boundary.
+    late = [_odo(datetime(2025, 12, 1, tzinfo=timezone.utc), 0), _odo(datetime(2026, 1, 1, 11, tzinfo=timezone.utc), 1000),
+            _odo(datetime(2027, 1, 1, 11, tzinfo=timezone.utc), 13000)]
+    line = _both(tmp_path, rows, [], late, zone)
+    assert line.interpolated is True and line.denominator_source == 'odometer'
+
+
+def _expense_row(i, category, amount, treatment='fully_business', vid=2):
+    return dict(id=i, vehicle_id=vid, vehicle_name=NAMES[vid], incurred_on=date(2026, 6, 1), amount=Decimal(amount),
+                category=category, treatment=treatment)
+
+
+def test_fully_business_fuel_counts_toward_actual_total_only(tmp_path):
+    rows = [_counted(_local(2026, 6, 15, 12), 100, 'business'), _counted(_local(2026, 6, 16, 12), 100, 'personal')]
+    expenses = [_expense_row(1, 'fuel', '50.00'), _expense_row(2, 'parking', '20.00'), _expense_row(3, 'tolls', '5.00'),
+                _expense_row(4, 'fuel', '100.00', 'business_use_allocated')]
+    line = _both(tmp_path, rows, expenses, [])
+    assert line.fully_business_expenses == Decimal('75.00')
+    assert line.standard_extras == Decimal('25.00')
+    assert line.standard_total == Decimal('95.00')
+    assert line.actual_total == Decimal('125.00')
+    assert ('Fully-business expenses other than parking and tolls ($50.00) count toward the actual-method '
+            'total only; the standard mileage rate already covers them.') in comparison_caveat_lines([line])
+
+
+def test_fully_business_parking_and_tolls_join_both_totals_without_caveat(tmp_path):
+    rows = [_counted(_local(2026, 6, 15, 12), 100, 'business'), _counted(_local(2026, 6, 16, 12), 100, 'personal')]
+    expenses = [_expense_row(1, 'parking', '20.00'), _expense_row(2, 'tolls', '5.00')]
+    line = _both(tmp_path, rows, expenses, [])
+    assert line.standard_total == Decimal('95.00')
+    assert line.actual_total == Decimal('25.00')
+    assert not any('other than parking and tolls' in c for c in comparison_caveat_lines([line]))
+
+
+def test_report_fold_counts_unclassified_only_after_the_not_my_vehicle_skip():
+    from app.report_renderer import Fold
+    rows = [_counted(_local(2026, 3, 1, 12), category='unclassified', exclusion='not_my_vehicle'),
+            _counted(_local(2026, 3, 2, 12), category='unclassified', exclusion='not_deductible'),
+            _counted(_local(2026, 3, 3, 12), category='unclassified')]
+    fold = Fold(date(2026, 1, 1), date(2026, 12, 31), TZ)
+    for row in rows: fold.add(row)
+    report = fold.report(RATES, [], True)
+    assert report.caveats.unclassified_trips == 2
+    assert report.caveats == build_annual_report(rows, RATES, TZ, 2026).caveats

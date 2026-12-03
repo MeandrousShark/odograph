@@ -5,16 +5,16 @@
       "vehicle_id": 2,
       "vehicle_name": "My Car",
       "business_m": 83327.94,
-      "denominator_m": 250000.0,
+      "denominator_m": 249966.10169491524,
       "denominator_source": "odometer",
       "provisional": false,
       "invalid_odometer": false,
-      "business_share": 0.33331176,
+      "business_share": 0.3333569609438568,
       "allocated_expenses": "45.67",
-      "fully_business_expenses": "12.34",
+      "fully_business_expenses": "32.34",
       "standard_total": "50.13",
-      "actual_total": "27.56",
-      "difference": "22.57",
+      "actual_total": "47.56",
+      "difference": "2.57",
       "larger_estimate": "standard"
     },
     {
@@ -37,7 +37,7 @@
   "category_totals": [
     {
       "category": "fuel",
-      "amount": "45.67"
+      "amount": "65.67"
     },
     {
       "category": "insurance",
@@ -53,6 +53,7 @@
     }
   ],
   "allocated_total": "1245.67",
-  "fully_business_total": "15.44",
-  "ledger_total": "1261.11"
+  "fully_business_total": "35.44",
+  "ledger_total": "1281.11",
+  "carried_rate_year": null
 }

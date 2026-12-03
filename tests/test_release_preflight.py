@@ -256,7 +256,7 @@ def load_drill_workflow(uses: str) -> dict:
 
 
 def test_drill_bases_are_the_supported_releases():
-    assert json.loads(DRILL_BASES.read_text()) == ["v1.0.0", "v1.1.0", "v1.2.0", "v1.3.0", "v1.3.1", "v1.4.0"]
+    assert json.loads(DRILL_BASES.read_text()) == ["v1.0.0", "v1.1.0", "v1.2.0", "v1.3.0", "v1.3.1", "v1.4.0", "v1.4.1", "v1.4.2", "v1.5.0", "v1.5.1"]
 
 
 def test_preflight_and_published_drills_call_the_base_matrix_with_exact_candidate():
@@ -420,4 +420,26 @@ def test_published_verification_runs_the_trial_from_the_release_asset():
     assert "continue-on-error" not in step
     checkout = next(s for s in steps if "actions/checkout" in s.get("uses", ""))
     assert checkout["with"]["ref"] == "${{ needs.prepare.outputs.revision }}"
+    assert 'test -z "$(docker images -q "$IMAGE:$VERSION")"' in run
+
+
+def test_published_verification_installs_from_the_release_asset():
+    workflow = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)
+    steps = workflow["jobs"]["published-native-smoke"]["steps"]
+    names = [s.get("name") for s in steps]
+    [step] = [s for s in steps if s.get("name") == "Install from the published asset"]
+
+    assert names.index("Run the trial from the published asset") < names.index(
+        "Install from the published asset"
+    )
+    assert step["env"]["INDEX_DIGEST"] == "${{ needs.resolve-published.outputs.index-digest }}"
+    run = step["run"]
+    assert run.index("gh release download") < run.index("--verify") < run.index(
+        "scripts/install_smoke.sh"
+    )
+    assert "--pattern compose.yaml " in run
+    assert "--mode install" in run
+    assert '--digest "$INDEX_DIGEST"' in run
+    assert "--source compose.yaml" in run
+    assert "continue-on-error" not in step
     assert 'test -z "$(docker images -q "$IMAGE:$VERSION")"' in run

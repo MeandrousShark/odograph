@@ -187,5 +187,6 @@
       }
     ],
     "unassigned_trip_count": 0
-  }
+  },
+  "carried_rate_year": null
 }

@@ -1,5 +1,15 @@
 <div id="rates-table">
-<div class="settings-table-scroll settings-table-scroll-rates">
+{% if rate_confirm | default(none, true) %}<form class="rate-confirm" role="alert" hx-post="/settings/rates" hx-target="#rates-table" hx-swap="outerHTML">
+  {% for notice in rate_confirm.notices %}<p>{{ notice }}</p>
+  {% endfor %}<input type="hidden" name="year" value="{{ rate_confirm.year }}">
+  <input type="hidden" name="rate_per_mi" value="{{ rate_confirm.rate_per_mi }}">
+  <input type="hidden" name="mid_year" value="{{ rate_confirm.mid_year }}">
+  <input type="hidden" name="rate_h2_per_mi" value="{{ rate_confirm.rate_h2_per_mi }}">
+  <input type="hidden" name="h2_start_month" value="{{ rate_confirm.h2_start_month }}">
+  <input type="hidden" name="confirm_high_rate" value="1">
+  <button type="submit" class="control control-secondary">Save anyway</button>
+</form>
+{% endif %}<div class="settings-table-scroll settings-table-scroll-rates">
 <table class="settings-table">
   <thead>
     <tr><th>Year</th><th>Rate ($/mi)</th><th>Mid-year change</th><th class="settings-table-actions"></th></tr>
@@ -35,7 +45,9 @@
 </table>
 </div>
 
-<p class="muted">Tick <em>split from</em> for a year the IRS changed the rate mid-year
+{% if rates_carried | default(none, true) %}<p class="muted">{% with carried = rates_carried, carried_link = false %}{% include "_carried_rate_note.html" %}{% endwith %}</p>
+
+{% endif %}<p class="muted">Tick <em>split from</em> for a year the IRS changed the rate mid-year
   (e.g. 2022): trips before that month use the first rate, trips from it use the second.</p>
 
 <details class="add-manual">

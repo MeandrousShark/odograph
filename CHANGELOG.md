@@ -9,6 +9,261 @@ reproduced here.
 
 ## [Unreleased]
 
+The expense comparison's figures change for every year, including years
+already filed (see Fixed). If you filed from the comparison, recheck the
+business share and the standard-method estimate.
+
+### Added
+
+- The API's week dashboard, stats and expense comparison responses carry
+  `carried_rate_year`: the year whose mileage rate priced the response's
+  year when that year has no rate of its own, otherwise null.
+
+### Fixed
+
+- The odometer-backed business share in the expense comparison no longer
+  spans more than the year. It used the nearest readings on either side of
+  January 1, so quarterly readings entered a few days late stretched the
+  odometer span to about 15 months and read the share about a fifth low.
+  The reading at January 1 is now estimated from the readings either side
+  when one is within 31 days of it, a vehicle with no reading before (or
+  after) the year starts (or ends) at its first (or last) reading if it has
+  no trips outside it, and equal readings no longer mark the span
+  inconsistent. A report note says when a share was estimated this way.
+- The standard-method estimate adds only Fully business parking and tolls
+  to the mileage deduction. Other Fully business expenses, such as fuel,
+  were added too, although the standard rate already covers them; they now
+  count toward the actual-expense estimate only, with a report note. The
+  API's `standard_total` carries the corrected value.
+- A mileage rate above 5 per mile asks for confirmation before it is saved,
+  and a year outside 1 to 9999 is refused with a message instead of a
+  server error, in Settings and in bundle import.
+- The trip archive's month summary says when no rate gives a deduction, and
+  its trip count leaves out trips marked Not one of my vehicles, as its
+  miles already did.
+- The report's unclassified-trips note no longer counts trips marked Not one
+  of my vehicles.
+
+## [1.6.0] - 2026-11-20
+
+Nothing in this release runs on its own. One step is for you to choose:
+road-snapped distances stored before this release that the new snap ceiling
+declines (see Fixed) stay in place until you run the correction below, after
+a backup you have validated. It lowers the affected trips' distances,
+including business miles in years already filed.
+
+### Correcting existing trips
+
+A road-snapped distance more than 1.5 times the trip's raw GPS distance is no
+longer used (see Fixed), but trips snapped earlier keep it until it is
+cleared. After upgrading, and after a backup you have validated, run this
+once for each account:
+
+```sh
+docker compose exec -T app python -m app.resnap --account ACCOUNT_ID --declined --dry-run
+docker compose exec -T app python -m app.resnap --account ACCOUNT_ID --declined > "declined-ACCOUNT_ID-$(date +%Y%m%d%H%M%S).csv"
+# podman-compose:
+podman-compose exec -T app python -m app.resnap --account ACCOUNT_ID --declined --dry-run
+podman-compose exec -T app python -m app.resnap --account ACCOUNT_ID --declined > "declined-ACCOUNT_ID-$(date +%Y%m%d%H%M%S).csv"
+```
+
+The `--dry-run` line shows the list without changing anything. The file
+lists every trip cleared, with its local start date, category, snap status,
+raw distance and the snapped distance cleared, in metres. Keep it with your
+backups: it is the only record of the old values, and lets the correction be
+reversed without restoring a backup. Each run writes its own list, so keep
+every earlier list too.
+
+Every affected trip's distance goes down, to its raw GPS distance. Where an
+affected trip is business, business miles and the deduction go down with it,
+in every year that holds one, including years already filed.
+
+A disabled account is refused; run the command for it after re-enabling it.
+After a rollback to an earlier release and a later upgrade, run it again,
+since the earlier release stores such distances for trips it snaps. A
+portable export taken before the correction carries the old distances into
+any import, so take a new export afterwards. See
+[osrm.md](docs/osrm.md#clearing-declined-snapped-distances).
+
+### Added
+
+- Each GitHub release attaches an install `compose.yaml` that pins the app
+  image by digest and pulls it. The
+  [minimal Compose installation](docs/install-compose.md) now starts from it
+  and `.env.example` alone, makes `.env` in one block, and lists what the
+  route leaves out and how to add each piece. A minimal install upgrades by
+  downloading the new release's `compose.yaml`, with no `verify_image.sh`.
+
+### Fixed
+
+- A road snap far longer than the trip no longer sets its distance. A walk
+  matched to a car route that detoured along roads showed about four times
+  its raw GPS distance, in the trip, every total and the deduction, although
+  the match was marked low confidence. A snapped route more than 1.5 times
+  the raw GPS distance of a trip without a recording gap is now marked low
+  confidence and the trip keeps its raw distance; the route is still drawn
+  beneath the raw track. Trip Detail reads **Road-snap not used, showing raw
+  GPS distance** for this and for a route that covers too little of the trip
+  (previously **Road-snap incomplete**), and the review card draws the raw
+  track for both. The report caveat now reads "N trip(s) have a
+  low-confidence road snap.", since such a trip has no snapped distance. Trips
+  snapped earlier need the step above
+  ([osrm.md](docs/osrm.md#routes-far-longer-than-the-trip)).
+
+### Migrations
+
+- This release adds no migration; the schema stays at 51. The database image
+  is unchanged from 1.5.1.
+
+### Supported upgrade path
+
+- Every 1.x release upgrades directly, by either path in the
+  [upgrading guide](docs/upgrading.md). `v1.4.0` and earlier also take
+  1.4.1's database image rebuild
+  ([Database image security rebuilds](docs/upgrading.md#database-image-security-rebuilds))
+  and read the notes of each release in between. A 0.x installation first
+  upgrades to `v1.0.0`.
+- Prior-release artifact upgrade gate: release preflight ran the Docker
+  Compose upgrade drill from `v1.5.1`, `v1.5.0`, `v1.4.2` and `v1.4.1` with
+  the database image unchanged, from `v1.4.0`, `v1.3.1`, `v1.3.0`,
+  `v1.2.0`, `v1.1.0` and `v1.0.0` in database image swap mode, and the
+  image-only drill from `v1.0.0`, before this release was tagged.
+
+### Breaking changes
+
+- None. There is no migration and no configuration or environment change.
+
+## [1.5.1] - 2026-11-12
+
+Nothing in this release runs on its own, and there is no step to take after
+upgrading from 1.5.0.
+
+### Fixed
+
+- With an avatar picture set, **Places** often opened with "The heatmap
+  could not load. Change a control to try again.", or without the header
+  avatar: the server refused one of the two as busy because they started
+  together. The avatar no longer competes with a page's own requests,
+  including the trip archive's request that restores a deeper **Load
+  more** on reload. The heatmap now sends one request at a time, so quick
+  control changes no longer refuse each other, and waits and tries again
+  when the server is busy. See
+  [Known issues](docs/known-issues.md#places-heatmap-could-not-load).
+
+### Migrations
+
+- This release adds no migration; the schema stays at 51. The database image
+  is unchanged from 1.5.0.
+
+### Supported upgrade path
+
+- Every 1.x release upgrades directly, by either path in the
+  [upgrading guide](docs/upgrading.md). `v1.4.0` and earlier also take
+  1.4.1's database image rebuild
+  ([Database image security rebuilds](docs/upgrading.md#database-image-security-rebuilds))
+  and read the notes of each release in between. A 0.x installation first
+  upgrades to `v1.0.0`.
+- Prior-release artifact upgrade gate: release preflight ran the Docker
+  Compose upgrade drill from `v1.5.0`, `v1.4.2` and `v1.4.1` with the
+  database image unchanged, from `v1.4.0`, `v1.3.1`, `v1.3.0`, `v1.2.0`,
+  `v1.1.0` and `v1.0.0` in database image swap mode, and the image-only
+  drill from `v1.0.0`, before this release was tagged.
+
+### Breaking changes
+
+- None. There is no migration and no configuration or environment change.
+
+## [1.5.0] - 2026-11-10
+
+Nothing in this release runs on its own. One change can refuse to start an
+installation after upgrading: startup now requires the `DATABASE_URL` role
+to be a superuser (see Fixed). The Compose database role is a superuser, so
+a Compose installation has no step to take. An installation whose
+`DATABASE_URL` names a `BYPASSRLS` role that is not a superuser points it
+back at a superuser role before upgrading. The refusal comes before any
+migration, so nothing is written, and the previous release still starts.
+
+### Added
+
+- **Places** lists each saved place with its trips and miles this year and
+  its last visit. A place's page shows its map and radius and, for a chosen
+  year, its arrivals, departures, trips and miles, a report summary, the
+  trips themselves and the auto-tag rules that name it. A trip from and to
+  the same place counts once.
+- **Places** shows a heatmap of where you go: trip starts and ends, by
+  category and vehicle, or time spent at stays, for chosen dates, grouped
+  into cells about 50 m across.
+- **Calendar** shows a month with each day's miles by category, counted
+  as the Dashboard's week chart counts them. A day opens its trips in the
+  archive. The Dashboard's week and Stats link to it.
+- The trip archive takes a `place` filter, shown as a removable chip, that
+  carries through paging, **Select all matching**, review and both exports.
+  The API v1 export accepts `place` too.
+
+### Changed
+
+- Stats' **Most-used places** notes that it counts trip ends, so a trip from
+  and to one place counts twice. The number is unchanged.
+- `docs/security.md` and `docs/privacy.md` are shorter: what Odograph
+  protects, a hardening checklist and a compromise checklist, then one entry
+  per optional integration and what the logs leave out. The former detail
+  remains in the v1.4.1
+  [security](https://github.com/MeandrousShark/odograph/blob/v1.4.1/docs/security.md)
+  and [privacy](https://github.com/MeandrousShark/odograph/blob/v1.4.1/docs/privacy.md)
+  guides.
+- `docs/configuration.md` and `docs/backups.md` are shorter: one table per
+  group of settings, and the steps to make, schedule, verify and restore a
+  backup, protect `.env` and recover from a failure. The former detail
+  remains in the v1.4.2
+  [configuration](https://github.com/MeandrousShark/odograph/blob/v1.4.2/docs/configuration.md)
+  and [backups](https://github.com/MeandrousShark/odograph/blob/v1.4.2/docs/backups.md)
+  guides.
+- `docs/usage.md` is shorter: what each page is for and its non-obvious
+  rules, not step-by-step clicks. The README and the smaller guides drop
+  repeated and general advice. The former detail remains in the v1.4.2
+  [usage guide](https://github.com/MeandrousShark/odograph/blob/v1.4.2/docs/usage.md).
+
+### Fixed
+
+- Startup now refuses a `DATABASE_URL` role that is not a superuser.
+  Previously a `BYPASSRLS` role passed the check, migrations ran, and first
+  setup or a restore then failed in role setup with "application database
+  setup failed". An installation whose `DATABASE_URL` was later switched to a
+  `BYPASSRLS` role that is not a superuser starts today and will be refused
+  after upgrading; the Compose database role is a superuser and is
+  unaffected. See
+  [account ownership and database roles](docs/configuration.md#account-ownership-and-database-roles).
+
+### Migrations
+
+- This release adds no migration; the schema stays at 51. The database image
+  is unchanged from 1.4.2.
+
+### Supported upgrade path
+
+- Every 1.x release upgrades directly, by either path in the
+  [upgrading guide](docs/upgrading.md). `v1.4.0` and earlier also take
+  1.4.1's database image rebuild
+  ([Database image security rebuilds](docs/upgrading.md#database-image-security-rebuilds))
+  and read the notes of each release in between. A 0.x installation first
+  upgrades to `v1.0.0`.
+- Prior-release artifact upgrade gate: release preflight ran the Docker
+  Compose upgrade drill from `v1.4.2` and `v1.4.1` with the database image
+  unchanged, from `v1.4.0`, `v1.3.1`, `v1.3.0`, `v1.2.0`, `v1.1.0` and
+  `v1.0.0` in database image swap mode, and the image-only drill from
+  `v1.0.0`, before this release was tagged.
+
+### Breaking changes
+
+- A `DATABASE_URL` role that is not a superuser is refused at startup, as
+  described above. Such a role could not finish first setup or a restore.
+  There is no migration and no other configuration or environment change.
+
+## [1.4.2] - 2026-11-09
+
+Nothing in this release runs on its own, and there is no step to take after
+upgrading from 1.4.1.
+
 ### Changed
 
 - Tracking the `v1` image is now a supported upgrade path, with a promise
@@ -22,6 +277,40 @@ reproduced here.
   live at the top of its changelog section; earlier per-version sections
   remain in the
   [v1.4.1 guide](https://github.com/MeandrousShark/odograph/blob/v1.4.1/docs/upgrading.md).
+- A deduction priced with an earlier year's mileage rate, because its own
+  year has none saved, now says so: the dashboard, Trips, Stats, Settings,
+  the report page and workbook, and the monthly summary and filing reminder
+  emails name the year and rate used. No figure changes.
+
+### Security
+
+- Upgrade Debian's `zlib1g` to `1:1.3.dfsg+really1.3.1-1+deb13u1` in the
+  application image for CVE-2026-85091 and CVE-2026-76844. Both are in
+  zlib's `gz*` file write functions, which Python's `zlib` and `gzip`
+  modules do not use; the base image and Python version are unchanged.
+
+### Migrations
+
+- This release adds no migration; the schema stays at 51. The database image
+  is unchanged from 1.4.1.
+
+### Supported upgrade path
+
+- Every 1.x release upgrades directly, by either path in the
+  [upgrading guide](docs/upgrading.md). `v1.4.0` and earlier also take
+  1.4.1's database image rebuild
+  ([Database image security rebuilds](docs/upgrading.md#database-image-security-rebuilds))
+  and read the notes of each release in between. A 0.x installation first
+  upgrades to `v1.0.0`.
+- Prior-release artifact upgrade gate: release preflight ran the Docker
+  Compose upgrade drill from `v1.4.1` with the database image unchanged, from
+  `v1.4.0`, `v1.3.1`, `v1.3.0`, `v1.2.0`, `v1.1.0` and `v1.0.0` in database
+  image swap mode, and the image-only drill from `v1.0.0`, before this
+  release was tagged.
+
+### Breaking changes
+
+- None. There is no migration and no configuration or environment change.
 
 ## [1.4.1] - 2026-11-06
 
@@ -529,7 +818,7 @@ reproduced here.
   New `PREPARATION_SPOOL_DIR` selects the spool root, which must be owned by
   the application user with mode `0700`. Monthly summary and filing reminder
   totals are streamed rather than loaded whole. See
-  [Shared capacity](docs/configuration.md#shared-capacity).
+  [Shared capacity](https://github.com/MeandrousShark/odograph/blob/v1.4.2/docs/configuration.md#shared-capacity).
 - `DETECTOR_TURN_MAX_POINTS` (default `0`, unlimited) defers a device whose
   detector window is too large for one background turn, so other devices and
   accounts keep progressing. Deferred devices are listed under Workers in
@@ -704,7 +993,7 @@ reproduced here.
   deleted during an export can no longer produce an inconsistent bundle.
 - Concurrent backups to the same output are refused instead of overwriting each
   other, and restore inspects the container state before it starts. See
-  [One-off backup](docs/backups.md#one-off-backup).
+  [One-off backup](https://github.com/MeandrousShark/odograph/blob/v1.4.2/docs/backups.md#one-off-backup).
 - Ingest acknowledges and drops a body that is nested too deeply or holds an
   over-long integer instead of failing with a server error, and drops a fix
   whose `tst` is out of range. An out-of-range `acc`, `vel` or `alt`, or a
@@ -794,7 +1083,7 @@ reproduced here.
   messages.
 - Startup refuses `WEB_CONCURRENCY` or `UVICORN_WORKERS` set to anything other
   than one, because shared capacity limits are per process. Unset them or set
-  them to `1`. See [Shared capacity](docs/configuration.md#shared-capacity).
+  them to `1`. See [Shared capacity](https://github.com/MeandrousShark/odograph/blob/v1.4.2/docs/configuration.md#shared-capacity).
 - Startup refuses a `public` schema whose relations do not match the
   application's table list exactly, so move any added table to another
   schema first.

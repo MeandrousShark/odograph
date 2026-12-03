@@ -20,6 +20,7 @@ from app.account_context import AccountPool, AccountPrincipal, account_id
 from app.api_errors import ERRORS
 from app.application_roles import application_role_pools
 from app.expense_ledger import Expense, create_expense, expense_digest
+from app.rates import carried_rate, load_rates
 from app.ui.reports import _build_annual_report_data
 from api_expense_support import seed_ledger
 from test_api_trips_db import OTHER, TEST_DB, TZ_NAME, _bearer, _envelope, _get, _run, _sql
@@ -645,10 +646,13 @@ def test_the_comparison_matches_the_web_annual_report_data():
             assert response.status_code == 200, response.text
             body = response.json()
             report = await _web_report_comparison(state, year)
-            assert body == api_expenses._comparison(year, report).model_dump(mode="json")
+            async with state.pools[state.owner].connection() as conn:
+                rates = await load_rates(conn)
+            assert body == api_expenses._comparison(
+                year, report, carried_rate(rates, year)).model_dump(mode="json")
             assert body["ledger_total"] == format(report.ledger_total, ".2f")
         body = (await _get(state, "/api/v1/expenses/comparison", year=2026)).json()
-        assert body["ledger_total"] == "1261.11"
+        assert body["ledger_total"] == "1281.11"
         assert [line["vehicle_name"] for line in body["vehicles"]] == ["My Car", "Van"]
         car = body["vehicles"][0]
         assert (car["denominator_source"], car["provisional"]) == ("odometer", False)
@@ -657,6 +661,32 @@ def test_the_comparison_matches_the_web_annual_report_data():
         assert theirs["ledger_total"] == "0.00" and theirs["category_totals"] == []
         fixture = json.loads((FIXTURES / "expense_comparison_response.json").read_text())
         assert _without_ids(body) == _without_ids(fixture)
+    _run(check)
+
+
+def test_the_standard_total_counts_only_parking_and_tolls_extras():
+    # The contract world's fully-business fuel is in the actual total and
+    # the fully-business sum, not the standard total.
+    async def check(state):
+        await _seed(state)
+        car = (await _get(state, "/api/v1/expenses/comparison", year=2026)).json()["vehicles"][0]
+        assert car["fully_business_expenses"] == "32.34"
+        assert car["standard_total"] == "50.13"
+        share = Decimal(str(car["business_share"]))
+        assert abs(Decimal(car["actual_total"]) - (Decimal("45.67") * share + Decimal("32.34"))) < Decimal("0.01")
+    _run(check)
+
+
+def test_the_comparison_names_the_carried_rate_year():
+    async def check(state):
+        await _seed(state)
+        for year, carried in ((2025, None), (2026, None), (2027, 2026)):
+            body = (await _get(state, "/api/v1/expenses/comparison", year=year)).json()
+            assert body["carried_rate_year"] == carried, year
+        await _sql(state, "DELETE FROM mileage_rates WHERE year >= 2026")
+        assert (await _get(state, "/api/v1/expenses/comparison", year=2026)).json()["carried_rate_year"] == 2025
+        await _sql(state, "DELETE FROM mileage_rates")
+        assert (await _get(state, "/api/v1/expenses/comparison", year=2026)).json()["carried_rate_year"] is None
     _run(check)
 
 

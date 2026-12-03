@@ -921,6 +921,9 @@
         [
           "expense:fuel",
           "expense:insurance"
+        ],
+        [
+          "expense:fuel_business"
         ]
       ],
       "auth": "owner"

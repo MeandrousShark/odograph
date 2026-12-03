@@ -822,7 +822,8 @@ async def _month_aggregate_exclusion_scenario():
         months_by_key = {(m["year"], m["month_num"]): m for m in response.context["months"]}
         july = months_by_key[(2026, 7)]
 
-        assert july["trip_count"] == 3
+        # The count leaves out Not My Vehicle trips, as total_m does.
+        assert july["trip_count"] == 2
         # total_m excludes only Not My Vehicle trips (not this device's own
         # miles), so the not_deductible trip still counts toward it.
         assert july["total_m"] == pytest.approx(2000.0)

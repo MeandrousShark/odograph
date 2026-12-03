@@ -14,7 +14,8 @@ from app.account_context import account_id
 from app.trip_queries import DISPLAY_DISTANCE_SQL, REPORT_TRIP_COLUMNS, TRIP_COLUMNS, TripFilter
 
 MONTH_AGGREGATE_COLUMNS_SQL = (
-    "count(*) AS trip_count, "
+    "count(*) FILTER (WHERE exclusion IS DISTINCT FROM 'not_my_vehicle') AS trip_count, "
+    "count(*) AS row_count, "
     f"COALESCE(SUM({DISPLAY_DISTANCE_SQL}) FILTER "
     "(WHERE exclusion IS DISTINCT FROM 'not_my_vehicle'), 0) AS total_m, "
     f"COALESCE(SUM({DISPLAY_DISTANCE_SQL}) "

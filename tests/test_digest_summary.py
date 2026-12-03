@@ -13,7 +13,7 @@ from psycopg.errors import QueryCanceled
 from app.digest_summary import DigestSummary, owned_digest_turn
 from app.email_digest import _render
 from app.formatting import format_miles, format_usd
-from app.rates import YearRate
+from app.rates import CarriedRate, YearRate
 from app.report import build_range_report
 
 TZ = ZoneInfo("America/Los_Angeles")
@@ -70,7 +70,7 @@ def test_every_batch_split_matches_exact_oracle_and_complete_bodies(count, rates
         assert bodies(summary, summary.unclassified_trips) == bodies(oracle, oracle.caveats.unclassified_trips)
 
 
-def test_local_boundaries_dst_unclassified_before_exclusion_and_zero_business():
+def test_local_boundaries_dst_unclassified_after_exclusion_and_zero_business():
     timestamps = [datetime(2026, 1, 1, 7, 59, tzinfo=timezone.utc),
                   datetime(2026, 1, 1, 8, tzinfo=timezone.utc),
                   datetime(2026, 3, 8, 9, 59, tzinfo=timezone.utc),
@@ -85,7 +85,7 @@ def test_local_boundaries_dst_unclassified_before_exclusion_and_zero_business():
     rates = {2025: YearRate(.4, .7, 7)}
     summary.finish(rates, 2026)
     oracle = build_range_report(trips, rates, TZ, START, END)
-    assert summary.unclassified_trips == 1
+    assert summary.unclassified_trips == 0 == oracle.caveats.unclassified_trips
     assert exact(summary.business_m) == exact(oracle.business_m)
     assert exact(summary.total_deduction) == exact(oracle.total_deduction)
 
@@ -214,3 +214,11 @@ def test_confirmed_rollback_after_ordinary_preparation_failure_releases_owner(er
         assert rolled_back == [True]
         assert not manager._active["background"] and not manager._leases
     asyncio.run(scenario())
+
+
+def test_digest_summary_records_the_carried_rate():
+    summary = DigestSummary()
+    summary.business_by_month[1] = 1609.344
+    assert summary.finish({2026: YearRate(0.7250)}, 2027).carried_rate == CarriedRate(2027, 2026, 0.7250)
+    assert DigestSummary().finish({2026: YearRate(0.7250)}, 2026).carried_rate is None
+    assert DigestSummary().finish({}, 2027).carried_rate is None
