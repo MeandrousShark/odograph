@@ -13,14 +13,35 @@ The expense comparison's figures change for every year, including years
 already filed (see Fixed). If you filed from the comparison, recheck the
 business share and the standard-method estimate.
 
+The app now exits when it cannot confirm that the database released a lock
+it held, and relies on its supervisor to start it again (see Fixed). The
+shipped `compose.yaml` restarts it. If you run the image another way, check
+its restart policy: under systemd, use one that keeps retrying, such as
+`Restart=always` with `RestartSec=5` and no start limit. The default start
+limit gives up after a few quick failures while the database is still
+down.
+
 ### Added
 
+- Settings diagnostics show when a worker's run in progress started.
 - The API's week dashboard, stats and expense comparison responses carry
   `carried_rate_year`: the year whose mileage rate priced the response's
   year when that year has no rate of its own, otherwise null.
 
 ### Fixed
 
+- A database connection lost during background work, a report or an export
+  no longer stops that work until a manual restart. When the app cannot
+  confirm that the database released the lock the work held, it logs why at
+  critical level and exits after 10 seconds, which closes its connections;
+  before, the work waited forever, held its slot and made shutdown hang.
+  `python -m app.resnap` and `python -m app.reprocess_detector` end with an
+  error in the same case instead of hanging. Pooled connections the
+  database closed while idle are replaced before use.
+- `/healthz` answers `503` with `{"ok": false}`, without querying the
+  database, while the app is about to exit for that reason, when a
+  background worker has stopped, or when a worker's run has been in
+  progress for more than 2 hours. It answered `{"ok": true}` in each case.
 - The odometer-backed business share in the expense comparison no longer
   spans more than the year. It used the nearest readings on either side of
   January 1, so quarterly readings entered a few days late stretched the
