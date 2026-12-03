@@ -38,6 +38,10 @@ down.
   `python -m app.resnap` and `python -m app.reprocess_detector` end with an
   error in the same case instead of hanging. Pooled connections the
   database closed while idle are replaced before use.
+- `psycopg-pool` moves from 3.3.1 to 3.3.3 in `requirements.lock`, and
+  `requirements.txt` now requires 3.3.2 or later. Before 3.3.2, a cancel
+  that arrived while the pool checked a connection was lost, which could
+  hang shutdown with the check above in place.
 - `/healthz` answers `503` with `{"ok": false}`, without querying the
   database, while the app is about to exit for that reason, when a
   background worker has stopped, or when a worker's run has been in
