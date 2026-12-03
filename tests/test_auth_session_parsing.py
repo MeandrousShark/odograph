@@ -219,6 +219,19 @@ def test_legacy_session_without_allowed_email_setting_fails_closed():
     assert request.session == {}
 
 
+def test_legacy_session_after_oidc_is_removed_is_cleared():
+    request, pool = _request(
+        {"legacy_oidc": _verified_legacy(), "csrf": "csrf"}, issuer=""
+    )
+    request.app.state.oauth = None
+
+    with pytest.raises(AuthRedirect):
+        asyncio.run(require_legacy_establishment(request))
+
+    assert request.session == {}
+    assert pool.connection_count == 0
+
+
 @pytest.mark.parametrize(
     "old_user",
     [

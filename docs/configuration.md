@@ -119,7 +119,7 @@ values once. Later `.env` edits to them have no effect.
 | `OIDC_ISSUER` | unset | Exact issuer URL of the OIDC provider. |
 | `OIDC_CLIENT_ID` | unset | OIDC client ID. |
 | `OIDC_CLIENT_SECRET` | unset | OIDC client secret. |
-| `ALLOWED_EMAIL` | unset | While no account exists, lets an OIDC sign-in with this email, verified by the provider, claim the first administrator account. Unset, OIDC sign-in is closed until `create-admin` makes the first account. It does not limit OIDC sign-in once an account exists. |
+| `ALLOWED_EMAIL` | unset | While no account exists, lets an OIDC sign-in with this email, verified by the provider, claim the first administrator account. Unset, OIDC sign-in is closed while no account exists: create the first account with `create-admin` and link the provider afterwards. It does not limit OIDC sign-in once an account exists. |
 | `MOBILE_SIGNIN` | `0` | `1` allows new mobile app sign-ins, over HTTPS. `0` refuses new ones; signed-in apps keep working. See [Mobile app sign-in](accounts.md#mobile-app-sign-in-and-signed-in-apps). |
 | `DEV_NO_AUTH` | `0` | `1` turns authentication off, for development and the local trial. Never set it on a deployed instance. |
 | `DEMO_MODE` | `0` | `1` shows a demo banner, for the local trial. Startup refuses it without `DEV_NO_AUTH=1`. |

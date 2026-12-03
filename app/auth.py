@@ -506,6 +506,7 @@ async def require_legacy_establishment(request: Request) -> dict:
     # refused; the person signs in through the provider again.
     if (
         has_legacy
+        and _legacy_gate(request)
         and _establishable_legacy_session(legacy, cfg)
         and await _legacy_oidc_available(request)
     ):
