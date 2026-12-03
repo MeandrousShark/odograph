@@ -87,6 +87,8 @@ class WorkerReport:
     last_failure_at: datetime | None = None
     last_failure_type: str | None = None
     next_run_at: datetime | None = None
+    # Start of the run in progress, or None between runs.
+    run_started_at: datetime | None = None
     # False only for the standalone CLI path, which has no running app
     # process to ask -- `WorkerStatus` (app/worker.py) lives entirely in
     # that process's memory by design (D7), so a fresh `python -m
@@ -249,6 +251,7 @@ def worker_reports_from_state(state) -> list[WorkerReport]:
             last_failure_at=status.last_failure_at,
             last_failure_type=status.last_failure_type,
             next_run_at=status.next_run_at,
+            run_started_at=getattr(status, "run_started_at", None),
             deferred_devices=tuple(getattr(status, "deferred_devices", ())),
         ))
     return reports
@@ -485,6 +488,8 @@ def render_report_text(
             f" last_failure={worker.last_failure_at} ({worker.last_failure_type})"
             f" next_run={worker.next_run_at}"
         )
+        if worker.run_started_at is not None:
+            lines.append(f"    run_in_progress_since: {worker.run_started_at}")
         if worker.deferred_devices:
             devices = ", ".join(f"account {a} device {d}" for a, d in worker.deferred_devices)
             lines.append(f"    deferred_devices: {len(worker.deferred_devices)} ({devices})")

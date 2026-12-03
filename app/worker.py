@@ -76,11 +76,20 @@ class WorkerStatus:
     last_failure_at: datetime | None = None
     last_failure_type: str | None = None
     next_run_at: datetime | None = None
+    # Start of the run in progress, including time queued for the scheduler.
+    run_started_at: datetime | None = None
     # (account id, device id) pairs the detector deferred for its turn limit.
     deferred_devices: tuple[tuple[int, int], ...] = ()
 
     def record_run(self) -> None:
         self.last_run_at = _utcnow()
+
+    def start_run(self) -> None:
+        self.record_run()
+        self.run_started_at = self.last_run_at
+
+    def finish_run(self) -> None:
+        self.run_started_at = None
 
     def record_success(self) -> None:
         self.last_success_at = _utcnow()
@@ -153,8 +162,13 @@ class _LoopWorker:
         `run_once()` result. No-op by default.
         """
 
+    @property
+    def task_exited(self) -> bool:
+        """True when the loop task ended without stop()."""
+        return self._task is not None and self._task.done()
+
     async def _run_guarded(self) -> None:
-        self.status.record_run()
+        self.status.start_run()
         try:
             result = await self.run_once()
             if result is RUN_SKIPPED:
@@ -166,6 +180,8 @@ class _LoopWorker:
             self._log.exception(self._failure_message)
         else:
             self.status.record_success()
+        finally:
+            self.status.finish_run()
 
     async def _loop(self) -> None:
         raise NotImplementedError
