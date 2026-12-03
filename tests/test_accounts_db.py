@@ -39,14 +39,15 @@ def _endpoint(path: str, method: str):
 
 
 def _request(
-    pool, *, signup=True, session=None, ip="203.0.113.5", limiter=None
+    pool, *, signup=True, session=None, ip="203.0.113.5", limiter=None,
+    allowed_email="",
 ):
     control_pool = getattr(pool, "control_pool", pool)
     runtime_pool = getattr(pool, "runtime_pool", pool)
     cfg = auth_config(TEST_DB,
         initial_admin_signup=signup,
         dev_no_auth=False,
-        allowed_email="",
+        allowed_email=allowed_email,
         oidc_issuer="",
     )
     return SimpleNamespace(
@@ -515,10 +516,13 @@ async def _legacy_session_boundary_scenario():
                 "subject": "subject-1",
                 "name": "Legacy Admin",
                 "email": "admin@example.com",
+                "email_verified": True,
             },
             "csrf": "test-csrf",
         }
-        request = _request(pool, signup=False, session=session)
+        request = _request(
+            pool, signup=False, session=session, allowed_email="admin@example.com"
+        )
         request.app.state.oauth = object()
         request.app.state.config.oidc_issuer = "https://idp.example.com"
 
@@ -545,7 +549,7 @@ def test_legacy_oidc_session_is_non_admin_and_closes_when_account_exists():
     asyncio.run(_legacy_session_boundary_scenario())
 
 
-async def _pre_account_session_bridge_scenario():
+async def _pre_account_session_refused_scenario():
     pool = make_pool(TEST_DB)
     await pool.open(wait=True)
     try:
@@ -554,6 +558,7 @@ async def _pre_account_session_bridge_scenario():
         request = _request(
             pool,
             signup=False,
+            allowed_email="admin@example.com",
             session={
                 "user": {
                     "sub": "subject-1",
@@ -568,19 +573,14 @@ async def _pre_account_session_bridge_scenario():
 
         with pytest.raises(AuthRedirect):
             await require_user(request)
-        user = await require_legacy_establishment(request)
-        assert user["legacy_oidc"] is True
-        assert "user" not in request.session
-        assert request.session["legacy_oidc"] == {
-            "issuer": "https://idp.example.com",
-            "subject": "subject-1",
-            "name": "Existing OIDC Admin",
-            "email": "admin@example.com",
-        }
-        assert request.session["csrf"] != "old-csrf"
+        # A session from before accounts carries no verified email, so it is
+        # cleared and never converted; the person signs in again.
+        with pytest.raises(AuthRedirect):
+            await require_legacy_establishment(request)
+        assert request.session == {}
     finally:
         await pool.close()
 
 
-def test_pre_account_oidc_session_is_bridged_to_explicit_legacy_shape():
-    asyncio.run(_pre_account_session_bridge_scenario())
+def test_pre_account_oidc_session_is_refused_not_converted():
+    asyncio.run(_pre_account_session_refused_scenario())

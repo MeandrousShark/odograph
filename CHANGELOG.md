@@ -21,12 +21,24 @@ its restart policy: under systemd, use one that keeps retrying, such as
 limit gives up after a few quick failures while the database is still
 down.
 
+An install that has no account yet and signs in only through OIDC must set
+`ALLOWED_EMAIL` to the administrator's email, or run `create-admin`, before
+its first sign-in (see Changed).
+
 ### Added
 
 - Settings diagnostics show when a worker's run in progress started.
 - The API's week dashboard, stats and expense comparison responses carry
   `carried_rate_year`: the year whose mileage rate priced the response's
   year when that year has no rate of its own, otherwise null.
+
+### Changed
+
+- While no account exists, OIDC sign-in is offered only when `ALLOWED_EMAIL`
+  is set, and the first administrator account can be claimed over OIDC only
+  with that email and only when the provider reports it as verified
+  (`email_verified`). Otherwise the sign-in page points to `create-admin`.
+  A claim started before upgrading must sign in through the provider again.
 
 ### Fixed
 

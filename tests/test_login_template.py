@@ -54,9 +54,10 @@ def test_legacy_oidc_upgrade_shows_only_oidc_entry():
     assert "/signup" not in body
 
 
-def test_closed_empty_install_points_to_operator_recovery():
+def test_closed_empty_install_points_to_create_admin():
     body = _render()
-    assert "operator recovery command" in body
+    assert "python -m app.manage_account create-admin" in body
+    assert "/login/oidc" not in body
     assert "/setup" not in body
 
 
@@ -74,7 +75,7 @@ def test_login_error_is_generic_and_password_is_not_echoed():
         ({"account_exists": True, "oidc_login_available": True}, 'href="/login/oidc"'),
         ({"signup_available": True}, 'href="/signup"'),
         ({"legacy_oidc_available": True}, 'href="/login/oidc"'),
-        ({}, "operator recovery command"),
+        ({}, "create-admin"),
     ],
 )
 def test_login_availability_states_share_the_auth_page_structure(context, expected_action):

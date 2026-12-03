@@ -44,7 +44,7 @@
 {% endif %}
 
 {% if not account_exists and not signup_available and not legacy_oidc_available %}
-<p class="muted">No administrator account is available. Use the operator recovery command.</p>
+<p class="muted">No administrator account exists yet. The operator creates the first one with <code>python -m app.manage_account create-admin</code>.</p>
 {% endif %}
 </div>
 

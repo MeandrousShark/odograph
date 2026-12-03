@@ -7,9 +7,12 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
+import httpx
 import pytest
+from fastapi import FastAPI, HTTPException, Request, Response
 from psycopg import errors
 from psycopg.rows import dict_row
+from starlette.middleware.sessions import SessionMiddleware
 from starlette.responses import RedirectResponse
 
 import app.auth as auth_module
@@ -383,10 +386,14 @@ async def _legacy_establishment_and_email_fallback_scenario():
                 "subject": "legacy-subject",
                 "email": "provider@example.net",
                 "name": "Legacy User",
+                "email_verified": True,
             },
             "csrf": "csrf",
         }
-        request = _request(pool, oauth_client, session=legacy_session)
+        request = _request(
+            pool, oauth_client, session=legacy_session,
+            allowed_email="provider@example.net",
+        )
         legacy_user = await require_legacy_establishment(request)
         page = await _endpoint("/account/establish", "GET")(
             request, user=legacy_user
@@ -445,12 +452,14 @@ async def _failed_legacy_establishment_scenario(monkeypatch):
         request = _request(
             pool,
             oauth_client,
+            allowed_email="provider@example.net",
             session={
                 "legacy_oidc": {
                     "issuer": "https://idp.example",
                     "subject": "legacy-subject",
                     "email": "provider@example.net",
                     "name": "Legacy User",
+                    "email_verified": True,
                 },
                 "csrf": "csrf",
             },
@@ -534,3 +543,150 @@ async def _no_provider_scenario():
 
 def test_account_security_and_local_password_work_without_oidc_provider():
     asyncio.run(_no_provider_scenario())
+
+
+UNCLAIMED = "This instance is not configured for your account."
+
+
+async def _accountless_claim_gate_scenario():
+    pool = make_pool(TEST_DB)
+    await pool.open(wait=True)
+    try:
+        await reset_db(pool)
+        await bind_auth_test_roles(pool)
+        userinfo = {"sub": "first-subject", "email": "Admin@Example.com", "email_verified": True}
+
+        # No ALLOWED_EMAIL: no OIDC sign-in and no provider contact.
+        oauth_client = _OAuthClient(userinfo)
+        closed = _request(pool, oauth_client)
+        page = await _endpoint("/login", "GET")(closed)
+        assert page.status_code == 200
+        assert b"/login/oidc" not in page.body
+        assert b"create-admin" in page.body
+        with pytest.raises(HTTPException) as login_error:
+            await _endpoint("/login/oidc", "GET")(closed)
+        assert login_error.value.status_code == 404
+        closed.query_params = {"state": "login.closed", "code": "valid"}
+        with pytest.raises(HTTPException) as callback_error:
+            await _endpoint("/auth/callback", "GET")(closed)
+        assert callback_error.value.status_code == 404
+        assert oauth_client.token_calls == 0
+        assert oauth_client.authorize_kwargs is None
+
+        # ALLOWED_EMAIL set: only its verified address may go on to establish.
+        offered = _request(pool, oauth_client, allowed_email="admin@example.com")
+        assert b'href="/login/oidc"' in (await _endpoint("/login", "GET")(offered)).body
+
+        refused = [
+            {**userinfo, "email": "someone@example.com"},
+            {k: v for k, v in userinfo.items() if k != "email_verified"},
+            {**userinfo, "email_verified": False},
+            {**userinfo, "email_verified": "true"},
+        ]
+        for claims in refused:
+            oauth_client.userinfo = claims
+            request = _request(
+                pool, oauth_client, allowed_email="admin@example.com",
+                session={"csrf": "csrf"},
+                query_params={"state": "login.claim", "code": "valid"},
+            )
+            request.app.state.login_limiter = FailedAuthLimiter(1, 900.0)
+            response = await _endpoint("/auth/callback", "GET")(request)
+            assert response.status_code == 403, claims
+            assert UNCLAIMED.encode() in response.body
+            assert "legacy_oidc" not in request.session
+            assert request.app.state.login_limiter.blocked("203.0.113.9")
+
+        oauth_client.userinfo = userinfo
+        request = _request(
+            pool, oauth_client, allowed_email="admin@example.com",
+            query_params={"state": "login.claim", "code": "valid"},
+        )
+        response = await _endpoint("/auth/callback", "GET")(request)
+        assert response.status_code == 303
+        assert response.headers["location"] == "/account/establish"
+        assert request.session["legacy_oidc"]["email_verified"] is True
+        assert (await require_legacy_establishment(request))["legacy_oidc"] is True
+        assert await _account(pool) is None
+    finally:
+        await pool.close()
+
+
+def test_accountless_claim_needs_allowed_email_and_a_verified_provider_email():
+    asyncio.run(_accountless_claim_gate_scenario())
+
+
+def _establish_app(pool, *, allowed_email):
+    template = _request(pool, _OAuthClient(), allowed_email=allowed_email)
+    app = FastAPI()
+    for name, value in vars(template.app.state).items():
+        setattr(app.state, name, value)
+    app.add_middleware(
+        SessionMiddleware, secret_key="test-secret", same_site="lax", https_only=False
+    )
+
+    @app.exception_handler(AuthRedirect)
+    async def _auth_redirect(request: Request, exc: AuthRedirect):
+        return RedirectResponse("/login", status_code=303)
+
+    @app.post("/test/plant-session")
+    async def plant(request: Request):
+        request.session.clear()
+        request.session.update(await request.json())
+        return Response(status_code=204)
+
+    app.include_router(make_router())
+    return app
+
+
+async def _unverified_establish_sessions_scenario():
+    pool = make_pool(TEST_DB)
+    await pool.open(wait=True)
+    try:
+        await reset_db(pool)
+        await bind_auth_test_roles(pool)
+        app = _establish_app(pool, allowed_email="admin@example.com")
+        legacy = {
+            "issuer": "https://idp.example",
+            "subject": "first-subject",
+            "email": "admin@example.com",
+        }
+        sessions = [
+            {"legacy_oidc": legacy, "csrf": "csrf"},
+            {"legacy_oidc": {**legacy, "email_verified": "true"}, "csrf": "csrf"},
+            {"user": {"sub": "first-subject", "email": "admin@example.com"}, "csrf": "csrf"},
+        ]
+        form = {
+            "email": "admin@example.com", "password": "new local password",
+            "password_confirm": "new local password", "csrf_token": "csrf",
+            "display_timezone": "UTC",
+        }
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver", follow_redirects=False
+        ) as client:
+            for session in sessions:
+                await client.post("/test/plant-session", json=session)
+                page = await client.get("/account/establish")
+                assert page.status_code == 303, session
+                assert page.headers["location"] == "/login"
+
+                await client.post("/test/plant-session", json=session)
+                posted = await client.post("/account/establish", data=form)
+                assert posted.status_code == 303, session
+                assert posted.headers["location"] == "/login"
+                assert await _account(pool) is None
+
+            # The verified shape passes the same app, so the refusals above
+            # are the mark and not the harness.
+            await client.post(
+                "/test/plant-session",
+                json={"legacy_oidc": {**legacy, "email_verified": True}, "csrf": "csrf"},
+            )
+            assert (await client.get("/account/establish")).status_code == 200
+    finally:
+        await pool.close()
+
+
+def test_unverified_or_pre_account_session_cannot_open_or_post_establish():
+    asyncio.run(_unverified_establish_sessions_scenario())
