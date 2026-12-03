@@ -51,7 +51,8 @@ class _Pool:
         return _ConnectionContext(self)
 
 
-def _request(session, *, account=None, issuer="https://idp.example.com/"):
+def _request(session, *, account=None, issuer="https://idp.example.com/",
+             allowed_email="admin@example.com"):
     pool = _Pool(account)
     request = SimpleNamespace(
         app=SimpleNamespace(
@@ -59,6 +60,7 @@ def _request(session, *, account=None, issuer="https://idp.example.com/"):
                 config=SimpleNamespace(
                     dev_no_auth=False,
                     initial_admin_signup=False,
+                    allowed_email=allowed_email,
                     oidc_issuer=issuer,
                 ),
                 oauth=object(),
@@ -153,12 +155,7 @@ def test_malformed_or_wrong_issuer_legacy_session_fails_closed(legacy):
 
 def test_configured_issuer_change_invalidates_existing_legacy_cookie():
     request, _ = _request(
-        {
-            "legacy_oidc": {
-                "issuer": "https://idp.example.com",
-                "subject": "subject-1",
-            }
-        },
+        {"legacy_oidc": _verified_legacy()},
         issuer="https://replacement.example.com",
     )
 
@@ -168,21 +165,58 @@ def test_configured_issuer_change_invalidates_existing_legacy_cookie():
     assert request.session == {}
 
 
+def _verified_legacy(**overrides):
+    legacy = {
+        "issuer": "https://idp.example.com",
+        "subject": "subject-1",
+        "name": "Legacy Admin",
+        "email": "Admin@Example.com",
+        "email_verified": True,
+    }
+    legacy.update(overrides)
+    return legacy
+
+
 def test_valid_legacy_session_binds_to_normalized_current_issuer():
-    request, pool = _request(
-        {
-            "legacy_oidc": {
-                "issuer": "https://idp.example.com",
-                "subject": "subject-1",
-                "name": "Legacy Admin",
-            }
-        }
-    )
+    request, pool = _request({"legacy_oidc": _verified_legacy()})
 
     user = asyncio.run(require_legacy_establishment(request))
 
     assert user["legacy_oidc"] is True
     assert pool.connection_count == 1
+
+
+@pytest.mark.parametrize(
+    "legacy",
+    [
+        _verified_legacy(email_verified=None),
+        _verified_legacy(email_verified=False),
+        _verified_legacy(email_verified="true"),
+        _verified_legacy(email_verified=1),
+        _verified_legacy(email=None),
+        _verified_legacy(email="other@example.com"),
+        {k: v for k, v in _verified_legacy().items() if k != "email_verified"},
+    ],
+)
+def test_legacy_session_without_verified_allowed_email_fails_closed(legacy):
+    request, pool = _request({"legacy_oidc": legacy, "csrf": "csrf"})
+
+    with pytest.raises(AuthRedirect):
+        asyncio.run(require_legacy_establishment(request))
+
+    assert request.session == {}
+    assert pool.connection_count == 0
+
+
+def test_legacy_session_without_allowed_email_setting_fails_closed():
+    request, _ = _request(
+        {"legacy_oidc": _verified_legacy(), "csrf": "csrf"}, allowed_email=""
+    )
+
+    with pytest.raises(AuthRedirect):
+        asyncio.run(require_legacy_establishment(request))
+
+    assert request.session == {}
 
 
 @pytest.mark.parametrize(
@@ -195,9 +229,10 @@ def test_valid_legacy_session_binds_to_normalized_current_issuer():
         {"sub": ""},
         {"sub": 1},
         {"sub": False},
+        {"sub": "subject-1", "name": "Old Admin", "email": "admin@example.com"},
     ],
 )
-def test_malformed_pre_m9_user_session_fails_closed(old_user):
+def test_pre_account_user_session_is_cleared_and_never_converted(old_user):
     request, pool = _request({"user": old_user, "csrf": "csrf"})
 
     with pytest.raises(AuthRedirect):
