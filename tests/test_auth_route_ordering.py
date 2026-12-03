@@ -145,7 +145,7 @@ class _FakeOAuth:
     pocketid = _FakeOAuthClient()
 
 
-def _bare_app(*, signup: bool, oidc: bool, account=None, linked=False):
+def _bare_app(*, signup: bool, oidc: bool, account=None, linked=False, allowed_email=""):
     app = FastAPI()
     app.add_middleware(
         SessionMiddleware, secret_key="test-secret", same_site="lax", https_only=False
@@ -154,7 +154,7 @@ def _bare_app(*, signup: bool, oidc: bool, account=None, linked=False):
         dev_no_auth=False,
         display_tz="UTC",
         initial_admin_signup=signup,
-        allowed_email="",
+        allowed_email=allowed_email,
         oidc_configured=oidc,
         oidc_issuer="https://idp.example.com",
     )
@@ -186,10 +186,28 @@ def test_fresh_install_exposes_signup_but_not_legacy_oidc():
     assert asyncio.run(_get(app, "/auth/callback")).status_code == 404
 
 
-def test_upgrade_default_closes_signup_and_preserves_legacy_oidc():
-    app = _bare_app(signup=False, oidc=True)
+def test_upgrade_default_closes_signup_and_keeps_legacy_oidc_with_allowed_email():
+    app = _bare_app(signup=False, oidc=True, allowed_email="admin@example.com")
     assert asyncio.run(_get(app, "/signup")).status_code == 404
     assert asyncio.run(_get(app, "/login/oidc")).status_code == 303
+
+
+def test_accountless_oidc_without_allowed_email_closes_oidc_sign_in():
+    app = _bare_app(signup=False, oidc=True)
+    assert asyncio.run(_get(app, "/signup")).status_code == 404
+    assert asyncio.run(_get(app, "/login/oidc")).status_code == 404
+    assert asyncio.run(_get(app, "/auth/callback?state=login.x&code=y")).status_code == 404
+
+    rendered = []
+    app.state.templates = SimpleNamespace(
+        TemplateResponse=lambda request, name, context, status_code=200: (
+            rendered.append(context) or PlainTextResponse(name, status_code=status_code)
+        )
+    )
+    assert asyncio.run(_get(app, "/login")).status_code == 200
+    assert rendered[-1]["legacy_oidc_available"] is False
+    assert rendered[-1]["oidc_login_available"] is False
+    assert rendered[-1]["signup_available"] is False
 
 
 def test_existing_unlinked_account_closes_signup_and_oidc_login():
