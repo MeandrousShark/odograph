@@ -63,7 +63,9 @@ creating `odograph`, remove that new directory and run it again. The secrets
 reach `.env` only through the shell's `printf` builtin, never a process
 argument; `grep` and `printf` work the same on Linux and macOS. The fixed
 project name keeps the database volume if you move the directory, and
-`INITIAL_ADMIN_SIGNUP=0` keeps browser signup closed. The wait covers startup
+`INITIAL_ADMIN_SIGNUP=0` keeps browser signup closed, and with
+`ALLOWED_EMAIL` unset no OIDC sign-in can claim the first account
+([Signup](security.md#what-odograph-protects)). The wait covers startup
 migrations, which run before `/healthz` answers.
 
 `compose.yaml` comes from the release page, not the repository: that copy

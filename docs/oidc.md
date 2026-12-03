@@ -49,4 +49,9 @@ after sign-in.
 
 ## Older OIDC-only installations
 
-Before moving an older OIDC-only installation, read [Upgrading](upgrading.md).
+While no account exists, OIDC sign-in is offered only when `ALLOWED_EMAIL` is
+set, and only that email, verified by the provider, can claim the first
+administrator account. Otherwise create it with `create-admin`
+([Signup](security.md#what-odograph-protects)) and link the provider
+afterwards. Before moving an older OIDC-only installation, read
+[Upgrading](upgrading.md).

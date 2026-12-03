@@ -170,7 +170,9 @@ docker compose exec app python -m app.manage_account create-admin
 ```
 
 Keep `INITIAL_ADMIN_SIGNUP=0`, so the public `/signup` route never lets an
-unknown visitor create the first account.
+unknown visitor create the first account. An OIDC sign-in can claim it only
+when `ALLOWED_EMAIL` is set and the provider verified that email; see
+[Signup](docs/security.md#what-odograph-protects).
 
 ## Set up HTTPS
 
