@@ -53,12 +53,13 @@ def _begin(reason: str) -> None:
         if _reason is not None:
             return
         _reason = reason
-        log.critical("%s; exiting in %g s so the database connections close", reason, GRACE_S)
         # A thread, not the event loop: the loop may be blocked, closed, or
-        # stuck in a shutdown that waits on the retained tasks.
+        # stuck in a shutdown that waits on the retained tasks. It starts
+        # before the log call, which could block on a stuck stream.
         _timer = threading.Timer(GRACE_S, _end, args=(_exit,))
         _timer.daemon = True
         _timer.start()
+    log.critical("%s; exiting in %g s so the database connections close", reason, GRACE_S)
 
 
 def _flush_logs() -> None:
