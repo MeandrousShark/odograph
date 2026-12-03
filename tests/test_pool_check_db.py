@@ -7,7 +7,7 @@ import os
 import pytest
 
 from app.account_context import control_connection
-from app.application_roles import application_role_pools, prepare_application_roles
+from app.application_roles import application_role_pools
 from app.db import make_pool
 from conftest import reset_db
 
@@ -27,9 +27,6 @@ def test_terminated_idle_connections_are_replaced_at_the_next_checkout():
         await owner.open(wait=True)
         try:
             await reset_db(owner)
-            async with owner.connection() as conn:
-                await conn.execute("DROP SCHEMA IF EXISTS odograph_service CASCADE")
-            await prepare_application_roles(TEST_DB)
             async with application_role_pools(TEST_DB) as pools:
                 for pool in (pools.control, pools.runtime):
                     # Each pool holds one idle connection, so the next checkout reuses it.
