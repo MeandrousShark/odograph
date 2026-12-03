@@ -1,0 +1,96 @@
+"""End the process when a lease release cannot be confirmed.
+
+A closed client cannot confirm that the server ended its transaction or
+released its advisory lock, so purge exclusion stays unknown until the
+process ends and every connection closes. The task that saw the fault keeps
+its admission and lease by never returning, and the process exits after a
+short grace so its supervisor can start it again.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import sys
+import threading
+from typing import NoReturn
+
+GRACE_S = 10.0
+EXIT_STATUS = 1
+# Bounds the log flush so a blocked log stream cannot hold the exit.
+FLUSH_S = 2.0
+
+log = logging.getLogger(__name__)
+
+_lock = threading.Lock()
+_reason: str | None = None
+_timer: threading.Timer | None = None
+# Replaced in tests; the timer keeps the function it started with.
+_exit = os._exit
+
+
+def retained() -> bool:
+    return _reason is not None
+
+
+async def retain_process(reason: str) -> NoReturn:
+    """Never return, and end the process after the grace.
+
+    Cancellation is swallowed: the caller's admission and lease must stay
+    held until the process ends.
+    """
+    _begin(reason)
+    while True:
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            continue
+
+
+def _begin(reason: str) -> None:
+    global _reason, _timer
+    with _lock:
+        if _reason is not None:
+            return
+        _reason = reason
+        log.critical("%s; exiting in %g s so the database connections close", reason, GRACE_S)
+        # A thread, not the event loop: the loop may be blocked, closed, or
+        # stuck in a shutdown that waits on the retained tasks.
+        _timer = threading.Timer(GRACE_S, _end, args=(_exit,))
+        _timer.daemon = True
+        _timer.start()
+
+
+def _flush_logs() -> None:
+    loggers = [logging.getLogger()] + [
+        item for item in list(logging.Logger.manager.loggerDict.values())
+        if isinstance(item, logging.Logger)]
+    for logger in loggers:
+        for handler in list(logger.handlers):
+            try:
+                handler.flush()
+            except Exception:
+                pass
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+
+
+def _end(exit_function) -> None:
+    try:
+        flusher = threading.Thread(target=_flush_logs, daemon=True)
+        flusher.start()
+        flusher.join(FLUSH_S)
+    finally:
+        exit_function(EXIT_STATUS)
+
+
+def _reset() -> None:
+    """Test support: cancel the timer and forget the retained state."""
+    global _reason, _timer
+    with _lock:
+        if _timer is not None:
+            _timer.cancel()
+        _reason = _timer = None
