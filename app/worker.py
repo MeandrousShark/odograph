@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -78,6 +79,8 @@ class WorkerStatus:
     next_run_at: datetime | None = None
     # Start of the run in progress, including time queued for the scheduler.
     run_started_at: datetime | None = None
+    # The same start on the monotonic clock, for elapsed-time checks.
+    run_started_monotonic: float | None = None
     # (account id, device id) pairs the detector deferred for its turn limit.
     deferred_devices: tuple[tuple[int, int], ...] = ()
 
@@ -87,9 +90,11 @@ class WorkerStatus:
     def start_run(self) -> None:
         self.record_run()
         self.run_started_at = self.last_run_at
+        self.run_started_monotonic = time.monotonic()
 
     def finish_run(self) -> None:
         self.run_started_at = None
+        self.run_started_monotonic = None
 
     def record_success(self) -> None:
         self.last_success_at = _utcnow()

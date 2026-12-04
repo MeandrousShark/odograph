@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -114,10 +116,20 @@ def test_exited_worker_task_is_unhealthy_without_a_connection():
     assert response.status_code == 503 and response.json() == {"ok": False}
 
 
+def _started(status, monotonic_age_s, wall_age=None):
+    """Start a run monotonic_age_s ago, with a wall-clock start wall_age ago."""
+    status.run_started_monotonic = time.monotonic() - monotonic_age_s
+    age = timedelta(seconds=monotonic_age_s) if wall_age is None else wall_age
+    status.run_started_at = datetime.now(timezone.utc) - age
+
+
+STALE_S = main.STALE_RUN.total_seconds()
+
+
 def test_stale_run_is_unhealthy_without_a_connection():
     app = _app(NoBorrowPool())
     worker = _Worker()
-    worker.status.run_started_at = datetime.now(timezone.utc) - main.STALE_RUN - timedelta(seconds=1)
+    _started(worker.status, STALE_S + 1)
     app.state.detector_scheduler = worker
     response = asyncio.run(_get(app))
     assert response.status_code == 503 and response.json() == {"ok": False}
@@ -127,9 +139,44 @@ def test_run_within_the_threshold_is_healthy():
     pool = SelectPool()
     app = _app(pool)
     worker = _Worker()
-    worker.status.run_started_at = datetime.now(timezone.utc) - main.STALE_RUN + timedelta(minutes=1)
+    _started(worker.status, STALE_S - 60)
     app.state.detector_scheduler = worker
     response = asyncio.run(_get(app))
+    assert response.status_code == 200 and response.json() == {"ok": True}
+
+
+def test_a_wall_clock_jump_alone_does_not_make_a_run_stale():
+    app = _app(SelectPool())
+    worker = _Worker()
+    _started(worker.status, 1, wall_age=main.STALE_RUN + timedelta(hours=1))
+    app.state.detector_scheduler = worker
+    response = asyncio.run(_get(app))
+    assert response.status_code == 200 and response.json() == {"ok": True}
+
+
+def test_wall_clock_start_is_used_without_a_monotonic_one():
+    app = _app(NoBorrowPool())
+    worker = _Worker()
+    worker.status.run_started_at = datetime.now(timezone.utc) - main.STALE_RUN - timedelta(seconds=1)
+    app.state.detector_scheduler = worker
+    response = asyncio.run(_get(app))
+    assert response.status_code == 503 and response.json() == {"ok": False}
+
+
+def test_disabled_and_cleanly_stopped_workers_are_healthy():
+    async def scenario():
+        app = _app(SelectPool())
+        app.state.snap_worker = None
+        stopped = _Worker()
+        app.state.geocode_worker = stopped
+        app.state.retention_worker = SimpleNamespace(task_exited=False, status=None)
+        await stopped.start()
+        await asyncio.sleep(0.01)
+        await stopped.stop()
+        assert not stopped.task_exited
+        return await _get(app)
+
+    response = asyncio.run(scenario())
     assert response.status_code == 200 and response.json() == {"ok": True}
 
 
@@ -140,9 +187,9 @@ def test_reason_is_logged_once_on_change_and_once_on_clear(caplog):
     app.state.retention_worker = worker
 
     async def scenario():
-        worker.status.run_started_at = datetime.now(timezone.utc) - main.STALE_RUN - timedelta(seconds=1)
+        _started(worker.status, STALE_S + 1)
         unhealthy = [await _get(app) for _ in range(3)]
-        worker.status.run_started_at = None
+        worker.status.finish_run()
         healthy = [await _get(app) for _ in range(3)]
         return unhealthy, healthy
 

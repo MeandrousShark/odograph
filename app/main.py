@@ -4,6 +4,7 @@ import calendar
 import logging
 import pathlib
 import secrets
+import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -78,23 +79,27 @@ BASE_DIR = pathlib.Path(__file__).resolve().parent.parent
 STALE_RUN = timedelta(hours=2)
 
 
-def _stale_run(status, now: datetime) -> bool:
-    started = getattr(status, "run_started_at", None)
-    return started is not None and now - started > STALE_RUN
+def _stale_run(status) -> bool:
+    if status is None:
+        return False
+    started = getattr(status, "run_started_monotonic", None)
+    if started is not None:
+        return time.monotonic() - started > STALE_RUN.total_seconds()
+    started_at = getattr(status, "run_started_at", None)
+    return started_at is not None and datetime.now(timezone.utc) - started_at > STALE_RUN
 
 
 def process_unhealthy_reason(state) -> str | None:
     """Why this process cannot serve, from memory only, or None."""
     if process_retention.retained():
         return "process retained after an unconfirmed lease cleanup"
-    now = datetime.now(timezone.utc)
     for attr, label in WORKER_SPECS:
         worker = getattr(state, attr, None)
         if worker is None:
             continue
         if getattr(worker, "task_exited", False):
             return f"{label} worker task exited"
-        if _stale_run(worker.status, now):
+        if _stale_run(getattr(worker, "status", None)):
             return f"{label} worker run in progress longer than {STALE_RUN}"
     return None
 

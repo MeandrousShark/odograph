@@ -25,6 +25,7 @@ class _Loop(PokeSweepWorker):
 
     async def run_once(self):
         self.seen = self.status.run_started_at
+        self.seen_monotonic = self.status.run_started_monotonic
         if self.outcome == "failure":
             raise ValueError("failed")
         return RUN_SKIPPED if self.outcome == "skip" else None
@@ -37,6 +38,7 @@ def _account_worker(outcome):
 
     async def run_turn():
         worker.seen = worker.status.run_started_at
+        worker.seen_monotonic = worker.status.run_started_monotonic
         if outcome == "failure":
             raise ValueError("failed")
         return TurnOutcome(skipped=outcome == "skip")
@@ -52,7 +54,8 @@ def test_guarded_run_sets_and_clears_the_start_time(build, outcome):
     assert worker.status.run_started_at is None
     asyncio.run(worker._run_guarded())
     assert worker.seen is not None and worker.seen == worker.status.last_run_at
-    assert worker.status.run_started_at is None
+    assert worker.seen_monotonic is not None
+    assert worker.status.run_started_at is None and worker.status.run_started_monotonic is None
     recorded = {"success": worker.status.last_success_at, "skip": worker.status.last_skip_at,
                 "failure": worker.status.last_failure_at}
     assert recorded[outcome] is not None
@@ -82,4 +85,4 @@ def test_cancelled_run_clears_the_start_time(build):
             await task
 
     asyncio.run(scenario())
-    assert worker.status.run_started_at is None
+    assert worker.status.run_started_at is None and worker.status.run_started_monotonic is None
