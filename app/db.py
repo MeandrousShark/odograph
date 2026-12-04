@@ -12,21 +12,58 @@ MIGRATIONS_DIR = pathlib.Path(__file__).resolve().parent.parent / "migrations"
 
 MIGRATION_FILENAME_RE = re.compile(r"^\d+_")
 
-# These use PostgreSQL's single-bigint namespace. Its two-int namespace is
-# separate. Detector/import/structural mutations hold this key shared with a
-# per-account key (app/detector/lock.py); exclusive holders still exclude all.
+# Advisory-lock registry: every key in use. PostgreSQL keeps the single-bigint
+# and two-int (class, key) namespaces apart. Add any new key here.
+#
+# Single-bigint keys, taken by pg_advisory_xact_lock unless noted:
+#   0x6D696C6531  DETECTOR_ADVISORY_LOCK_KEY: held shared by detector, import
+#                 and structural trip mutations (app/detector/lock.py);
+#                 exclusive holders (an older process during upgrade,
+#                 scripts/sql/cleanup_test_device.sql) exclude every account.
+#   0x6D696C6537  TRACKING_PROVISION_LOCK_KEY: tracking device and alias
+#                 provisioning (app/tracking.py, cleanup_test_device.sql).
+#   901405        NUDGE_ADVISORY_LOCK_KEY: weekly nudge run and its prepared
+#                 delivery (app/nudge.py, app/ntfy_preparation.py).
+#   901406        ODOMETER_REMINDER_ADVISORY_LOCK_KEY: odometer reminder run and
+#                 its prepared delivery (app/odometer_reminder.py,
+#                 app/ntfy_preparation.py).
+#   901407        EMAIL_DIGEST_ADVISORY_LOCK_KEY: email digest runs
+#                 (app/email_digest.py).
+#   901408        RUN_MIGRATIONS_ADVISORY_LOCK_KEY: one migration runner at a
+#                 time (run_migrations below).
+#   901409        ROLE_SETUP_ADVISORY_LOCK_KEY: application role setup and
+#                 contract checks (app/role_setup.py, app/application_roles.py).
+#   -account_id   Per-account work lease, always negative so it cannot meet a
+#                 positive key. Held shared by external and report account work
+#                 (app/account_work.py: transaction-scoped, and session-scoped
+#                 with an explicit unlock for reports). Account purge takes it
+#                 exclusive with a try-lock and refuses while one is held
+#                 (scripts/sql/account_lifecycle.sql).
+#
+# Two-int keys (class, key); a hash collision only serializes unrelated work:
+#   901410, hashtext(email)       INVITATION_EMAIL_LOCK_CLASS_ID: one
+#                                 invitation operation per target email
+#                                 (scripts/sql/member_invitations.sql).
+#   901411, 1                     OIDC attempts and action proofs: start and
+#                                 reauth finish (scripts/sql/oidc_attempts.sql).
+#   901411, hashtext(admin id)    member invitation issue and resend, per
+#                                 inviting admin
+#                                 (scripts/sql/member_invitations.sql).
+#   901412, 1                     account lifecycle: enable and disable,
+#                                 deletion request and cancel, purge
+#                                 (scripts/sql/account_lifecycle.sql).
+#   901413, 1                     mobile authorization request cap check
+#                                 (migrations/049_mobile_authorization.sql).
+#   901413, hashtext(account id)  DETECTOR_ACCOUNT_LOCK_CLASS_ID: per-account
+#                                 detector exclusion (app/detector/lock.py).
 DETECTOR_ADVISORY_LOCK_KEY = 0x6D696C6531  # "mile1"
 TRACKING_PROVISION_LOCK_KEY = 0x6D696C6537
 NUDGE_ADVISORY_LOCK_KEY = 901405
 ODOMETER_REMINDER_ADVISORY_LOCK_KEY = 901406
 EMAIL_DIGEST_ADVISORY_LOCK_KEY = 901407
 RUN_MIGRATIONS_ADVISORY_LOCK_KEY = 901408
-
 ROLE_SETUP_ADVISORY_LOCK_KEY = 901409
-
-# Two-int namespace. Hash collisions only serialize unrelated email targets.
 INVITATION_EMAIL_LOCK_CLASS_ID = 901410
-# Two-int namespace. Hash collisions only serialize two accounts' detectors.
 DETECTOR_ACCOUNT_LOCK_CLASS_ID = 901413
 
 
