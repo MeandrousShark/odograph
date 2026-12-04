@@ -41,6 +41,8 @@ its first sign-in (see Changed).
   with that email and only when the provider reports it as verified
   (`email_verified`). Otherwise the sign-in page points to `create-admin`.
   A claim started before upgrading must sign in through the provider again.
+- Fixes dated before 2010, as from a device with an unset clock, are now
+  dropped on `/ingest` and `/ingest/traccar`; the message is still archived.
 
 ### Fixed
 
