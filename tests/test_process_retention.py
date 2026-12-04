@@ -452,3 +452,42 @@ def test_digest_turn_parks_on_an_error_with_no_sqlstate_after_preparation(parks,
     with pytest.raises(Parked if parked else type(error)):
         asyncio.run(digest_summary.owned_digest_turn(turn))
     assert parks == ([DIGEST] if parked else [])
+
+
+async def _parks(reason):
+    task = asyncio.create_task(process_retention.retain_process(reason))
+    for _ in range(3):
+        await asyncio.sleep(0)
+        task.cancel()
+    await asyncio.sleep(0.01)
+    assert not task.done()
+    assert process_retention.retained()
+    _release(task)
+    with pytest.raises(Parked):
+        await task
+
+
+def test_a_raising_log_handler_does_not_unwind_the_caller(monkeypatch):
+    class Raising(logging.Handler):
+        def handle(self, record):
+            raise RuntimeError("log handler failed")
+
+    monkeypatch.setattr(process_retention, "GRACE_S", 60)
+    handler = Raising()
+    logging.getLogger("app.process_retention").addHandler(handler)
+    try:
+        asyncio.run(_parks("raising handler"))
+    finally:
+        logging.getLogger("app.process_retention").removeHandler(handler)
+    assert process_retention._timer is not None
+
+
+def test_a_timer_that_cannot_start_still_parks(monkeypatch, caplog):
+    def fail(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(process_retention.threading.Timer, "start", fail)
+    caplog.set_level(logging.CRITICAL, logger="app.process_retention")
+    asyncio.run(_parks("no timer"))
+    assert process_retention._timer is None
+    assert "did not start" in caplog.text

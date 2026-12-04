@@ -48,18 +48,33 @@ async def retain_process(reason: str) -> NoReturn:
 
 
 def _begin(reason: str) -> None:
+    """Never raises: the caller must still reach the park."""
     global _reason, _timer
     with _lock:
         if _reason is not None:
             return
         _reason = reason
+        started = False
         # A thread, not the event loop: the loop may be blocked, closed, or
         # stuck in a shutdown that waits on the retained tasks. It starts
         # before the log call, which could block on a stuck stream.
-        _timer = threading.Timer(GRACE_S, _end, args=(_exit,))
-        _timer.daemon = True
-        _timer.start()
-    log.critical("%s; exiting in %g s so the database connections close", reason, GRACE_S)
+        try:
+            timer = threading.Timer(GRACE_S, _end, args=(_exit,))
+            timer.daemon = True
+            timer.start()
+            _timer, started = timer, True
+        except Exception:
+            # The process stays retained without an exit and waits for its
+            # supervisor or operator to end it.
+            _timer = None
+    try:
+        if not started:
+            log.critical("%s; the exit timer did not start, so the process stays retained "
+                         "until it is restarted", reason)
+        else:
+            log.critical("%s; exiting in %g s so the database connections close", reason, GRACE_S)
+    except Exception:
+        pass
 
 
 def _flush_logs() -> None:
