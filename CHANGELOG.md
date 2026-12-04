@@ -13,12 +13,23 @@ The expense comparison's figures change for every year, including years
 already filed (see Fixed). If you filed from the comparison, recheck the
 business share and the standard-method estimate.
 
+The app now exits when it cannot confirm that the database released a lock
+it held, and relies on its supervisor to start it again (see Fixed). The
+shipped `compose.yaml` restarts it. If you run the image another way, check
+its restart policy: under systemd, use one that keeps retrying, such as
+`Restart=always` with `RestartSec=5` and `StartLimitIntervalSec=0`. The
+default start limit gives up after a few quick failures while the database
+is still down. Podman does not restart a container while a container it
+depends on is stopped: if you stopped or killed the database container
+yourself, start the app again after it.
+
 An install that has no account yet and signs in only through OIDC must set
 `ALLOWED_EMAIL` to the administrator's email, or run `create-admin`, before
 its first sign-in (see Changed).
 
 ### Added
 
+- Settings diagnostics show when a worker's run in progress started.
 - The API's week dashboard, stats and expense comparison responses carry
   `carried_rate_year`: the year whose mileage rate priced the response's
   year when that year has no rate of its own, otherwise null.
@@ -35,6 +46,22 @@ its first sign-in (see Changed).
 
 ### Fixed
 
+- A database connection lost during background work, a report or an export
+  no longer stops that work until a manual restart. When the app cannot
+  confirm that the database released the lock the work held, it logs why at
+  critical level and exits after 10 seconds, which closes its connections;
+  before, the work waited forever, held its slot and made shutdown hang.
+  `python -m app.resnap` and `python -m app.reprocess_detector` end with an
+  error in the same case instead of hanging. Pooled connections the
+  database closed while idle are replaced before use.
+- `psycopg-pool` moves from 3.3.1 to 3.3.3 in `requirements.lock`, and
+  `requirements.txt` now requires 3.3.2 or later. Before 3.3.2, a cancel
+  that arrived while the pool checked a connection was lost, which could
+  hang shutdown with the check above in place.
+- `/healthz` answers `503` with `{"ok": false}`, without querying the
+  database, while the app is about to exit for that reason or when a
+  background worker has stopped unexpectedly. It answered `{"ok": true}` in
+  both cases.
 - The odometer-backed business share in the expense comparison no longer
   spans more than the year. It used the nearest readings on either side of
   January 1, so quarterly readings entered a few days late stretched the
