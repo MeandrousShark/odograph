@@ -159,6 +159,6 @@ def test_reason_is_logged_once_on_change_and_once_on_clear(caplog):
     assert [r.status_code for r in healthy] == [200] * 3
     messages = [r.getMessage() for r in caplog.records if r.name == "app.main" and "healthz" in r.getMessage()]
     assert len(messages) == 2
-    assert "unhealthy" in messages[0] and "retention worker run in progress" in messages[0]
+    assert "unhealthy" in messages[0] and "process retained" in messages[0]
     assert "healthy again" in messages[1]
     assert all(r.json().keys() == {"ok"} for r in unhealthy)
