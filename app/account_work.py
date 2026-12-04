@@ -1,11 +1,11 @@
 """Cross-process leases for admitted external work that can outlive a caller."""
-import asyncio
 import logging
 from contextlib import asynccontextmanager, nullcontext
 
 from psycopg import InterfaceError, OperationalError
 
 from app.account_context import AccountPrincipal
+from app.process_retention import retain_process
 from app.role_setup import _SafeConnection
 
 log = logging.getLogger(__name__)
@@ -51,11 +51,7 @@ async def external_account_work(pool, *account_ids: int):
                 raise
             log.error('external lease backend cleanup unconfirmed (%s)', type(exc).__name__)
             # A closed client cannot acknowledge the server's transaction end.
-            while True:
-                try:
-                    await asyncio.Future()
-                except asyncio.CancelledError:
-                    continue
+            await retain_process('external lease backend cleanup unconfirmed')
 
 
 @asynccontextmanager
@@ -87,20 +83,12 @@ async def report_account_work(pool, principal: AccountPrincipal):
                     except BaseException as exc:
                         log.error('report lease cleanup unconfirmed (%s)', type(exc).__name__)
                         # Closing a client socket does not acknowledge server unlock.
-                        # Preserve the serving owner and lease until process recovery.
-                        while True:
-                            try:
-                                await asyncio.Future()
-                            except asyncio.CancelledError:
-                                continue
+                        # Preserve the serving owner and lease until the process ends.
+                        await retain_process('report lease cleanup unconfirmed')
                     if entered and not unlocked:
                         raise RuntimeError('report lease was not held at cleanup')
         except (OperationalError, InterfaceError) as exc:
             if exc.sqlstate is not None:
                 raise
             log.error('report lease backend cleanup unconfirmed (%s)', type(exc).__name__)
-            while True:
-                try:
-                    await asyncio.Future()
-                except asyncio.CancelledError:
-                    continue
+            await retain_process('report lease backend cleanup unconfirmed')

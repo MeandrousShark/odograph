@@ -317,7 +317,8 @@ def _callback_app(*, trusted_hosts):
     app.state.config = SimpleNamespace(
         dev_no_auth=False,
         initial_admin_signup=False,
-        allowed_email="",
+        # Accountless OIDC sign-in exists only with ALLOWED_EMAIL set.
+        allowed_email="admin@example.com",
         oidc_issuer="https://idp.example.com",
     )
     app.state.oauth = SimpleNamespace(pocketid=_RejectingOAuthClient())

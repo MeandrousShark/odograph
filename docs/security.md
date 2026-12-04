@@ -20,7 +20,11 @@ nothing here defends against a hostile operator.
   [Sessions and sign out everywhere](accounts.md#sessions-and-sign-out-everywhere)
   covers what ends a session.
 - **Signup.** `/signup` works only when `INITIAL_ADMIN_SIGNUP=1` and no
-  account has ever been created. Members join only by invitation.
+  account has ever been created; `INITIAL_ADMIN_SIGNUP=0` closes it. While
+  no account exists, an OIDC sign-in can claim the first account only when
+  `ALLOWED_EMAIL` is set and the provider reports that email as verified;
+  otherwise the first account is made with `create-admin`. Members join
+  only by invitation.
 - **Device credentials.** Each tracking device has its own password, stored as
   a hash and shown once. It can submit location for that device only; it
   cannot sign in or read trips. Replacing or revoking it in

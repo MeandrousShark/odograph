@@ -135,6 +135,16 @@ def _shared_template_bytecode():
 
 
 @pytest.fixture(autouse=True)
+def _process_retention_never_exits(monkeypatch):
+    """A retained lease ends the process; a test must never end pytest."""
+    from app import process_retention
+
+    monkeypatch.setattr(process_retention, "_exit", lambda status: None)
+    yield
+    process_retention._reset()
+
+
+@pytest.fixture(autouse=True)
 def _explicit_domain_capacity(monkeypatch, request):
     """Give legacy domain fixtures explicit owners without a serving bypass.
 

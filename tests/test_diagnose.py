@@ -528,3 +528,37 @@ def test_detector_deferred_devices_reach_the_report_without_location_data():
     assert status.deferred_devices == ()
     rendered = render_report_text(asyncio.run(build_report(_config(), pool, state)))
     assert "deferred_devices" not in rendered
+
+
+def test_a_run_in_progress_reaches_the_report_text_and_the_settings_page():
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+    from app.main import make_templates
+
+    status = WorkerStatus(label="snap")
+    status.start_run()
+    state = SimpleNamespace(snap_worker=SimpleNamespace(status=status))
+    snap = next(w for w in worker_reports_from_state(state) if w.name == "snap")
+    assert snap.run_started_at == status.run_started_at
+    assert snap.run_started_at.tzinfo is timezone.utc
+
+    pool = _Pool(connection=_Connection(rows=[(v,) for v in _expected_migration_versions()]))
+    report = asyncio.run(build_report(_config(), pool, state))
+    assert f"run_in_progress_since: {status.run_started_at}" in render_report_text(report)
+
+    templates = make_templates(SimpleNamespace(display_tz=ZoneInfo("UTC"), app_version="test"))
+
+    def snap_row(report):
+        body = templates.env.get_template("settings.html").render(
+            boundary_overrides=[], rates=[], vehicles=[], odometer=[], places=[], rules=[],
+            geocode_enabled=False, device_fixes=[], diagnostics={}, diagnostics_report=report,
+            user={"id": 41, "name": "Tester", "is_admin": True}, csrf="test",
+        )
+        return body.split("<td>snap</td>", 1)[1].split("</tr>", 1)[0]
+
+    assert "(in progress)" in snap_row(report)
+
+    status.finish_run()
+    report = asyncio.run(build_report(_config(), pool, state))
+    assert "run_in_progress_since" not in render_report_text(report)
+    assert "(in progress)" not in snap_row(report)

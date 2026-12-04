@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from datetime import datetime, timezone
 
 import pytest
 
@@ -34,6 +35,20 @@ def test_huge_integer_tst_is_a_drop_reason():
     payload = {"_type": "location", "lat": 47.6, "lon": -122.3, "tst": 10 ** 400}
     assert _validate_location(payload) == "tst out of range"
     payload["tst"] = int(time.time()) - 60
+    assert _validate_location(payload) is None
+
+
+_FLOOR = int(datetime(2010, 1, 1, tzinfo=timezone.utc).timestamp())
+
+
+@pytest.mark.parametrize("tst", [_FLOOR - 1, _FLOOR - 0.5, 1, 946684800])
+def test_tst_before_2010_is_a_drop_reason(tst):
+    payload = {"_type": "location", "lat": 47.6, "lon": -122.3, "tst": tst}
+    assert _validate_location(payload) == "tst out of range"
+
+
+def test_tst_at_the_2010_floor_is_usable():
+    payload = {"_type": "location", "lat": 47.6, "lon": -122.3, "tst": _FLOOR}
     assert _validate_location(payload) is None
 
 
