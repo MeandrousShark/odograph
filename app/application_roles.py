@@ -1323,8 +1323,10 @@ async def application_role_pools(database_url: str, *, storage_config=None):
             async with await _SafeConnection.connect(conninfo) as conn:
                 await validate(conn)
             max_size = CONTROL_POOL_MAX_SIZE if role == CONTROL_ROLE else RUNTIME_POOL_MAX_SIZE
+            # The check replaces a connection the server closed while it was idle.
             pool = AsyncConnectionPool(conninfo, connection_class=_SafeConnection, min_size=1,
-                max_size=max_size, open=False, configure=validate, timeout=5, name=f"application-{role}")
+                max_size=max_size, open=False, configure=validate,
+                check=AsyncConnectionPool.check_connection, timeout=5, name=f"application-{role}")
             pools.append(pool)
             await pool.open(wait=True, timeout=5)
         yield RolePools(control=pools[0], runtime=pools[1])

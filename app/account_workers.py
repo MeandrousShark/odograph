@@ -255,7 +255,7 @@ class AccountWorker(PokeSweepWorker):
         return _PARTIAL_FAILURE if failed else (None if ran else RUN_SKIPPED)
 
     async def _run_guarded(self):
-        self.status.record_run()
+        self.status.start_run()
         last_failure = self.status.last_failure_at
         try:
             result = await self.run_turn()
@@ -269,6 +269,8 @@ class AccountWorker(PokeSweepWorker):
         else:
             if self.status.last_failure_at == last_failure:
                 self.status.record_success()
+        finally:
+            self.status.finish_run()
 
     async def after_run_once(self, result):
         if self.after_run is not None and self._produced_work:
