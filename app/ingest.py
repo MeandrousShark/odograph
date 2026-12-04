@@ -64,6 +64,10 @@ MAX_FUTURE_SKEW = timedelta(minutes=5)
 # real OwnTracks fix will ever carry a timestamp past it.
 MAX_TST = datetime(2100, 1, 1, tzinfo=timezone.utc).timestamp()
 
+# A device with an unset clock reports a fix dated at or near its epoch
+# (1970, 2000), long before any real fix. Refuse anything earlier than this.
+MIN_TST = datetime(2010, 1, 1, tzinfo=timezone.utc).timestamp()
+
 # Only these _type values are stored in raw_messages; see the module
 # docstring for why everything else is acknowledged and discarded instead.
 STORED_MESSAGE_TYPES = frozenset({"location", "transition", "waypoint", "waypoints"})
@@ -797,7 +801,7 @@ def _validate_location(payload: dict) -> str | None:
         return "tst out of range"
     if not finite:
         return "non-finite tst"
-    if tst <= 0 or tst > MAX_TST:
+    if tst < MIN_TST or tst > MAX_TST:
         return "tst out of range"
     if datetime.fromtimestamp(tst, tz=timezone.utc) > datetime.now(timezone.utc) + MAX_FUTURE_SKEW:
         return "tst in the future (device clock skew)"

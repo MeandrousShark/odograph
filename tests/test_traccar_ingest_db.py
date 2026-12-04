@@ -197,6 +197,27 @@ def test_invalid_fix_is_stored_raw_without_a_point():
     asyncio.run(_scenario(run))
 
 
+def test_timestamp_before_2010_is_archived_without_a_point():
+    async def run(t):
+        floor = int(datetime(2010, 1, 1, tzinfo=timezone.utc).timestamp())
+        response = await _post(t, _fix(timestamp=str(floor - 1)))
+        assert response.status_code == 200 and response.content == b""
+        assert await _stored(t.pool) == (1, 0)
+        assert t.wakes == []
+
+    asyncio.run(_scenario(run))
+
+
+def test_timestamp_at_the_2010_floor_is_stored():
+    async def run(t):
+        floor = int(datetime(2010, 1, 1, tzinfo=timezone.utc).timestamp())
+        response = await _post(t, _fix(timestamp=str(floor)))
+        assert response.status_code == 200 and response.content == b""
+        assert await _stored(t.pool) == (1, 1)
+
+    asyncio.run(_scenario(run))
+
+
 def test_heartbeat_without_coordinates_stores_nothing():
     async def run(t):
         response = await _post(t, _fix(lat=None, lon=None))
