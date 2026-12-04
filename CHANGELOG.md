@@ -57,10 +57,9 @@ its first sign-in (see Changed).
   that arrived while the pool checked a connection was lost, which could
   hang shutdown with the check above in place.
 - `/healthz` answers `503` with `{"ok": false}`, without querying the
-  database, while the app is about to exit for that reason, when a
-  background worker has stopped unexpectedly, or when a worker's run has
-  been in progress for more than 2 hours. It answered `{"ok": true}` in each
-  case.
+  database, while the app is about to exit for that reason or when a
+  background worker has stopped unexpectedly. It answered `{"ok": true}` in
+  both cases.
 - The odometer-backed business share in the expense comparison no longer
   spans more than the year. It used the nearest readings on either side of
   January 1, so quarterly readings entered a few days late stretched the

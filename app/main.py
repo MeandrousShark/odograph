@@ -4,9 +4,8 @@ import calendar
 import logging
 import pathlib
 import secrets
-import time
 from contextlib import AsyncExitStack, asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from functools import partial
 
 import httpx
@@ -75,20 +74,6 @@ log = logging.getLogger(__name__)
 
 BASE_DIR = pathlib.Path(__file__).resolve().parent.parent
 
-# A loop worker's run in progress longer than this turns /healthz unhealthy.
-STALE_RUN = timedelta(hours=2)
-
-
-def _stale_run(status) -> bool:
-    if status is None:
-        return False
-    started = getattr(status, "run_started_monotonic", None)
-    if started is not None:
-        return time.monotonic() - started > STALE_RUN.total_seconds()
-    started_at = getattr(status, "run_started_at", None)
-    return started_at is not None and datetime.now(timezone.utc) - started_at > STALE_RUN
-
-
 def process_unhealthy_reason(state) -> str | None:
     """Why this process cannot serve, from memory only, or None."""
     if process_retention.retained():
@@ -99,8 +84,6 @@ def process_unhealthy_reason(state) -> str | None:
             continue
         if getattr(worker, "task_exited", False):
             return f"{label} worker task exited"
-        if _stale_run(getattr(worker, "status", None)):
-            return f"{label} worker run in progress longer than {STALE_RUN}"
     return None
 
 
