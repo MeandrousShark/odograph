@@ -13,15 +13,18 @@ MIGRATIONS_DIR = pathlib.Path(__file__).resolve().parent.parent / "migrations"
 MIGRATION_FILENAME_RE = re.compile(r"^\d+_")
 
 # Advisory-lock registry: every key in use. PostgreSQL keeps the single-bigint
-# and two-int (class, key) namespaces apart. Add any new key here.
+# and two-int (class, key) namespaces apart. Keys are taken by
+# pg_advisory_xact_lock unless noted. Add any new key here.
 #
-# Single-bigint keys, taken by pg_advisory_xact_lock unless noted:
+# Single-bigint keys:
 #   0x6D696C6531  DETECTOR_ADVISORY_LOCK_KEY: held shared by detector, import
-#                 and structural trip mutations (app/detector/lock.py);
+#                 and structural trip mutations, blocking or as a try-lock
+#                 (app/detector/lock.py);
 #                 exclusive holders (an older process during upgrade,
 #                 scripts/sql/cleanup_test_device.sql) exclude every account.
-#   0x6D696C6537  TRACKING_PROVISION_LOCK_KEY: tracking device and alias
-#                 provisioning (app/tracking.py, cleanup_test_device.sql).
+#   0x6D696C6537  TRACKING_PROVISION_LOCK_KEY: tracking device, alias and
+#                 credential changes (app/tracking.py,
+#                 scripts/sql/cleanup_test_device.sql).
 #   901405        NUDGE_ADVISORY_LOCK_KEY: weekly nudge run and its prepared
 #                 delivery (app/nudge.py, app/ntfy_preparation.py).
 #   901406        ODOMETER_REMINDER_ADVISORY_LOCK_KEY: odometer reminder run and
@@ -55,7 +58,8 @@ MIGRATION_FILENAME_RE = re.compile(r"^\d+_")
 #   901413, 1                     mobile authorization request cap check
 #                                 (migrations/049_mobile_authorization.sql).
 #   901413, hashtext(account id)  DETECTOR_ACCOUNT_LOCK_CLASS_ID: per-account
-#                                 detector exclusion (app/detector/lock.py).
+#                                 detector exclusion, blocking or as a
+#                                 try-lock (app/detector/lock.py).
 DETECTOR_ADVISORY_LOCK_KEY = 0x6D696C6531  # "mile1"
 TRACKING_PROVISION_LOCK_KEY = 0x6D696C6537
 NUDGE_ADVISORY_LOCK_KEY = 901405
