@@ -29,6 +29,12 @@ An install that has no account yet and signs in only through OIDC must set
 `ALLOWED_EMAIL` to the administrator's email, or run `create-admin`, before
 its first sign-in (see Changed).
 
+The database image is rebuilt with unchanged versions for Debian security
+fixes (see Security). After a backup you have validated, stop the database
+and swap the image in place as
+[Database image security rebuilds](docs/upgrading.md#database-image-security-rebuilds)
+describes, rather than running a plain `up -d`.
+
 ### Added
 
 - Settings diagnostics show when a worker's run in progress started.
@@ -94,32 +100,37 @@ its first sign-in (see Changed).
   CVE-2026-124709, and `libzstd1` to `1.5.7+dfsg-1+deb13u1` for
   CVE-2026-124851, in the application image. The base image and Python
   version are unchanged.
+- The PostGIS database image is rebuilt for Debian's fixes to `libheif1`,
+  the `libpam` packages, `libtiff6`, `libzstd1`, `zstd` and `zlib1g`,
+  taking Debian's package fixes only. PostgreSQL, PostGIS, GEOS and PROJ
+  are unchanged.
 
 ### Migrations
 
 - This release adds no migration; the schema stays at 51. The database image
-  is unchanged from 1.6.0.
+  is 1.6.0's rebuilt with unchanged versions.
 
 ### Supported upgrade path
 
-- Every 1.x release upgrades directly, by either path in the
-  [upgrading guide](docs/upgrading.md). `v1.4.0` and earlier also take
-  1.4.1's database image rebuild
-  ([Database image security rebuilds](docs/upgrading.md#database-image-security-rebuilds))
-  and read the notes of each release in between. A 0.x installation first
+- Every 1.x release upgrades directly. Each one's database image has the
+  same versions as this release's, so each upgrades in place through
+  [Database image security rebuilds](docs/upgrading.md#database-image-security-rebuilds)
+  and reads the notes of each release in between. A 0.x installation first
   upgrades to `v1.0.0`.
 - Prior-release artifact upgrade gate: release preflight ran the Docker
-  Compose upgrade drill from `v1.6.0`, `v1.5.1`, `v1.5.0`, `v1.4.2` and
-  `v1.4.1` with the database image unchanged, from `v1.4.0`, `v1.3.1`,
-  `v1.3.0`, `v1.2.0`, `v1.1.0` and `v1.0.0` in database image swap mode,
-  and the image-only drill from `v1.0.0`, before this release was tagged.
+  Compose upgrade drill from `v1.6.0`, `v1.5.1`, `v1.5.0`, `v1.4.2`,
+  `v1.4.1`, `v1.4.0`, `v1.3.1`, `v1.3.0`, `v1.2.0`, `v1.1.0` and `v1.0.0`
+  in database image swap mode, and the image-only drill from `v1.0.0`,
+  before this release was tagged.
 
 ### Breaking changes
 
-- None. There is no migration. The only configuration step is for an
-  install that has no account yet and signs in only through OIDC: it sets
-  `ALLOWED_EMAIL` or runs `create-admin` before its first sign-in (see the
-  note above).
+- None. There is no migration. The database image was rebuilt with
+  unchanged versions; stop the database and swap it in place as the
+  upgrading guide describes rather than running a plain `up -d`. The only
+  configuration step is for an install that has no account yet and signs in
+  only through OIDC: it sets `ALLOWED_EMAIL` or runs `create-admin` before
+  its first sign-in (see the note above).
 
 ## [1.6.0] - 2026-11-20
 
