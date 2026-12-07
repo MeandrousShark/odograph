@@ -7,7 +7,7 @@
 #   scripts/test_db.sh cleanup TASK_ID
 set -euo pipefail
 
-IMAGE="${TEST_DB_IMAGE:-ghcr.io/meandrousshark/odograph-postgis@sha256:590ce320e242b1fa3d6bc652bf5a17cfc499be2025e18f1d570460d7204ec577}"
+IMAGE="${TEST_DB_IMAGE:-ghcr.io/meandrousshark/odograph-postgis@sha256:9117697694ad698762a0a228e6520a5b130b24c8df96ea2c8bd220b15c104eca}"
 OWNER_LABEL="io.odograph.test-db"
 TASK_LABEL="io.odograph.test-db-task"
 
