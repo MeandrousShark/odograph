@@ -87,6 +87,14 @@ its first sign-in (see Changed).
 - The report's unclassified-trips note no longer counts trips marked Not one
   of my vehicles.
 
+### Security
+
+- Upgrade Debian's OpenSSL packages (`libssl3t64`, `openssl` and
+  `openssl-provider-legacy`) to `3.5.10-1~deb13u1` for CVE-2026-107494 and
+  CVE-2026-124709, and `libzstd1` to `1.5.7+dfsg-1+deb13u1` for
+  CVE-2026-124851, in the application image. The base image and Python
+  version are unchanged.
+
 ### Migrations
 
 - This release adds no migration; the schema stays at 51. The database image
