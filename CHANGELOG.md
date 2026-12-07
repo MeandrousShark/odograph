@@ -9,6 +9,8 @@ reproduced here.
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-07
+
 The expense comparison's figures change for every year, including years
 already filed (see Fixed). If you filed from the comparison, recheck the
 business share and the standard-method estimate.
@@ -84,6 +86,32 @@ its first sign-in (see Changed).
   miles already did.
 - The report's unclassified-trips note no longer counts trips marked Not one
   of my vehicles.
+
+### Migrations
+
+- This release adds no migration; the schema stays at 51. The database image
+  is unchanged from 1.6.0.
+
+### Supported upgrade path
+
+- Every 1.x release upgrades directly, by either path in the
+  [upgrading guide](docs/upgrading.md). `v1.4.0` and earlier also take
+  1.4.1's database image rebuild
+  ([Database image security rebuilds](docs/upgrading.md#database-image-security-rebuilds))
+  and read the notes of each release in between. A 0.x installation first
+  upgrades to `v1.0.0`.
+- Prior-release artifact upgrade gate: release preflight ran the Docker
+  Compose upgrade drill from `v1.6.0`, `v1.5.1`, `v1.5.0`, `v1.4.2` and
+  `v1.4.1` with the database image unchanged, from `v1.4.0`, `v1.3.1`,
+  `v1.3.0`, `v1.2.0`, `v1.1.0` and `v1.0.0` in database image swap mode,
+  and the image-only drill from `v1.0.0`, before this release was tagged.
+
+### Breaking changes
+
+- None. There is no migration. The only configuration step is for an
+  install that has no account yet and signs in only through OIDC: it sets
+  `ALLOWED_EMAIL` or runs `create-admin` before its first sign-in (see the
+  note above).
 
 ## [1.6.0] - 2026-11-20
 
