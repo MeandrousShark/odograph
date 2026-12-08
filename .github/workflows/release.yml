@@ -142,7 +142,7 @@ jobs:
 
   build-amd64:
     needs: [prepare, test]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
@@ -154,6 +154,10 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.revision }}
           persist-credentials: false
+      - name: Verify native amd64 runner
+        run: |
+          test "$RUNNER_ARCH" = X64
+          test "$(uname -m)" = x86_64
       - name: Prepare architecture-scoped scan acceptance
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -201,6 +205,19 @@ jobs:
           vuln-type: os,library
           severity: HIGH,CRITICAL
           scanners: vuln
+      # The pushed digest is what the multi-architecture tag will name, so
+      # it is smoke-tested on its own architecture before publish runs.
+      - name: Smoke-test pushed amd64 image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          REVISION: ${{ needs.prepare.outputs.revision }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          scripts/release_preflight_smoke.sh \
+            "$IMAGE@$DIGEST" "$VERSION" "$REVISION" \
+            "$RUNNER_TEMP/smoke-amd64.txt" linux/amd64
+          cat "$RUNNER_TEMP/smoke-amd64.txt"
       - name: Emit amd64 digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -209,7 +226,7 @@ jobs:
 
   build-arm64:
     needs: [prepare, test]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     permissions:
       contents: read
@@ -221,6 +238,10 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.revision }}
           persist-credentials: false
+      - name: Verify native arm64 runner
+        run: |
+          test "$RUNNER_ARCH" = ARM64
+          test "$(uname -m)" = aarch64
       - name: Prepare architecture-scoped scan acceptance
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -230,9 +251,6 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
-        with:
-          platforms: arm64
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Build and push untagged arm64 image
         id: build
@@ -271,6 +289,19 @@ jobs:
           vuln-type: os,library
           severity: HIGH,CRITICAL
           scanners: vuln
+      # The pushed digest is what the multi-architecture tag will name, so
+      # it is smoke-tested on its own architecture before publish runs.
+      - name: Smoke-test pushed arm64 image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          REVISION: ${{ needs.prepare.outputs.revision }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          scripts/release_preflight_smoke.sh \
+            "$IMAGE@$DIGEST" "$VERSION" "$REVISION" \
+            "$RUNNER_TEMP/smoke-arm64.txt" linux/arm64
+          cat "$RUNNER_TEMP/smoke-arm64.txt"
       - name: Emit arm64 digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}

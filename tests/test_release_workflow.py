@@ -118,13 +118,16 @@ def test_release_test_gate_runs_full_postgis_suite_and_pip_audit():
 def test_each_architecture_is_built_from_tagged_tree_and_scanned_by_digest():
     jobs = load_workflow()["jobs"]
     expectations = {
-        "build-amd64": ("linux/amd64", "trivy-amd64.ignore", None),
-        "build-arm64": ("linux/arm64", "trivy-arm64.ignore", "arm64"),
+        "build-amd64": ("linux/amd64", "trivy-amd64.ignore", "ubuntu-24.04", "X64", "x86_64"),
+        "build-arm64": (
+            "linux/arm64", "trivy-arm64.ignore", "ubuntu-24.04-arm", "ARM64", "aarch64"
+        ),
     }
 
-    for job_name, (platform, ignore_file, qemu_platform) in expectations.items():
+    for job_name, (platform, ignore_file, runner, runner_arch, uname) in expectations.items():
         job = jobs[job_name]
         assert job["needs"] == ["prepare", "test"]
+        assert job["runs-on"] == runner
         assert job["permissions"] == {"contents": "read", "packages": "write"}
         assert job["outputs"]["digest"] == "${{ steps.build.outputs.digest }}"
 
@@ -179,14 +182,26 @@ def test_each_architecture_is_built_from_tagged_tree_and_scanned_by_digest():
         }
         assert "trivyignores" not in postgis_scan["with"]
 
+        # Native runners only: an emulated build is never what gets published.
         qemu_steps = [step for step in job["steps"] if step.get("uses", "").startswith("docker/setup-qemu")]
-        if qemu_platform:
-            assert len(qemu_steps) == 1
-            qemu = dict(qemu_steps[0])
-            assert is_pinned(qemu.pop("uses"), "docker/setup-qemu-action")
-            assert qemu == {"with": {"platforms": qemu_platform}}
-        else:
-            assert qemu_steps == []
+        assert qemu_steps == []
+        arch = platform.removeprefix("linux/")
+        names = [step.get("name") for step in job["steps"]]
+        runner_check = steps[f"Verify native {arch} runner"]["run"]
+        assert f'test "$RUNNER_ARCH" = {runner_arch}' in runner_check
+        assert f'test "$(uname -m)" = {uname}' in runner_check
+        assert names.index(f"Verify native {arch} runner") < names.index(build_name)
+
+        smoke = steps[f"Smoke-test pushed {arch} image"]
+        assert smoke["env"]["DIGEST"] == "${{ steps.build.outputs.digest }}"
+        assert smoke["env"]["IMAGE"] == "${{ needs.prepare.outputs.image }}"
+        assert smoke["env"]["REVISION"] == "${{ needs.prepare.outputs.revision }}"
+        assert smoke["env"]["VERSION"] == "${{ needs.prepare.outputs.version }}"
+        assert "scripts/release_preflight_smoke.sh" in smoke["run"]
+        assert '"$IMAGE@$DIGEST" "$VERSION" "$REVISION"' in smoke["run"]
+        assert f"linux/{arch}" in smoke["run"]
+        assert "continue-on-error" not in smoke
+        assert names.index(build_name) < names.index(f"Smoke-test pushed {arch} image")
 
 
 def test_publish_happens_only_after_both_scan_gates_and_emits_all_digests():
@@ -291,7 +306,6 @@ def test_external_actions_are_reputable_versioned_releases():
         "actions/checkout",
         "actions/setup-python",
         "docker/login-action",
-        "docker/setup-qemu-action",
         "docker/setup-buildx-action",
         "docker/build-push-action",
         "pypa/gh-action-pip-audit",
