@@ -69,6 +69,14 @@ jobs:
         run: |
           python scripts/check_release_gate.py absent \
             --repository "$REPOSITORY" --version "$VERSION" --github-release
+      # Anonymous registry read, as in the preflight; publish checks again.
+      - name: Refuse a version whose image tag exists
+        env:
+          REPOSITORY: ${{ github.repository }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          python scripts/check_release_gate.py absent \
+            --repository "$REPOSITORY" --version "$VERSION" --image
 
   test:
     needs: prepare
@@ -214,10 +222,19 @@ jobs:
           REVISION: ${{ needs.prepare.outputs.revision }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          scripts/release_preflight_smoke.sh \
-            "$IMAGE@$DIGEST" "$VERSION" "$REVISION" \
-            "$RUNNER_TEMP/smoke-amd64.txt" linux/amd64
-          cat "$RUNNER_TEMP/smoke-amd64.txt"
+          evidence="$RUNNER_TEMP/smoke-amd64.txt"
+          if ! scripts/release_preflight_smoke.sh \
+            "$IMAGE@$DIGEST" "$VERSION" "$REVISION" "$evidence" linux/amd64; then
+            for log in "$evidence.app.log" "$evidence.db.log"; do
+              if [ -f "$log" ]; then
+                echo "::group::$log"
+                cat "$log"
+                echo "::endgroup::"
+              fi
+            done
+            exit 1
+          fi
+          cat "$evidence"
       - name: Emit amd64 digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -298,10 +315,19 @@ jobs:
           REVISION: ${{ needs.prepare.outputs.revision }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          scripts/release_preflight_smoke.sh \
-            "$IMAGE@$DIGEST" "$VERSION" "$REVISION" \
-            "$RUNNER_TEMP/smoke-arm64.txt" linux/arm64
-          cat "$RUNNER_TEMP/smoke-arm64.txt"
+          evidence="$RUNNER_TEMP/smoke-arm64.txt"
+          if ! scripts/release_preflight_smoke.sh \
+            "$IMAGE@$DIGEST" "$VERSION" "$REVISION" "$evidence" linux/arm64; then
+            for log in "$evidence.app.log" "$evidence.db.log"; do
+              if [ -f "$log" ]; then
+                echo "::group::$log"
+                cat "$log"
+                echo "::endgroup::"
+              fi
+            done
+            exit 1
+          fi
+          cat "$evidence"
       - name: Emit arm64 digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}

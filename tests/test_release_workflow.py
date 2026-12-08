@@ -39,6 +39,17 @@ def test_release_is_tag_only_repo_scoped_and_serialized_per_tag():
     assert "scripts/check_release_gate.py absent" in absent["run"]
     assert '--version "$VERSION" --github-release' in absent["run"]
     assert absent["env"]["GITHUB_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
+    image_absent = steps_by_name(prepare)["Refuse a version whose image tag exists"]
+    assert "scripts/check_release_gate.py absent" in image_absent["run"]
+    assert '--version "$VERSION" --image' in image_absent["run"]
+    assert image_absent["env"] == {
+        "REPOSITORY": "${{ github.repository }}",
+        "VERSION": "${{ github.ref_name }}",
+    }
+    prepare_names = [step.get("name") for step in prepare["steps"]]
+    assert prepare_names.index("Refuse to replace an existing GitHub release") < (
+        prepare_names.index("Refuse a version whose image tag exists")
+    )
 
     source = WORKFLOW.read_text()
     assert "ghcr.io/meandrousshark/odograph:" not in source.lower()
@@ -198,7 +209,10 @@ def test_each_architecture_is_built_from_tagged_tree_and_scanned_by_digest():
         assert smoke["env"]["REVISION"] == "${{ needs.prepare.outputs.revision }}"
         assert smoke["env"]["VERSION"] == "${{ needs.prepare.outputs.version }}"
         assert "scripts/release_preflight_smoke.sh" in smoke["run"]
-        assert '"$IMAGE@$DIGEST" "$VERSION" "$REVISION"' in smoke["run"]
+        assert '"$IMAGE@$DIGEST" "$VERSION" "$REVISION" "$evidence"' in smoke["run"]
+        # A failed smoke prints the container logs the script leaves behind.
+        assert '"$evidence.app.log" "$evidence.db.log"' in smoke["run"]
+        assert smoke["run"].index('cat "$log"') < smoke["run"].index("exit 1")
         assert f"linux/{arch}" in smoke["run"]
         assert "continue-on-error" not in smoke
         assert names.index(build_name) < names.index(f"Smoke-test pushed {arch} image")
