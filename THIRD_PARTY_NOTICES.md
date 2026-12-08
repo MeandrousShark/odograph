@@ -59,6 +59,7 @@ source.
 | GEOS | LGPL-2.1-or-later |
 | PROJ | MIT |
 | GDAL | MIT |
+| SFCGAL | LGPL-2.0-or-later |
 | gosu | Apache-2.0 |
 | Debian packages | Each package's own license, in `/usr/share/doc/<package>/copyright` inside the image |
 
