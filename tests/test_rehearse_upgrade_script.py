@@ -94,6 +94,7 @@ case "${1-}" in
         ;;
     pull|build)
         [ "$1" != build ] || : > "$FAKE_STATE/built"
+        [ ! -f compose.candidate-image.override.yml ] || cp compose.candidate-image.override.yml "$FAKE_STATE/candidate-image.yml"
         ;;
     up)
         cp .env "$FAKE_STATE/env-at-up"
@@ -241,6 +242,17 @@ exit 92
 """.strip()
 
 
+# Shadows any installed cosign: logs its arguments and prints a verified
+# payload for each digest in FAKE_SIGNED.
+_FAKE_COSIGN = r"""#!/usr/bin/env bash
+printf 'cosign|%s\n' "$*" >> "$FAKE_LOG"
+[ "${FAKE_COSIGN_EXIT:-0}" = 0 ] || exit "$FAKE_COSIGN_EXIT"
+for digest in ${FAKE_SIGNED:-}; do
+    printf '[{"critical":{"image":{"docker-manifest-digest":"%s"}}}]\n' "$digest"
+done
+""".strip()
+
+
 def _install_frontend(bin_dir: Path, frontend: str) -> str:
     if frontend == "docker":
         _write_executable(
@@ -325,6 +337,7 @@ def _run(
     for directory in (bin_dir, state, scratch_root):
         directory.mkdir(exist_ok=True)
     compose_cmd = _install_frontend(bin_dir, frontend)
+    _write_executable(bin_dir / "cosign", _FAKE_COSIGN)
     _write_executable(
         bin_dir / "curl",
         "#!/usr/bin/env bash\n"
@@ -461,6 +474,12 @@ def test_unknown_candidate_ref_is_refused(tmp_path):
         "registry.example.test/odograph:v1.2.3.4",
         "registry.example.test:5000/odograph",
         "registry.example.test/odograph@sha256:1234abcd",
+        "registry.example.test/odograph:v0.12.0",
+        "ghcr.io/someone/odograph:v1.2.3",
+        "ghcr.io/meandrousshark/odograph-postgis:v1.2.3",
+        "ghcr.io/meandrousshark/odograph:v1",
+        "ghcr.io/meandrousshark/odograph:v1.2.3-rc.1",
+        "ghcr.io/meandrousshark/odograph:latest",
     ],
 )
 def test_candidate_image_rejects_mutable_or_incomplete_references(tmp_path, image):
@@ -475,7 +494,7 @@ def test_candidate_image_rejects_mutable_or_incomplete_references(tmp_path, imag
 
 @pytest.mark.parametrize(
     "image",
-    ["registry.example.test/odograph@sha256:" + "a" * 64, "registry.example.test/odograph:v0.12.0"],
+    ["registry.example.test/odograph@sha256:" + "a" * 64, "ghcr.io/meandrousshark/odograph@sha256:" + "b" * 64],
 )
 def test_candidate_image_is_pulled_and_used_without_build(tmp_path, image):
     run = _run(tmp_path, ["--candidate-image", image])
@@ -485,8 +504,51 @@ def test_candidate_image_is_pulled_and_used_without_build(tmp_path, image):
     assert not any(" build " in f"{line} " for line in run.compose_lines)
     assert all("-f compose.candidate-image.override.yml" in line for line in run.compose_lines)
     assert f"candidate app image: {image}" in run.summary
+    assert f"image: '{image}'" in (run.state / "candidate-image.yml").read_text()
+    # A digest needs no signature check.
+    assert not any(line.startswith("cosign|") for line in run.lines)
     # Never removed: only this project's own build repository is.
     assert not any(line.startswith("runtime|rmi") and "ghcr.io" in line for line in run.runtime_lines)
+
+
+PROJECT_IMAGE = "ghcr.io/meandrousshark/odograph"
+RELEASE_IDENTITY = "https://github.com/MeandrousShark/odograph/.github/workflows/release.yml@refs/tags/"
+
+
+def test_project_release_tag_is_verified_and_pinned_by_its_digest(tmp_path):
+    digest = "sha256:" + "c" * 64
+    image = f"{PROJECT_IMAGE}:v1.8.0"
+
+    run = _run(tmp_path, ["--candidate-image", image], FAKE_SIGNED=digest)
+
+    assert run.result.returncode == 0, run.result.stderr
+    cosign = [line for line in run.lines if line.startswith("cosign|")]
+    assert cosign == [
+        "cosign|verify --certificate-identity "
+        f"{RELEASE_IDENTITY}v1.8.0 --certificate-oidc-issuer https://token.actions.githubusercontent.com {image}"
+    ]
+    # Verified before any container work.
+    assert run.lines.index(cosign[0]) == 0
+    override = (run.state / "candidate-image.yml").read_text()
+    assert f"image: '{PROJECT_IMAGE}@{digest}'" in override
+    assert ":v1.8.0" not in override
+    assert f"candidate app image: {PROJECT_IMAGE}@{digest} (verified release tag v1.8.0)" in run.summary
+
+
+@pytest.mark.parametrize(
+    ("fake", "message"),
+    [
+        ({"FAKE_COSIGN_EXIT": "1", "FAKE_SIGNED": "sha256:" + "c" * 64}, "signature verification FAILED"),
+        ({"FAKE_SIGNED": ""}, "exactly one signed digest"),
+        ({"FAKE_SIGNED": "sha256:" + "c" * 64 + " sha256:" + "d" * 64}, "exactly one signed digest"),
+    ],
+)
+def test_unverified_project_tag_is_refused_before_any_container_work(tmp_path, fake, message):
+    run = _run(tmp_path, ["--candidate-image", f"{PROJECT_IMAGE}:v1.8.0"], **fake)
+
+    assert run.result.returncode != 0
+    assert message in run.result.stderr
+    assert run.compose_lines == [] and run.runtime_lines == []
 
 
 # --- isolation ---------------------------------------------------------------
