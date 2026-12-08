@@ -209,7 +209,7 @@ trap - EXIT
 
 Tag only a commit on `main` or a maintenance branch (`release/` followed by
 a digit, such as `release/1.x`); the release workflow refuses any other,
-including a release branch or a pre-merge commit. Do not force-update or
+including an unmerged release branch or pull request commit. Do not force-update or
 reuse an existing release tag.
 
 ## Run the nonpublishing release preflight
