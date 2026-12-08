@@ -1892,8 +1892,6 @@ def make_router() -> APIRouter:
                 request, account, user, error=GENERIC_EMAIL_ERROR, status_code=401
             )
         delivered = await _issue_and_deliver_email_challenge(request, account, purpose, target)
-        if delivered is None:
-            return await _render_account(request, account, user, error=GENERIC_EMAIL_ERROR, status_code=401)
         if not delivered:
             return await _render_account(
                 request, account, user, error=GENERIC_EMAIL_ERROR, status_code=503

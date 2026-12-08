@@ -16,7 +16,8 @@ reproduced here.
   `main` or a maintenance branch whose release preflight passed.
 - Opening the OIDC sign-in link while signed in no longer signs the browser
   out.
-- OIDC sign-in, linking and re-authentication send a PKCE challenge (`S256`).
+- OIDC sign-in, linking, re-authentication and invitation redemption send a
+  PKCE challenge (`S256`).
 - HTML responses' Content-Security-Policy sets `default-src 'self'`.
 - An invitation link with a malformed token is refused before its password is
   processed.

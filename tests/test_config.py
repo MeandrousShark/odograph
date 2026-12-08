@@ -387,10 +387,8 @@ def test_forwarded_allow_ips_reaches_config_under_dev_no_auth(clean_env):
 
 
 def test_forwarded_allow_ips_unset_warns_too(clean_env, caplog):
-    # Unset behaves the same as explicitly empty once it reaches the app --
-    # the compose file always sets the variable from .env, so an operator
-    # who never filled it in gets an empty string in the container, not
-    # Uvicorn's own safe 127.0.0.1 default.
+    # Unset still warns, with its own text: a bare uvicorn start then trusts
+    # only 127.0.0.1, while Compose passes an empty value from .env.
     clean_env.delenv("FORWARDED_ALLOW_IPS", raising=False)
     with caplog.at_level("WARNING"):
         Config.from_env()
