@@ -51,7 +51,7 @@ nothing here defends against a hostile operator.
   [server recovery command](accounts.md#recover-from-the-server) always works.
 - **Proxy trust.** The client address comes from `X-Forwarded-For` as allowed
   by `FORWARDED_ALLOW_IPS`; under `*` the rightmost entry is used. Outside
-  development mode, startup logs a warning when it is `*` or empty.
+  development mode, startup logs a warning when it is `*`, empty or unset.
 - **Loopback-only port.** `compose.yaml` publishes the app only on
   `127.0.0.1:8077`. The database and OSRM publish no ports. Odograph never
   terminates TLS.
