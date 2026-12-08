@@ -8,9 +8,11 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+import httpx
 import pytest
-from fastapi import HTTPException
-from starlette.responses import RedirectResponse
+from fastapi import FastAPI, HTTPException, Request
+from starlette.middleware.sessions import SessionMiddleware
+from starlette.responses import JSONResponse, RedirectResponse
 
 from app.auth import (
     OIDC_PROTECTED_ATTEMPT_KEY,
@@ -415,6 +417,72 @@ def _real_oauth():
         "_loaded_at": time.time(),
     })
     return oauth
+
+
+def _login_route_app(monkeypatch):
+    @asynccontextmanager
+    async def connection(_pool, *, lane="identity"):
+        yield object()
+
+    async def account_exists(_conn):
+        return True
+
+    async def identity_login_available(_conn, _issuer):
+        return True
+
+    monkeypatch.setattr(auth, "control_connection", connection)
+    monkeypatch.setattr(auth, "account_exists", account_exists)
+    monkeypatch.setattr(auth, "identity_login_available", identity_login_available)
+    app = FastAPI()
+    app.state.config = SimpleNamespace(
+        dev_no_auth=False, oidc_issuer="https://idp.example/", initial_admin_signup=False,
+        allowed_email="",
+    )
+    app.state.oauth = _real_oauth()
+    app.state.control_pool = object()
+    app.add_middleware(SessionMiddleware, secret_key="test-secret", https_only=False)
+    app.include_router(auth.make_router())
+
+    @app.post("/test/session")
+    async def plant(request: Request):
+        request.session.update(await request.json())
+        return JSONResponse({})
+
+    @app.get("/test/session")
+    async def read(request: Request):
+        return JSONResponse(dict(request.session))
+
+    return app
+
+
+def test_login_route_keeps_signed_in_session_and_resets_only_flow_state(monkeypatch):
+    app = _login_route_app(monkeypatch)
+
+    async def run():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            await client.post("/test/session", json={
+                "account_id": 7, "auth_version": 2, "csrf": "csrf",
+                "oidc_action_proof_nonce": "browser",
+                "_state_pocketid_login.old": {"data": {}, "exp": time.time() + 60},
+                OIDC_PROTECTED_ATTEMPT_KEY: {"action": "link", "state": "link.old"},
+            })
+            response = await client.get("/login/oidc")
+            return response, (await client.get("/test/session")).json()
+
+    response, session = asyncio.run(run())
+
+    assert response.status_code == 302
+    state = parse_qs(urlsplit(response.headers["location"]).query)["state"][0]
+    assert state.startswith("login.")
+    assert session["account_id"] == 7
+    assert session["auth_version"] == 2
+    assert session["csrf"] == "csrf"
+    assert session["oidc_action_proof_nonce"] == "browser"
+    assert OIDC_PROTECTED_ATTEMPT_KEY not in session
+    assert [key for key in session if key.startswith("_state_")] == [
+        f"_state_pocketid_{state}"
+    ]
 
 
 def _s256(verifier: str) -> str:
