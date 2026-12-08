@@ -1882,16 +1882,13 @@ def make_router() -> APIRouter:
             return await _render_account(request, account, user, error="Enter a valid email address.", status_code=400)
         if purpose == PURPOSE_CHANGE and target == account["email"]:
             return await _render_account(request, account, user, error="Enter a different email address.", status_code=400)
-        proof_nonce = None
         if account["password_hash"] is None:
-            proof_nonce = request.session.pop("oidc_action_proof_nonce", None)
-            if not proof_nonce:
-                return await _render_account(
-                    request, account, user, error=GENERIC_EMAIL_ERROR, status_code=401
-                )
-        delivered = await _issue_and_deliver_email_challenge(
-            request, account, purpose, target, proof_nonce=proof_nonce,
-        )
+            # An account without a password proves itself through the OIDC
+            # reauth callback, which issues the challenge there.
+            return await _render_account(
+                request, account, user, error=GENERIC_EMAIL_ERROR, status_code=401
+            )
+        delivered = await _issue_and_deliver_email_challenge(request, account, purpose, target)
         if delivered is None:
             return await _render_account(request, account, user, error=GENERIC_EMAIL_ERROR, status_code=401)
         if not delivered:
