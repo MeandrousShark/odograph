@@ -17,6 +17,13 @@ from app.ingest import FailedAuthLimiter
 from app.main import SecurityHeadersMiddleware, _csp_nonce_context
 
 
+# Well-formed tokens (the issued 43-character shape) that the database refuses.
+COPIED_TOKEN = "copied-bearer-" + "A" * 29
+BAD_ONE = "bad-one-" + "A" * 35
+BAD_TWO = "bad-two-" + "A" * 35
+BAD_THREE = "bad-three-" + "A" * 33
+
+
 class _FakeConnection:
     @asynccontextmanager
     async def transaction(self):
@@ -70,7 +77,7 @@ async def _client(app):
 
 
 def _form(csrf, **changes):
-    fields = {"csrf_token": csrf, "token": "copied-bearer", "password": "good password",
+    fields = {"csrf_token": csrf, "token": COPIED_TOKEN, "password": "good password",
               "password_confirm": "good password", "display_timezone": "UTC"}
     fields.update(changes)
     return fields
@@ -80,11 +87,11 @@ def test_invite_page_and_failures_hide_token_and_set_private_headers(monkeypatch
     async def check():
         app, calls = _app(monkeypatch, redeem=auth.InvitationUnavailable())
         async with await _client(app) as client:
-            page = await client.get("/invite#token=copied-bearer")
+            page = await client.get(f"/invite#token={COPIED_TOKEN}")
             assert page.status_code == 200
             assert page.headers["cache-control"] == "no-store, private"
             assert page.headers["referrer-policy"] == "no-referrer"
-            assert "copied-bearer" not in page.text
+            assert COPIED_TOKEN not in page.text
             assert 'name="token"' in page.text
             assert 'replaceState(null, "", "/invite")' in page.text
             csrf = (await client.get("/session")).json()["csrf"]
@@ -93,8 +100,8 @@ def test_invite_page_and_failures_hide_token_and_set_private_headers(monkeypatch
             assert failed.headers["cache-control"] == "no-store, private"
             assert failed.headers["referrer-policy"] == "no-referrer"
             assert auth.GENERIC_INVITE_ERROR in failed.text
-            assert "copied-bearer" not in failed.text
-            assert calls == [("copied-bearer", "good password", "UTC")]
+            assert COPIED_TOKEN not in failed.text
+            assert calls == [(COPIED_TOKEN, "good password", "UTC")]
     asyncio.run(check())
 
 
@@ -150,7 +157,7 @@ def test_invite_success_clears_prior_session_and_limiter_bounds_attempts(monkeyp
             assert session["auth_version"] == 1
             assert session["csrf"] != "old-csrf"
             assert "selection" not in session
-            assert calls == [("copied-bearer", "good password", "UTC")]
+            assert calls == [(COPIED_TOKEN, "good password", "UTC")]
     asyncio.run(check())
 
 
@@ -179,19 +186,19 @@ def test_parallel_invalid_invites_bound_password_work(monkeypatch):
                 client = await stack.enter_async_context(await _client(app))
                 client.cookies.set("session", cookie)
                 clients.append(client)
-            first = asyncio.create_task(clients[0].post("/invite", data=_form(csrf, token="bad-one")))
-            second = asyncio.create_task(clients[1].post("/invite", data=_form(csrf, token="bad-two")))
+            first = asyncio.create_task(clients[0].post("/invite", data=_form(csrf, token=BAD_ONE)))
+            second = asyncio.create_task(clients[1].post("/invite", data=_form(csrf, token=BAD_TWO)))
             try:
                 await asyncio.wait_for(entered.wait(), 5)
                 assert len(limiter._auth_tasks) == 1
-                excess = await clients[2].post("/invite", data=_form(csrf, token="bad-three"))
+                excess = await clients[2].post("/invite", data=_form(csrf, token=BAD_THREE))
                 assert excess.status_code == 503
                 assert len(limiter._auth_tasks) == 1
-                assert calls == ["bad-one"]
+                assert calls == [BAD_ONE]
                 release.set()
                 responses = await asyncio.wait_for(asyncio.gather(first, second), 5)
                 assert [response.status_code for response in responses] == [400, 503]
-                retried = await clients[1].post("/invite", data=_form(csrf, token="bad-two"))
+                retried = await clients[1].post("/invite", data=_form(csrf, token=BAD_TWO))
                 assert retried.status_code == 400
                 assert limiter.blocked("127.0.0.1")
             finally:
@@ -270,4 +277,25 @@ def test_invite_checks_form_token_before_recording_failures(monkeypatch, path):
             assert auth.GENERIC_INVITE_ERROR in missing_field.text
             assert limiter.blocked("127.0.0.1")
             assert calls == []
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("token", ["copied-bearer", "A" * 42, "A" * 44, "A" * 42 + "="])
+def test_malformed_invite_token_takes_no_slot_and_hashes_nothing(monkeypatch, token):
+    async def check():
+        app, calls = _app(monkeypatch, max_failures=10)
+        limiter = app.state.login_limiter
+
+        async def no_slot(_operation):
+            raise AssertionError("malformed token entered bounded work")
+
+        monkeypatch.setattr(limiter, "run_bounded", no_slot)
+        async with await _client(app) as client:
+            await client.get("/invite")
+            csrf = (await client.get("/session")).json()["csrf"]
+            response = await client.post("/invite", data=_form(csrf, token=token))
+        assert response.status_code == 400
+        assert auth.GENERIC_INVITE_ERROR in response.text
+        assert calls == []
+        assert limiter._failures
     asyncio.run(check())

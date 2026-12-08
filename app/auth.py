@@ -64,7 +64,9 @@ from app.email_challenges import (
 )
 from app.ingest import FailedAuthLimiter, _AuthSaturated, client_ip
 from app.ingest import _read_capped_body
-from app.invitations import InvitationCapacityExceeded, InvitationUnavailable, redeem_invitation
+from app.invitations import (
+    InvitationCapacityExceeded, InvitationUnavailable, redeem_invitation, valid_invitation_token,
+)
 from app.local_auth import hash_password, verify_password
 from app.mailer import Mailer
 from app.mobile_authorization import signed_in_destination
@@ -1065,7 +1067,8 @@ def make_router() -> APIRouter:
         token = values["token"]
         password = values["password"]
         timezone_name = values["display_timezone"].strip()
-        if not token or not token.isascii() or len(token) > 256:
+        # A malformed token is refused before it can take a sign-in slot.
+        if not valid_invitation_token(token):
             limiter.record_failure(ip)
             return await _render_invite(request, error=GENERIC_INVITE_ERROR, status_code=400)
         error = _new_password_error(password, values["password_confirm"])
