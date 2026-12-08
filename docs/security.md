@@ -43,9 +43,15 @@ nothing here defends against a hostile operator.
   many addresses. Password-reset requests are also limited per submitted
   email. A limited `/ingest` request gets `503` with `Retry-After`,
   because OwnTracks discards a queued message after any `4xx`.
+- **Password-reset allowance.** An account is sent at most five reset emails
+  from public requests in 24 hours. Anyone who knows the login email can use
+  that allowance up, after which the owner's own requests send nothing until
+  it frees. The links still go only to the owner, an administrator can send
+  a reset from **Accounts**, and the
+  [server recovery command](accounts.md#recover-from-the-server) always works.
 - **Proxy trust.** The client address comes from `X-Forwarded-For` as allowed
   by `FORWARDED_ALLOW_IPS`; under `*` the rightmost entry is used. Outside
-  development mode, startup logs a warning when it is `*` or empty.
+  development mode, startup logs a warning when it is `*`, empty or unset.
 - **Loopback-only port.** `compose.yaml` publishes the app only on
   `127.0.0.1:8077`. The database and OSRM publish no ports. Odograph never
   terminates TLS.

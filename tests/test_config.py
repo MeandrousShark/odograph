@@ -387,14 +387,41 @@ def test_forwarded_allow_ips_reaches_config_under_dev_no_auth(clean_env):
 
 
 def test_forwarded_allow_ips_unset_warns_too(clean_env, caplog):
-    # Unset behaves the same as explicitly empty once it reaches the app --
-    # the compose file always sets the variable from .env, so an operator
-    # who never filled it in gets an empty string in the container, not
-    # Uvicorn's own safe 127.0.0.1 default.
+    # Unset still warns, with its own text: a bare uvicorn start then trusts
+    # only 127.0.0.1, while Compose passes an empty value from .env.
     clean_env.delenv("FORWARDED_ALLOW_IPS", raising=False)
     with caplog.at_level("WARNING"):
         Config.from_env()
     assert any("FORWARDED_ALLOW_IPS" in r.message for r in caplog.records)
+
+
+def _forwarded_warning(caplog) -> str:
+    messages = [r.getMessage() for r in caplog.records if "FORWARDED_ALLOW_IPS" in r.getMessage()]
+    assert len(messages) == 1
+    return messages[0]
+
+
+def test_forwarded_allow_ips_empty_warning_says_no_proxy_is_trusted(clean_env, caplog):
+    # Compose passes an unfilled .env value through as an empty string, which
+    # uvicorn reads as trusting no peer.
+    clean_env.setenv("FORWARDED_ALLOW_IPS", "")
+    with caplog.at_level("WARNING"):
+        Config.from_env()
+    message = _forwarded_warning(caplog)
+    assert "trusts no proxy" in message
+    assert "127.0.0.1" not in message
+
+
+def test_forwarded_allow_ips_unset_warning_names_uvicorn_default(clean_env, caplog):
+    # A bare uvicorn start with the variable unset trusts 127.0.0.1.
+    clean_env.delenv("FORWARDED_ALLOW_IPS", raising=False)
+    with caplog.at_level("WARNING"):
+        cfg = Config.from_env()
+    message = _forwarded_warning(caplog)
+    assert "unset" in message
+    assert "127.0.0.1" in message
+    assert "trusts no proxy" not in message
+    assert cfg.forwarded_allow_ips == ""
 
 
 @pytest.mark.parametrize("value", ["127.0.0.1", "10.0.0.5/32", "203.0.113.9"])

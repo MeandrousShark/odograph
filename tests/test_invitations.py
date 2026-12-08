@@ -1,9 +1,17 @@
-"""The upgrade migrations and current role contract install the same functions."""
+"""The upgrade migrations and current role contract install the same functions,
+and password redemption refuses a malformed token before hashing."""
 from __future__ import annotations
 
+import asyncio
 import re
+import secrets
+from contextlib import asynccontextmanager
 from pathlib import Path
 
+import pytest
+from psycopg import Error
+
+import app.invitations as invitations
 from app.application_roles import INVITATION_FUNCTIONS, SQL_DIR
 from app.db import INVITATION_EMAIL_LOCK_CLASS_ID
 
@@ -35,3 +43,55 @@ def test_invitation_email_lock_uses_registered_namespace():
     lock_call = f"pg_advisory_xact_lock({INVITATION_EMAIL_LOCK_CLASS_ID},"
     assert [migration.count(lock_call) for migration in migrations] == [2, 1, 4]
     assert current.count(lock_call) == 6
+
+
+class _RefusingConnection:
+    def __init__(self):
+        self.executed = []
+
+    @asynccontextmanager
+    async def transaction(self):
+        yield
+
+    async def execute(self, query, params):
+        self.executed.append(query)
+        raise Error("invitation unavailable")
+
+
+def _record_hashing(monkeypatch):
+    hashed = []
+
+    async def owned_thread(function, *args):
+        hashed.append(args)
+        return "hash"
+
+    monkeypatch.setattr(invitations, "owned_thread", owned_thread)
+    return hashed
+
+
+@pytest.mark.parametrize("token", [
+    None, "", "copied-bearer", "A" * 42, "A" * 44, "A" * 42 + "=", "A" * 42 + "+",
+    "A" * 42 + "\u00e9", "A" * 43 + "\n", "A" * 256,
+])
+def test_password_redemption_refuses_malformed_token_before_hashing(monkeypatch, token):
+    hashed = _record_hashing(monkeypatch)
+    conn = _RefusingConnection()
+
+    with pytest.raises(invitations.InvitationUnavailable):
+        asyncio.run(invitations.redeem_invitation(conn, token, "good password"))
+
+    assert hashed == []
+    assert conn.executed == []
+
+
+def test_password_redemption_hashes_for_an_issued_token_shape(monkeypatch):
+    hashed = _record_hashing(monkeypatch)
+    conn = _RefusingConnection()
+
+    with pytest.raises(invitations.InvitationUnavailable):
+        asyncio.run(invitations.redeem_invitation(
+            conn, secrets.token_urlsafe(32), "good password"
+        ))
+
+    assert hashed == [("good password",)]
+    assert len(conn.executed) == 1
