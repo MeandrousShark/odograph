@@ -11,6 +11,12 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_EXAMPLE="$REPO_ROOT/.env.example"
 ENV_FILE="$REPO_ROOT/.env"
 
+# -L also catches a symlink whose target does not exist, which -e misses.
+if [ -L "$ENV_FILE" ]; then
+    echo "error: $ENV_FILE is a symlink; refusing to write secrets through it." >&2
+    echo "Remove the link first." >&2
+    exit 1
+fi
 if [ -e "$ENV_FILE" ]; then
     echo "error: $ENV_FILE already exists; refusing to overwrite it." >&2
     echo "Delete or move it first if you really want a fresh set of secrets." >&2
@@ -51,25 +57,31 @@ GENERATED_VARS=(POSTGRES_PASSWORD INGEST_PASSWORD SESSION_SECRET)
 
 # This value is interpolated directly into DATABASE_URL. Hex retains 256
 # bits of entropy without URI delimiters that would change its parse.
-# shellcheck disable=SC2034  # Read indirectly through ${!var} below.
+# shellcheck disable=SC2034  # Exported to awk below.
 POSTGRES_PASSWORD="$(random_uri_secret)"
-# shellcheck disable=SC2034  # Read indirectly through ${!var} below.
+# shellcheck disable=SC2034  # Exported to awk below.
 INGEST_PASSWORD="$(random_secret)"
-# shellcheck disable=SC2034  # Read indirectly through ${!var} below.
+# shellcheck disable=SC2034  # Exported to awk below.
 SESSION_SECRET="$(random_secret)"
 
 # awk generates the whole file in one pass rather than editing in place:
 # BSD sed (macOS) and GNU sed (Linux) take incompatible -i syntax, and
-# writing fresh output sidesteps that difference entirely.
-awk_args=()
+# writing fresh output sidesteps that difference entirely. The secrets reach
+# awk through its environment, never its arguments, which other local users
+# can read from the process list.
 awk_program=""
 for var in "${GENERATED_VARS[@]}"; do
-    awk_args+=(-v "${var}=${!var}")
-    awk_program+="/^${var}=/ { print \"${var}=\" ${var}; next } "
+    awk_program+="/^${var}=/ { print \"${var}=\" ENVIRON[\"${var}\"]; next } "
 done
 awk_program+="{ print }"
 
-awk "${awk_args[@]}" "$awk_program" "$ENV_EXAMPLE" > "$ENV_FILE"
+# noclobber makes the redirect fail rather than follow a symlink or replace
+# a file created since the checks above.
+(
+    export "${GENERATED_VARS[@]}"
+    set -C
+    awk "$awk_program" "$ENV_EXAMPLE" > "$ENV_FILE"
+)
 
 # Secrets are inside; not world/group readable. The restrictive umask above
 # also protects the file between creation and this explicit final mode.

@@ -80,8 +80,10 @@ installation, any other Compose project, or the repository working tree.
   --archive PATH          scripts/backup_database.sh archive (with its .sha256)
   --candidate REF         git commit-ish supplying Compose and operational scripts;
                           its app is built from source unless --candidate-image
-  --candidate-image IMAGE published candidate app image, an exact
-                          release tag (vX.Y.Z) or a full sha256 digest
+  --candidate-image IMAGE published candidate app image: a full sha256 digest,
+                          or an exact release tag (vX.Y.Z) of
+                          ghcr.io/meandrousshark/odograph, which is verified
+                          with cosign and then pinned by its digest
   --legacy-env FILE       file of allowlisted preference and MILEAGE_RATE_<YEAR>
                           keys for a pre-schema-26 archive; any other non-empty
                           key is refused
@@ -139,20 +141,28 @@ if [[ ! "$POLL_INTERVAL" =~ ^([0-9]+(\.[0-9]+)?|\.[0-9]+)$ ]] || [[ "$POLL_INTER
     usage
 fi
 
-immutable_image_ref() {
+PROJECT_IMAGE="ghcr.io/meandrousshark/odograph"
+OIDC_ISSUER="https://token.actions.githubusercontent.com"
+
+# A full digest pins one build and needs no signature check. The one tag
+# accepted is an exact release tag of this project's image, which is
+# verified and then pinned by its digest. Floating aliases, prerelease tags
+# and tags of any other image are refused.
+CANDIDATE_TAG=""
+candidate_image_ref() {
     local ref="$1"
-    # Only a full digest or an exact release tag (vX.Y.Z, optionally with a
-    # prerelease suffix) pins one build. Floating aliases such as v1, v0.11
-    # and latest are refused.
     local digest_re='^[^[:space:]@]+@sha256:[[:xdigit:]]{64}$'
-    local tag_re='^[^[:space:]@]+:v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+    local tag_re='^ghcr\.io/meandrousshark/odograph:(v[0-9]+\.[0-9]+\.[0-9]+)$'
     [[ "$ref" =~ $digest_re ]] && return 0
-    [[ "$ref" =~ $tag_re ]] && return 0
+    if [[ "$ref" =~ $tag_re ]]; then
+        CANDIDATE_TAG="${BASH_REMATCH[1]}"
+        return 0
+    fi
     return 1
 }
 
-if [ -n "$CANDIDATE_IMAGE" ] && ! immutable_image_ref "$CANDIDATE_IMAGE"; then
-    echo "error: --candidate-image must use an exact release tag (vX.Y.Z) or a full sha256 digest" >&2
+if [ -n "$CANDIDATE_IMAGE" ] && ! candidate_image_ref "$CANDIDATE_IMAGE"; then
+    echo "error: --candidate-image must use an exact release tag (vX.Y.Z) or a full sha256 digest; a tag must be of $PROJECT_IMAGE, whose signature is verified" >&2
     usage
 fi
 
@@ -289,6 +299,38 @@ if ! CANDIDATE_COMMIT="$(git -C "$REPO_ROOT" rev-parse --verify --quiet "${CANDI
     exit 1
 fi
 
+# A release tag is verified in the registry before anything is pulled, and
+# the rehearsal then runs the digest that verified, never the tag.
+CANDIDATE_IMAGE_NOTE=""
+if [ -n "$CANDIDATE_TAG" ]; then
+    if ! command -v cosign >/dev/null 2>&1; then
+        echo "error: cosign not found on PATH; it verifies a --candidate-image tag. Install it, or pass the image by digest." >&2
+        exit 1
+    fi
+    echo "Verifying $CANDIDATE_IMAGE against its release workflow identity"
+    if ! signed="$(cosign verify \
+        --certificate-identity "https://github.com/MeandrousShark/odograph/.github/workflows/release.yml@refs/tags/${CANDIDATE_TAG}" \
+        --certificate-oidc-issuer "$OIDC_ISSUER" \
+        "$CANDIDATE_IMAGE")"; then
+        echo "error: signature verification FAILED for $CANDIDATE_IMAGE; refusing to rehearse it" >&2
+        exit 1
+    fi
+    verified_digests=" "
+    digest_re='"docker-manifest-digest":[[:space:]]*"(sha256:[0-9a-f]{64})"'
+    while [[ "$signed" =~ $digest_re ]]; do
+        signed="${signed#*"${BASH_REMATCH[0]}"}"
+        case "$verified_digests" in *" ${BASH_REMATCH[1]} "*) ;; *) verified_digests="$verified_digests${BASH_REMATCH[1]} " ;; esac
+    done
+    read -r -a verified_digests <<< "$verified_digests"
+    if [ "${#verified_digests[@]}" -ne 1 ]; then
+        echo "error: $CANDIDATE_IMAGE did not resolve to exactly one signed digest; refusing to rehearse it" >&2
+        exit 1
+    fi
+    CANDIDATE_IMAGE_NOTE=" (verified release tag $CANDIDATE_TAG)"
+    CANDIDATE_IMAGE="${PROJECT_IMAGE}@${verified_digests[0]}"
+    echo "Verified; the rehearsal runs $CANDIDATE_IMAGE"
+fi
+
 compose_cmd="$(detect_compose_cmd)"
 runtime="$(runtime_cmd)"
 if ! "$runtime" info >/dev/null 2>&1; then
@@ -307,12 +349,12 @@ project_exists() {
         return 0
     fi
     listing="$("$runtime" volume ls --format '{{.Name}}')" || return 0
-    if printf '%s\n' "$listing" | grep -q "^${PROJECT}_"; then
+    if grep -q "^${PROJECT}_" <<< "$listing"; then
         echo "error: a volume for project '$PROJECT' already exists" >&2
         return 0
     fi
     listing="$("$runtime" network ls --format '{{.Name}}')" || return 0
-    if printf '%s\n' "$listing" | grep -q "^${PROJECT}_"; then
+    if grep -q "^${PROJECT}_" <<< "$listing"; then
         echo "error: a network for project '$PROJECT' already exists" >&2
         return 0
     fi
@@ -913,7 +955,7 @@ step_project() {
     step_pass "step 3: rendered configuration has an internal network and only 127.0.0.1:${HEALTH_PORT} published"
 
     if [ -n "$CANDIDATE_IMAGE" ]; then
-        APP_IMAGE_REF="$CANDIDATE_IMAGE"
+        APP_IMAGE_REF="$CANDIDATE_IMAGE$CANDIDATE_IMAGE_NOTE"
         compose_cand pull app || step_fail "step 3: could not pull the candidate app image"
     elif [ -f "$CAND_DIR/compose.build.override.yml" ]; then
         APP_IMAGE_REF="source build of the candidate commit"

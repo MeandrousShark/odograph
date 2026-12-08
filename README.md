@@ -144,8 +144,9 @@ the check fails. It uses `docker` when installed; set
 scripts/verify_image.sh
 ```
 
-It verifies only the app image in `./compose.yaml`, not one replaced by an
-override file. Then start the services:
+With an override file beside `compose.yaml`, it also asks Compose which app
+image it will run, and stops if the override replaces that image or builds
+one. Then start the services:
 
 ```sh
 docker compose up -d

@@ -92,8 +92,9 @@ any other topology. Then connect a phone with [OwnTracks](owntracks.md) or
 - **The test-track sender and OSRM data.**
 - **The image signature check**: the image is pinned by digest, but its
   [cosign](https://docs.sigstore.dev/cosign/system_config/installation/)
-  signature is not checked; `scripts/verify_image.sh` in the full checkout
-  does that.
+  signature is not checked. The full checkout's `scripts/verify_image.sh`
+  does that; to follow `v1` with a signature check, run the copy attached to
+  the release ([Upgrading](#upgrading)).
 - **The upgrade drill**: `upgrade_check.sh` needs a full checkout.
 
 ## Add these later
@@ -148,4 +149,7 @@ Migrations are forward-only: going back
 means restoring that backup with `compose.yaml.previous` into a fresh project
 ([Rollback](upgrading.md#rollback)), losing everything written after it. To
 follow `v1` instead, the `compose.override.yaml` from
-[Track `v1`](upgrading.md#track-v1) works on this layout too.
+[Track `v1`](upgrading.md#track-v1) works on this layout too. Its signature
+check needs `verify_image.sh` from the release, run as
+`./verify_image.sh --track v1`:
+`curl -fsSLO https://github.com/MeandrousShark/odograph/releases/download/vX.Y.Z/verify_image.sh && chmod 700 verify_image.sh`.
