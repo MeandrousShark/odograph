@@ -14,6 +14,14 @@ reproduced here.
 - Release images are built and smoke-tested on native amd64 and arm64 runners,
   install hash-checked dependencies, and are published only from a commit on
   `main` or a maintenance branch whose release preflight passed.
+- Opening the OIDC sign-in link while signed in no longer signs the browser
+  out.
+- OIDC sign-in, linking and re-authentication send a PKCE challenge (`S256`).
+- HTML responses' Content-Security-Policy sets `default-src 'self'`.
+- An invitation link with a malformed token is refused before its password is
+  processed.
+- The startup warning for an empty or unset `FORWARDED_ALLOW_IPS` describes
+  what each one trusts.
 
 ## [1.7.0] - 2026-12-07
 
