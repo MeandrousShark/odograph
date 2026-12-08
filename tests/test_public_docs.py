@@ -337,3 +337,27 @@ def test_nginx_example_replaces_x_forwarded_for_with_the_connecting_address():
     proxy_guide = (ROOT / "docs/reverse-proxy.md").read_text(encoding="utf-8")
     nginx_block = proxy_guide.split("```nginx", 1)[1].split("```", 1)[0]
     assert "proxy_set_header X-Forwarded-For $remote_addr;" in nginx_block
+
+
+def test_third_party_notices_cover_bundled_native_libraries_and_the_database_image():
+    notices = (ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+    native = notices.split("## Native libraries bundled in Python wheels", 1)[1].split("\n## ", 1)[0]
+    locked = {
+        line.split("==", 1)[0].lower()
+        for line in (ROOT / "requirements.lock").read_text().splitlines()
+        if "==" in line and not line.startswith((" ", "#"))
+    }
+    wheels = re.findall(r"^\| ([A-Za-z0-9_.-]+) \|", native, re.M)
+    named = [wheel.lower() for wheel in wheels if wheel not in ("Wheel", "---")]
+    assert named
+    assert set(named) <= locked
+    for wheel in ("psycopg-binary", "cryptography", "lxml"):
+        assert wheel in named
+
+    database = notices.split("## Published database image", 1)[1].split("\n## ", 1)[0]
+    compose = (ROOT / "compose.yaml").read_text()
+    image = re.search(r"image: (ghcr\.io/meandrousshark/odograph-postgis)@", compose).group(1)
+    assert f"`{image}`" in database
+    assert "docker/postgis/Dockerfile" in database
+    for component in ("PostgreSQL", "PostGIS"):
+        assert f"| {component} |" in database
