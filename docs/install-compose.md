@@ -92,8 +92,9 @@ any other topology. Then connect a phone with [OwnTracks](owntracks.md) or
 - **The test-track sender and OSRM data.**
 - **The image signature check**: the image is pinned by digest, but its
   [cosign](https://docs.sigstore.dev/cosign/system_config/installation/)
-  signature is not checked; `scripts/verify_image.sh` in the full checkout
-  does that.
+  signature is not checked. The full checkout's `scripts/verify_image.sh`
+  does that; to follow `v1` with a signature check, run the copy attached to
+  the release ([Upgrading](#upgrading)).
 - **The upgrade drill**: `upgrade_check.sh` needs a full checkout.
 
 ## Add these later

@@ -142,6 +142,9 @@ def test_track_v1_guides_name_the_signature_check():
     upgrade = install.split("\n## Upgrading\n", 1)[1]
     assert "./verify_image.sh --track v1" in upgrade
     assert "releases/download/vX.Y.Z/verify_image.sh" in upgrade
+    left_out = install.split("## What this route leaves out", 1)[1].split("\n## ", 1)[0]
+    assert "only in the full checkout" not in left_out
+    assert "attached to\n  the release ([Upgrading](#upgrading))" in left_out
     for relative in ("README.md", "docs/install-compose.md", "docs/upgrading.md",
                      "docs/security.md", "docs/releasing.md"):
         text = (ROOT / relative).read_text()
