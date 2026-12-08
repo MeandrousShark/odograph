@@ -149,7 +149,10 @@ def choose_preflight_run(
     )
 
 
-def _paged(repository: str, path: str, key: str, token: str) -> list[Mapping]:
+def _paged(
+    repository: str, path: str, key: str, token: str, require_complete: bool
+) -> list[Mapping]:
+    """Collect every page; with require_complete, a short listing is an error."""
     items: list[Mapping] = []
     separator = "&" if "?" in path else "?"
     for page in range(1, MAX_PAGES + 1):
@@ -162,10 +165,20 @@ def _paged(repository: str, path: str, key: str, token: str) -> list[Mapping]:
             payload = json.loads(body)
             batch = payload[key]
             total = int(payload["total_count"])
+            if not isinstance(batch, list):
+                raise TypeError(f"{key} is not a list")
         except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
             raise GateError(f"GitHub returned an invalid response for {path}") from exc
         items.extend(batch)
-        if not batch or len(items) >= total:
+        if len(items) >= total:
+            return items
+        if not batch:
+            # A truncated job list could hide a failed job. Fewer runs can only
+            # fail the gate, so a short run listing is accepted.
+            if require_complete:
+                raise GateError(
+                    f"{path} returned {len(items)} of {total} items; refusing to guess"
+                )
             return items
     raise GateError(f"{path} has more than {MAX_PAGES} pages; refusing to guess")
 
@@ -179,10 +192,13 @@ def check_preflight(repository: str, commit: str, token: str) -> int:
         f"actions/workflows/{PREFLIGHT_WORKFLOW}/runs?{query}",
         "workflow_runs",
         token,
+        require_complete=False,
     )
     return choose_preflight_run(
         runs,
-        lambda run_id: _paged(repository, f"actions/runs/{run_id}/jobs", "jobs", token),
+        lambda run_id: _paged(
+            repository, f"actions/runs/{run_id}/jobs", "jobs", token, require_complete=True
+        ),
         commit,
     )
 
@@ -244,7 +260,12 @@ def main() -> None:
             check_absent(
                 args.repository, args.version, token, args.github_release, args.image
             )
-            print(f"{args.version} has no published release or image")
+            checked = []
+            if args.github_release:
+                checked.append("GitHub release")
+            if args.image:
+                checked.append("image")
+            print(f"{args.version} has no published {' or '.join(checked)}")
     except (OSError, PreflightError) as exc:
         raise SystemExit(f"release gate error: {exc}") from exc
 

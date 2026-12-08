@@ -280,3 +280,80 @@ def test_release_commit_check_refuses_an_unknown_commit(history):
 
     with pytest.raises(gate.GateError, match="could not compare"):
         gate.containing_branch(root, "f" * 40)
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "skipped"])
+def test_both_native_image_jobs_present_but_one_not_passing_fails(conclusion):
+    run, jobs = recorded("full_push")
+    arm64 = next(job for job in jobs if "linux/arm64" in job["name"])
+    arm64["conclusion"] = conclusion
+
+    problems = gate.run_failures(run, jobs, COMMIT)
+
+    assert f"{arm64['name']}={conclusion}" in problems
+    assert not any(problem.startswith("expected two native-images") for problem in problems)
+
+
+def paged_resource(pages: dict[str, list[tuple[int, list]]]):
+    def github_resource(repository, path, token):
+        listing = "runs" if path.startswith("actions/workflows/") else "jobs"
+        key = "workflow_runs" if listing == "runs" else "jobs"
+        page = int(path.rsplit("page=", 1)[1])
+        total, batch = pages[listing][page - 1]
+        return 200, json.dumps({"total_count": total, key: batch}).encode()
+
+    return github_resource
+
+
+def test_a_truncated_job_listing_fails_closed(monkeypatch):
+    run, jobs = recorded("full_push")
+    monkeypatch.setattr(
+        gate,
+        "_github_resource",
+        paged_resource({"runs": [(1, [run])], "jobs": [(len(jobs) + 1, jobs), (len(jobs) + 1, [])]}),
+    )
+
+    with pytest.raises(gate.GateError, match=f"returned {len(jobs)} of {len(jobs) + 1} items"):
+        gate.check_preflight("Example/Odograph", COMMIT, "token")
+
+
+def test_a_short_run_listing_is_accepted(monkeypatch):
+    run, jobs = recorded("full_push")
+    monkeypatch.setattr(
+        gate,
+        "_github_resource",
+        paged_resource({"runs": [(2, [run]), (2, [])], "jobs": [(len(jobs), jobs)]}),
+    )
+
+    assert gate.check_preflight("Example/Odograph", COMMIT, "token") == run["id"]
+
+
+@pytest.mark.parametrize("payload", [{"total_count": 1, "jobs": {"name": "prepare"}}, {"total_count": 1, "jobs": None}])
+def test_a_non_list_listing_is_refused(monkeypatch, payload):
+    monkeypatch.setattr(gate, "_github_resource", lambda *args: (200, json.dumps(payload).encode()))
+
+    with pytest.raises(gate.GateError, match="invalid response"):
+        gate._paged("Example/Odograph", "actions/runs/1/jobs", "jobs", "token", True)
+
+
+@pytest.mark.parametrize(
+    ("flags", "message"),
+    [
+        (["--github-release"], "v1.8.0 has no published GitHub release"),
+        (["--image"], "v1.8.0 has no published image"),
+        (["--github-release", "--image"], "v1.8.0 has no published GitHub release or image"),
+    ],
+)
+def test_absent_reports_only_what_it_checked(monkeypatch, capsys, flags, message):
+    monkeypatch.setattr(gate, "_github_resource", lambda *args: (404, b"{}"))
+    monkeypatch.setattr(gate, "_registry_manifest_status", lambda *args: 404)
+    monkeypatch.setenv("GITHUB_TOKEN", "token")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["check_release_gate.py", "absent", "--repository", "Example/Odograph", "--version", "v1.8.0", *flags],
+    )
+
+    gate.main()
+
+    assert capsys.readouterr().out.strip() == message
