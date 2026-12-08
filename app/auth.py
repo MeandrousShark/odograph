@@ -550,7 +550,7 @@ def build_oauth(config) -> OAuth | None:
         server_metadata_url=(
             f"{config.oidc_issuer.rstrip('/')}/.well-known/openid-configuration"
         ),
-        client_kwargs={"scope": "openid profile email"},
+        client_kwargs={"scope": "openid profile email", "code_challenge_method": "S256"},
     )
     return oauth
 
