@@ -9,6 +9,16 @@ reproduced here.
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/verify_image.sh --track v1` verifies the floating `v1` image
+  against a stable 1.x release signature before anything is pulled, pulls
+  that digest and then moves the local `v1` tag to it
+  ([Track `v1`](docs/upgrading.md#track-v1)). Releases attach
+  `verify_image.sh`, so a minimal installation can run it too.
+- `THIRD_PARTY_NOTICES.md` lists the published database image and the native
+  libraries bundled in the Python wheels.
+
 ### Changed
 
 - Release images are built and smoke-tested on native amd64 and arm64 runners,
@@ -23,6 +33,20 @@ reproduced here.
   processed.
 - The startup warning for an empty or unset `FORWARDED_ALLOW_IPS` describes
   what each one trusts.
+- With an override file beside `compose.yaml`, or `COMPOSE_FILE` set,
+  `scripts/verify_image.sh` asks Compose which app image it will run and
+  refuses when that is not the verified image or the app is built. This
+  check needs `.env`.
+- `scripts/rehearse_upgrade.sh --candidate-image` takes a digest, or an exact
+  `vX.Y.Z` tag of this project's image, which it verifies with cosign and
+  runs by its verified digest. Other tags are refused.
+- `scripts/generate_env.sh` passes the generated secrets to `awk` through its
+  environment instead of its arguments, and refuses a symlink at `.env`.
+
+### Fixed
+
+- `scripts/provision_osrm.sh` keeps an extract filename that contains a space
+  intact when it copies the download into the volume.
 
 ## [1.7.0] - 2026-12-07
 
