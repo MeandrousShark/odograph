@@ -339,17 +339,19 @@ class Config:
                 paths.append("initial administrator signup")
             log.info("UI auth paths active: %s", ", ".join(paths))
 
-        forwarded_allow_ips = os.environ.get("FORWARDED_ALLOW_IPS", "")
+        forwarded_allow_ips_raw = os.environ.get("FORWARDED_ALLOW_IPS")
+        forwarded_allow_ips = forwarded_allow_ips_raw or ""
         if not dev_no_auth and forwarded_allow_ips in ("", "*"):
             # `*` trusts X-Forwarded-For from any peer, so a client reaching the
             # app directly can choose the address the IP-keyed limiters key on;
             # the app then uses the rightmost entry (app/forwarded.py), which
             # behind two proxies is the inner proxy's peer. Empty trusts no
-            # peer, so a real proxy's forwarding is silently ignored and every
-            # client behind it collapses onto one IP bucket. Both are fine only
-            # because the shipped compose file binds the app port to loopback
-            # behind one trusted proxy -- never fatal, since that setup is
-            # correct today and must not break on upgrade.
+            # peer, so a proxy's forwarding is ignored and every client behind
+            # it shares the proxy's address. Unset is only possible outside the
+            # shipped compose file, which always passes the variable; uvicorn
+            # then trusts 127.0.0.1. Never fatal: the shipped setup binds the
+            # app port to loopback behind one trusted proxy and must not break
+            # on upgrade.
             if forwarded_allow_ips:
                 log.warning(
                     "FORWARDED_ALLOW_IPS=* trusts X-Forwarded-For from any peer that "
@@ -358,11 +360,18 @@ class Config:
                     "rightmost X-Forwarded-For entry, so with chained proxies or a "
                     "directly published port, set this to the exact proxy IP/CIDR."
                 )
+            elif forwarded_allow_ips_raw is None:
+                log.warning(
+                    "FORWARDED_ALLOW_IPS is unset, so uvicorn trusts forwarded "
+                    "headers only from 127.0.0.1. If your reverse proxy connects "
+                    "from another address, set this to its exact IP/CIDR."
+                )
             else:
                 log.warning(
-                    "FORWARDED_ALLOW_IPS=<empty> -- safe only while this port stays "
-                    "loopback-bound behind a trusted reverse proxy. If the port is "
-                    "published directly, set this to the proxy's exact IP/CIDR instead."
+                    "FORWARDED_ALLOW_IPS=<empty> trusts no proxy: behind a reverse "
+                    "proxy every client shares the proxy's address and the original "
+                    "scheme is ignored. Set this to the proxy's exact IP/CIDR, or to "
+                    "* while the port stays loopback-bound behind one proxy."
                 )
 
         app_url = os.environ.get("APP_URL", "").rstrip("/")
