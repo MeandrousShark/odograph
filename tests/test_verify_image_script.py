@@ -43,7 +43,14 @@ printf 'cosign %s\n' "$*" >> "$FAKE_LOG"
 if [ "$2" = --certificate-identity-regexp ]; then
     printf '%s\n' "$FAKE_SIGNER" | grep -Eq -- "$3" || exit 1
 fi
-for digest in ${FAKE_SIGNED:-}; do
+signed="${FAKE_SIGNED:-}"
+case "$6" in
+    *@sha256:*)
+        [ "${FAKE_DIGEST_VERIFY_EXIT:-0}" = 0 ] || exit "$FAKE_DIGEST_VERIFY_EXIT"
+        signed="${FAKE_SIGNED_BY_DIGEST-$signed}"
+        ;;
+esac
+for digest in $signed; do
     printf '[{"critical":{"identity":{"docker-reference":"ghcr.io/meandrousshark/odograph"},'
     printf '"image":{"docker-manifest-digest":"%s"},"type":"cosign container image signature"}}]\n' "$digest"
 done
@@ -540,4 +547,128 @@ def test_track_argument_errors_are_usage_errors(tmp_path, args):
     result, log = _run(tmp_path, None, *args)
 
     assert result.returncode == 2
+    assert log == []
+
+
+def test_compose_file_set_in_env_file_counts_as_an_override(tmp_path):
+    env_file = {".env": "POSTGRES_PASSWORD=x\nCOMPOSE_FILE=compose.yaml:extra.yaml\n"}
+    result, log = _run(tmp_path, TAG, files=env_file,
+                       env={"FAKE_CONFIG": _docker_config(f"{REPO}:v1.2.4")})
+    assert result.returncode != 0
+    assert "override replaces the app image" in result.stderr
+    assert "docker compose config" in log
+    assert not any(line.startswith(("docker pull", "cosign")) for line in log)
+
+    other = tmp_path / "second"
+    other.mkdir()
+    result, log = _run(other, TAG, files=env_file, env={"FAKE_CONFIG": _docker_config(TAG, build=True)})
+    assert result.returncode != 0
+    assert "builds the app image" in result.stderr
+    assert not any(line.startswith(("docker pull", "cosign")) for line in log)
+
+
+def test_commented_compose_file_in_env_file_is_not_an_override(tmp_path):
+    env_file = {".env": "POSTGRES_PASSWORD=x\n# COMPOSE_FILE=compose.yaml:extra.yaml\n"}
+
+    result, log = _run(tmp_path, TAG, files=env_file,
+                       env={"FAKE_CONFIG": _docker_config(f"{REPO}:v1.2.4")})
+
+    assert result.returncode == 0, result.stderr
+    assert not any("compose" in line for line in log)
+    assert log[0] == f"docker pull {TAG}"
+
+
+def _tricky_docker_config(image: str) -> str:
+    return "\n".join([
+        "name: install",
+        "services:",
+        "  aaa:",
+        "    build:",
+        "      context: /srv/other",
+        "    image: example.test/aaa:1",
+        "  app:",
+        "    # image: example.test/evil:1",
+        "    # build: .",
+        "    depends_on:",
+        "      db:",
+        "        condition: service_healthy",
+        f"    image: {image}",
+        "    labels:",
+        "      build: 'yes'",
+        "      image: example.test/evil:1",
+        "    x-meta:",
+        "      - image: example.test/evil:2",
+        "        build: .",
+        "  db:",
+        "    image: ghcr.io/meandrousshark/odograph-postgis@sha256:" + "c" * 64,
+        "  zzz:",
+        "    build:",
+        "      context: /srv/zzz",
+        "    image: example.test/zzz:1",
+    ]) + "\n"
+
+
+def _tricky_podman_config(image: str) -> str:
+    return "\n".join([
+        "services:",
+        "  aaa:",
+        "    build:",
+        "      context: /srv/other",
+        "    image: example.test/aaa:1",
+        "  app:",
+        "    # build: .",
+        "    env_file:",
+        "    - .env",
+        "    # image: example.test/evil:1",
+        f"    image: {image}",
+        "    labels:",
+        "      build: 'yes'",
+        "      image: example.test/evil:1",
+        "    x-meta:",
+        "    - build: .",
+        "      image: example.test/evil:2",
+        "  db:",
+        "    image: ghcr.io/meandrousshark/odograph-postgis@sha256:" + "c" * 64,
+        "  zzz:",
+        "    build:",
+        "      context: /srv/zzz",
+        "volumes:",
+        "  dbdata: {}",
+    ]) + "\n"
+
+
+@pytest.mark.parametrize("render", [_tricky_docker_config, _tricky_podman_config])
+def test_rendered_app_reads_only_the_app_service_own_keys(tmp_path, render):
+    files = {"compose.override.yaml": "services: {}\n", **ENV_FILE}
+
+    result, log = _run(tmp_path, TAG, files=files, env={"FAKE_CONFIG": render(TAG)})
+    assert result.returncode == 0, result.stderr
+    assert f"docker pull {TAG}" in log
+
+    other = tmp_path / "second"
+    other.mkdir()
+    result, log = _run(other, TAG, files=files, env={"FAKE_CONFIG": render(f"{REPO}:v1.2.4")})
+    assert result.returncode != 0
+    assert f"Compose will run '{REPO}:v1.2.4'" in result.stderr
+    assert not any(line.startswith("docker pull") for line in log)
+
+
+@pytest.mark.parametrize(
+    "env",
+    [{"FAKE_DIGEST_VERIFY_EXIT": "1"}, {"FAKE_SIGNED_BY_DIGEST": OTHER_DIGEST}, {"FAKE_SIGNED_BY_DIGEST": ""}],
+)
+def test_track_v1_failed_verification_by_digest_neither_pulls_nor_tags(tmp_path, env):
+    result, log = _track(tmp_path, env=env)
+
+    assert result.returncode != 0
+    assert "local v1 tag is unchanged" in result.stderr
+    assert sum(line.startswith("cosign verify") for line in log) == 2
+    assert not any(line.startswith(("docker pull", "docker tag")) for line in log)
+
+
+def test_empty_track_value_is_a_usage_error(tmp_path):
+    result, log = _run(tmp_path, None, "--track", "")
+
+    assert result.returncode == 2
+    assert "accepts only v1" in result.stderr
     assert log == []

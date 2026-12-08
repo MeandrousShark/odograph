@@ -19,7 +19,7 @@
 # v1 tag to it.
 #
 # When an override is in effect (an override file beside compose.yaml, or
-# COMPOSE_FILE set), the app service Compose renders must run the verified
+# COMPOSE_FILE set in the environment or in .env), the app service Compose renders must run the verified
 # image and must not build one.
 #
 # Env vars:
@@ -55,9 +55,9 @@ on any failure. Requires cosign and docker (or podman).
                      v1 in the registry against a stable v1.x.y release,
                      pull that digest, then move the local v1 tag to it
 
-With an override file beside compose.yaml, or COMPOSE_FILE set, it also asks
-Compose for the app image it will run (this needs .env) and refuses when that
-image is not the verified one or the app is built.
+With an override file beside compose.yaml, or COMPOSE_FILE set (also in
+.env), it also asks Compose for the app image it will run (this needs .env)
+and refuses when that image is not the verified one or the app is built.
 
 Set CONTAINER_RUNTIME to choose the engine; otherwise docker is used when
 present, else podman. Set COMPOSE_CMD to choose the Compose command.
@@ -72,6 +72,7 @@ die() {
 
 VERSION=""
 TRACK=""
+TRACK_SET=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --version)
@@ -79,12 +80,12 @@ while [ "$#" -gt 0 ]; do
             VERSION="$2"; shift 2 ;;
         --track)
             [ "$#" -ge 2 ] || { echo "error: --track requires a value" >&2; usage; }
-            TRACK="$2"; shift 2 ;;
+            TRACK="$2"; TRACK_SET=1; shift 2 ;;
         -h|--help) usage 0 ;;
         *) echo "error: unrecognized argument: $1" >&2; usage ;;
     esac
 done
-if [ -n "$TRACK" ]; then
+if [ "$TRACK_SET" -eq 1 ]; then
     [ "$TRACK" = v1 ] || { echo "error: --track accepts only v1" >&2; usage; }
     [ -z "$VERSION" ] || { echo "error: --track and --version cannot be combined" >&2; usage; }
 fi
@@ -132,9 +133,20 @@ detect_compose_cmd() {
     exit 1
 }
 
+# Both Compose frontends also read COMPOSE_FILE from .env.
+env_sets_compose_file() {
+    local line
+    [ -f .env ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?COMPOSE_FILE[[:space:]]*= ]] && return 0
+    done < .env
+    return 1
+}
+
 override_in_effect() {
     local file
     [ -n "${COMPOSE_FILE:-}" ] && return 0
+    env_sets_compose_file && return 0
     for file in "${OVERRIDE_FILES[@]}"; do
         if [ -e "$file" ] || [ -L "$file" ]; then
             return 0
@@ -258,7 +270,7 @@ track_v1() {
 }
 
 [ -f "$BASE_FILE" ] || die "$BASE_FILE not found; run this from the installation directory."
-if [ -n "$TRACK" ]; then
+if [ "$TRACK_SET" -eq 1 ]; then
     track_v1
     exit 0
 fi
