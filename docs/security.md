@@ -94,7 +94,8 @@ nothing here defends against a hostile operator.
 10. Do not override `Referrer-Policy` at the proxy. OpenStreetMap's tile
     servers answer a request with no `Referer` with an error tile.
 11. Verify each app image with `scripts/verify_image.sh` before starting it
-    ([Pin an exact release](upgrading.md#pin-an-exact-release)).
+    ([Pin an exact release](upgrading.md#pin-an-exact-release)), or with
+    `--track v1` when following `v1` ([Track `v1`](upgrading.md#track-v1)).
 12. Never set `DEV_NO_AUTH=1` on a deployed instance; it turns authentication
     off.
 

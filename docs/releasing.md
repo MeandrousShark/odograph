@@ -330,7 +330,10 @@ resulted. The repository's
 `compose.try.yaml` has no application image and refuses to start. The install
 asset is the repository's `compose.yaml` with the app image pinned by that
 digest and `pull_policy: never` removed, so it pulls the image; the
-[minimal Compose installation](install-compose.md) uses it.
+[minimal Compose installation](install-compose.md) uses it. The release also
+attaches `scripts/verify_image.sh`; published verification checks that it
+matches the tagged revision's copy byte for byte and that it verifies the
+image the install asset names.
 A release whose asset step fails is a failed release: the version is consumed,
 as for any other failure after the manifest is published. That includes a
 transient download failure in the release workflow's verify step, which has no
@@ -392,8 +395,11 @@ the public Rekor transparency log, both without a key.
 
 Operators verify the app image with `scripts/verify_image.sh`, which pulls the
 tag named in `compose.yaml` and runs `cosign verify` with the exact identity
-below on the pulled digest. The commands in this section are the manual
-equivalent, and also cover the per-architecture digests and SBOMs.
+below on the pulled digest. With `--track v1` it instead accepts this
+workflow at any stable `v1.x.y` tag, verifies `v1` in the registry before it
+pulls, and moves the operator's local `v1` only to the digest it verified.
+The commands in this section are the manual equivalent, and also cover the
+per-architecture digests and SBOMs.
 
 `cosign` (`brew install cosign` or see the
 [Sigstore install docs](https://docs.sigstore.dev/cosign/system_config/installation/))
@@ -770,6 +776,8 @@ cosign verify \
 ```
 
 Both digests must be identical and the signature must verify through `v1`.
+`scripts/verify_image.sh --track v1` refuses a `v1` whose index is not signed
+by this workflow at a stable `v1.x.y` tag.
 
 Pulling `v1` again selects the current release, not the one an operator ran
 before, so [Track `v1`](upgrading.md#track-v1) tells operators to record

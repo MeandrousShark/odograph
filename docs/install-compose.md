@@ -148,4 +148,7 @@ Migrations are forward-only: going back
 means restoring that backup with `compose.yaml.previous` into a fresh project
 ([Rollback](upgrading.md#rollback)), losing everything written after it. To
 follow `v1` instead, the `compose.override.yaml` from
-[Track `v1`](upgrading.md#track-v1) works on this layout too.
+[Track `v1`](upgrading.md#track-v1) works on this layout too. Its signature
+check needs `verify_image.sh` from the release, run as
+`./verify_image.sh --track v1`:
+`curl -fsSLO https://github.com/MeandrousShark/odograph/releases/download/vX.Y.Z/verify_image.sh && chmod 700 verify_image.sh`.

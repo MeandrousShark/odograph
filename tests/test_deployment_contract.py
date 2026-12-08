@@ -127,6 +127,36 @@ def test_install_and_upgrade_guides_verify_the_app_image_before_starting_it():
     assert "compose pull app" not in install
 
 
+def test_track_v1_guides_name_the_signature_check():
+    # Following v1 has a signature check when cosign is installed; no guide
+    # may still say it has none.
+    upgrading = (ROOT / "docs" / "upgrading.md").read_text()
+    track = upgrading.split("\n## Track `v1`\n", 1)[1].split("\n## ", 1)[0]
+    assert "scripts/verify_image.sh --track v1" in track
+    assert "sigstore.dev/cosign" in track
+    assert "install-compose.md#upgrading" in track
+    assert track.index("docker pull ghcr.io/meandrousshark/odograph:v1") < track.index(
+        "scripts/verify_image.sh --track v1"
+    )
+    install = (ROOT / "docs" / "install-compose.md").read_text()
+    upgrade = install.split("\n## Upgrading\n", 1)[1]
+    assert "./verify_image.sh --track v1" in upgrade
+    assert "releases/download/vX.Y.Z/verify_image.sh" in upgrade
+    for relative in ("README.md", "docs/install-compose.md", "docs/upgrading.md",
+                     "docs/security.md", "docs/releasing.md"):
+        text = (ROOT / relative).read_text()
+        assert "does not check the image signature" not in text, relative
+        assert "exact release tags only" not in text, relative
+    assert "--track v1" in (ROOT / "docs" / "security.md").read_text()
+
+
+def test_quickstart_says_an_override_is_checked_not_ignored():
+    readme = (ROOT / "README.md").read_text()
+    critical = readme.split("## Quick start", 1)[1].split("## Connect your phone", 1)[0]
+    assert "not one replaced by an" not in critical
+    assert "stops if the override replaces that image or builds" in critical
+
+
 _RELEASE_ASSET = "https://github.com/MeandrousShark/odograph/releases/download/vX.Y.Z/compose.yaml"
 _RAW_PREFIX = "https://raw.githubusercontent.com/MeandrousShark/odograph/vX.Y.Z/"
 
