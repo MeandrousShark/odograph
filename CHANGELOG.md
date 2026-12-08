@@ -9,6 +9,12 @@ reproduced here.
 
 ## [Unreleased]
 
+### Changed
+
+- Release images are built and smoke-tested on native amd64 and arm64 runners,
+  install hash-checked dependencies, and are published only from a commit on
+  `main` or a maintenance branch whose release preflight passed.
+
 ## [1.7.0] - 2026-12-07
 
 The expense comparison's figures change for every year, including years

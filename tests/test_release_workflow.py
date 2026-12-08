@@ -35,14 +35,51 @@ def test_release_is_tag_only_repo_scoped_and_serialized_per_tag():
     assert "git rev-parse HEAD" in validate["run"]
     assert "scripts/check_release_contract.py" in validate["run"]
     assert '--tag "$VERSION" --image "$image"' in validate["run"]
-    assert "gh release view" in steps_by_name(prepare)[
-        "Refuse to replace an existing GitHub release"
-    ]["run"]
+    absent = steps_by_name(prepare)["Refuse to replace an existing GitHub release"]
+    assert "scripts/check_release_gate.py absent" in absent["run"]
+    assert '--version "$VERSION" --github-release' in absent["run"]
+    assert absent["env"]["GITHUB_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
+    image_absent = steps_by_name(prepare)["Refuse a version whose image tag exists"]
+    assert "scripts/check_release_gate.py absent" in image_absent["run"]
+    assert '--version "$VERSION" --image' in image_absent["run"]
+    assert image_absent["env"] == {
+        "REPOSITORY": "${{ github.repository }}",
+        "VERSION": "${{ github.ref_name }}",
+    }
+    prepare_names = [step.get("name") for step in prepare["steps"]]
+    assert prepare_names.index("Refuse to replace an existing GitHub release") < (
+        prepare_names.index("Refuse a version whose image tag exists")
+    )
 
     source = WORKFLOW.read_text()
     assert "ghcr.io/meandrousshark/odograph:" not in source.lower()
     assert source.count("ghcr.io/meandrousshark/odograph-postgis@sha256:9117697694ad698762a0a228e6520a5b130b24c8df96ea2c8bd220b15c104eca") == 3
     assert ":latest" not in source
+
+
+def test_first_job_gates_on_branch_and_preflight_with_actions_read_alone():
+    jobs = load_workflow()["jobs"]
+    prepare = jobs["prepare"]
+
+    assert prepare["permissions"] == {"contents": "read", "actions": "read"}
+    for name, job in jobs.items():
+        if name != "prepare":
+            assert "actions" not in job.get("permissions", {}), name
+
+    names = [step.get("name") for step in prepare["steps"]]
+    gate = steps_by_name(prepare)["Require a reviewed commit with a passing release preflight"]
+    assert names.index(gate["name"]) == 1
+    assert gate["env"] == {
+        "GITHUB_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+        "REPOSITORY": "${{ github.repository }}",
+        "REVISION": "${{ github.sha }}",
+    }
+    run = gate["run"]
+    assert "git fetch --no-tags origin" in run
+    assert "'+refs/heads/main:refs/remotes/origin/main'" in run
+    assert "'+refs/heads/release/*:refs/remotes/origin/release/*'" in run
+    assert run.index("git fetch") < run.index("scripts/check_release_gate.py commit")
+    assert '--repository "$REPOSITORY" --commit "$REVISION"' in run
 
 
 def test_release_test_gate_runs_full_postgis_suite_and_pip_audit():
@@ -92,13 +129,16 @@ def test_release_test_gate_runs_full_postgis_suite_and_pip_audit():
 def test_each_architecture_is_built_from_tagged_tree_and_scanned_by_digest():
     jobs = load_workflow()["jobs"]
     expectations = {
-        "build-amd64": ("linux/amd64", "trivy-amd64.ignore", None),
-        "build-arm64": ("linux/arm64", "trivy-arm64.ignore", "arm64"),
+        "build-amd64": ("linux/amd64", "trivy-amd64.ignore", "ubuntu-24.04", "X64", "x86_64"),
+        "build-arm64": (
+            "linux/arm64", "trivy-arm64.ignore", "ubuntu-24.04-arm", "ARM64", "aarch64"
+        ),
     }
 
-    for job_name, (platform, ignore_file, qemu_platform) in expectations.items():
+    for job_name, (platform, ignore_file, runner, runner_arch, uname) in expectations.items():
         job = jobs[job_name]
         assert job["needs"] == ["prepare", "test"]
+        assert job["runs-on"] == runner
         assert job["permissions"] == {"contents": "read", "packages": "write"}
         assert job["outputs"]["digest"] == "${{ steps.build.outputs.digest }}"
 
@@ -153,14 +193,29 @@ def test_each_architecture_is_built_from_tagged_tree_and_scanned_by_digest():
         }
         assert "trivyignores" not in postgis_scan["with"]
 
+        # Native runners only: an emulated build is never what gets published.
         qemu_steps = [step for step in job["steps"] if step.get("uses", "").startswith("docker/setup-qemu")]
-        if qemu_platform:
-            assert len(qemu_steps) == 1
-            qemu = dict(qemu_steps[0])
-            assert is_pinned(qemu.pop("uses"), "docker/setup-qemu-action")
-            assert qemu == {"with": {"platforms": qemu_platform}}
-        else:
-            assert qemu_steps == []
+        assert qemu_steps == []
+        arch = platform.removeprefix("linux/")
+        names = [step.get("name") for step in job["steps"]]
+        runner_check = steps[f"Verify native {arch} runner"]["run"]
+        assert f'test "$RUNNER_ARCH" = {runner_arch}' in runner_check
+        assert f'test "$(uname -m)" = {uname}' in runner_check
+        assert names.index(f"Verify native {arch} runner") < names.index(build_name)
+
+        smoke = steps[f"Smoke-test pushed {arch} image"]
+        assert smoke["env"]["DIGEST"] == "${{ steps.build.outputs.digest }}"
+        assert smoke["env"]["IMAGE"] == "${{ needs.prepare.outputs.image }}"
+        assert smoke["env"]["REVISION"] == "${{ needs.prepare.outputs.revision }}"
+        assert smoke["env"]["VERSION"] == "${{ needs.prepare.outputs.version }}"
+        assert "scripts/release_preflight_smoke.sh" in smoke["run"]
+        assert '"$IMAGE@$DIGEST" "$VERSION" "$REVISION" "$evidence"' in smoke["run"]
+        # A failed smoke prints the container logs the script leaves behind.
+        assert '"$evidence.app.log" "$evidence.db.log"' in smoke["run"]
+        assert smoke["run"].index('cat "$log"') < smoke["run"].index("exit 1")
+        assert f"linux/{arch}" in smoke["run"]
+        assert "continue-on-error" not in smoke
+        assert names.index(build_name) < names.index(f"Smoke-test pushed {arch} image")
 
 
 def test_publish_happens_only_after_both_scan_gates_and_emits_all_digests():
@@ -176,7 +231,9 @@ def test_publish_happens_only_after_both_scan_gates_and_emits_all_digests():
     assert "repos/$REPOSITORY/commits/$VERSION" in steps[
         "Verify tag still identifies the built revision"
     ]["run"]
-    assert "imagetools inspect" in steps["Refuse to replace an existing image tag"]["run"]
+    image_absent = steps["Refuse to replace an existing image tag"]["run"]
+    assert "scripts/check_release_gate.py absent" in image_absent
+    assert '--version "$VERSION" --image' in image_absent
 
     verify = steps["Verify architecture manifests"]["run"]
     assert 'architecture == "amd64"' in verify
@@ -263,7 +320,6 @@ def test_external_actions_are_reputable_versioned_releases():
         "actions/checkout",
         "actions/setup-python",
         "docker/login-action",
-        "docker/setup-qemu-action",
         "docker/setup-buildx-action",
         "docker/build-push-action",
         "pypa/gh-action-pip-audit",

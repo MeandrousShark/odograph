@@ -43,6 +43,12 @@ Before preparing a release:
   done
   ```
 
+  The lock records the hash of every published file of each pinned version,
+  and the image installs it with `--require-hashes`. After changing
+  `requirements.txt` or the base image digest, regenerate it with
+  `scripts/lock_requirements.sh`, which resolves it inside the pinned base
+  with podman (set `CONTAINER_ENGINE` to use another engine).
+
 - Review the scheduled image-scan results. Resolve blocking findings by
   updating the affected dependency.
 - Read every release note since the previous supported release. Decide the
@@ -201,7 +207,9 @@ scripts/test_db.sh cleanup "$TASK_ID"
 trap - EXIT
 ```
 
-Do not tag a release branch or a pre-merge commit. Do not force-update or
+Tag only a commit on `main` or a maintenance branch (`release/` followed by
+a digit, such as `release/1.x`); the release workflow refuses any other,
+including an unmerged release branch or pull request commit. Do not force-update or
 reuse an existing release tag.
 
 ## Run the nonpublishing release preflight
@@ -213,7 +221,12 @@ Release branch pushes always run the preflight. Ordinary pull requests compare
 the Compose app image version with their base, and a `main` push compares it
 with the previous revision; an unchanged version is recorded as skipped. For a
 release, wait for the pull request run, the release branch run, and the run on
-the exact merge commit on `main`; the last one must pass before tagging.
+the exact merge commit on `main`; the last one must pass before tagging. The
+release workflow refuses a tag unless a push or dispatched run on that exact
+commit passed `prepare`, `quality`, both `native-images` jobs and every source
+upgrade drill job. A run skipped for an unchanged version and a pull request
+run do not count. Pull request runs of one branch cancel each other; push and
+dispatched runs never cancel or wait behind another run.
 
 The workflow has `contents: read` permission only. It does not push images,
 create releases, create or push tags, or move the floating minor alias. Its
@@ -221,7 +234,10 @@ preflight builds local image archives and uploads evidence only. It always runs
 with `--require-empty-acceptances`, so any changelog scan acceptance fails it
 and this path does not weaken `pip-audit` or Trivy gates.
 
-To dispatch a preflight manually, choose the exact candidate branch or tag. The
+To dispatch a preflight manually, choose the exact candidate branch or tag. A
+dispatched run counts for the release gate only when it runs on the commit to
+be tagged, so to prove a merge commit again, dispatch on `main` or the
+maintenance branch while that commit is its head. The
 version input is optional and otherwise comes from the checked
 out Compose app image; when supplied, it must match that release contract:
 
@@ -453,23 +469,28 @@ a new prerelease number.
 The tag starts the release workflow. Do not publish artifacts manually while
 it runs. Confirm, in order, that CI:
 
-1. checks out the exact tagged revision, runs shell syntax checks and the full
+1. refuses the tag unless its commit is on `main` or a maintenance branch,
+   a release preflight run on it passed, and the version has no GitHub
+   release;
+2. checks out the exact tagged revision, runs shell syntax checks and the full
    test suite with PostGIS, and runs `pip-audit` against `requirements.lock`;
-2. builds `linux/amd64` and `linux/arm64` images with `VERSION` and
-   `GIT_REVISION` set to the tag and tagged commit;
-3. runs blocking Trivy HIGH/CRITICAL scans against each application and native
-   PostGIS architecture digest;
-4. verifies both child manifests, creates the versioned manifest list, and
+3. builds the `linux/amd64` and `linux/arm64` images, each on a runner of
+   that architecture, with `VERSION` and `GIT_REVISION` set to the tag and
+   tagged commit;
+4. runs blocking Trivy HIGH/CRITICAL scans against each application and native
+   PostGIS architecture digest, then smoke-tests each pushed application
+   digest on its own architecture;
+5. verifies both child manifests, creates the versioned manifest list, and
    reports the manifest, amd64, and arm64 digests;
-5. generates and attests an SBOM for each architecture digest, then signs the
+6. generates and attests an SBOM for each architecture digest, then signs the
    manifest list and each architecture digest with keyless cosign;
-6. renders `compose.try.yaml` and the install `compose.yaml` with the manifest
+7. renders `compose.try.yaml` and the install `compose.yaml` with the manifest
    digest and fails if either names another digest, the trial file keeps its
    image variable, or the install file changes more than its app image, pull
    policy and comment;
-7. creates the GitHub release from the exact changelog section, with both
+8. creates the GitHub release from the exact changelog section, with both
    files attached; and
-8. downloads the attached files and fails unless each matches a fresh render
+9. downloads the attached files and fails unless each matches a fresh render
    byte for byte. A transient download failure here also consumes the version.
 
 Record all three reported digests in the release record. If any job fails,

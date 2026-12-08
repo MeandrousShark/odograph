@@ -1,7 +1,8 @@
 # Pinned to the OCI image index, not an architecture-specific child
 # manifest, so the same immutable reference resolves correctly for both
-# linux/amd64 and linux/arm64. requirements.lock was verified against this
-# exact base on both target architectures.
+# linux/amd64 and linux/arm64. requirements.lock is resolved inside this exact
+# base and carries hashes for both architectures' files; regenerate it with
+# scripts/lock_requirements.sh after changing this digest.
 # Digest confirmed 2026-10-12 from Docker Hub for python:3.13-slim.
 # A digest pin is reproducible but frozen, so it stops receiving the base
 # distribution's rebuilt packages and eventually fails the release image scan
@@ -18,10 +19,11 @@
 FROM docker.io/library/python:3.13-slim@sha256:70729b46c69b4f1e97c4822c1af3df53a1476cf5ddc6c087c0c10bc3a5678c2f
 
 # The pinned base predates available Debian security fixes in these packages
-# (apt and libapt-pkg7.0 for CVE-2026-109518; zlib1g for CVE-2026-85091 and
-# CVE-2026-76844; the OpenSSL packages for CVE-2026-107494 and
-# CVE-2026-124709; libzstd1 for CVE-2026-124851). Upgrade only the affected
-# packages; remove this layer when the base includes their fixes.
+# (liblzma5 for its pending Debian security update; apt and libapt-pkg7.0 for
+# CVE-2026-109518; zlib1g for CVE-2026-85091 and CVE-2026-76844; the OpenSSL
+# packages for CVE-2026-107494 and CVE-2026-124709; libzstd1 for
+# CVE-2026-124851). Upgrade only the affected packages; remove this layer when
+# the base includes their fixes.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends --only-upgrade \
         liblzma5 apt libapt-pkg7.0 zlib1g \
@@ -29,11 +31,10 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # VERSION/GIT_REVISION default to dev values so unlabeled local builds still
-# work; the release build supplies both explicitly. --platform linux/amd64 is
-# required regardless of the build host's own architecture: the production
-# host is x86_64, and without this flag `podman build` silently targets
-# whatever architecture the build host itself is -- this is what produced an
-# arm64 image during a past release when built from an Apple Silicon Mac.
+# work; the release build supplies both explicitly. The release builds
+# linux/amd64 and linux/arm64, each on a runner of that architecture. A local
+# build targets the build host's own architecture unless --platform names the
+# architecture of the host that will run the image:
 #   podman build --platform linux/amd64 --build-arg VERSION=v0.1.0 \
 #     --build-arg GIT_REVISION=$(git rev-parse HEAD) \
 #     -t your-registry.example.com/odograph:v0.1.0 .
@@ -47,8 +48,9 @@ LABEL org.opencontainers.image.source="https://github.com/MeandrousShark/odograp
 
 WORKDIR /srv/odograph
 # requirements.lock (not requirements.txt) so the image installs the exact
-# versions pinned against this base image; requirements.txt stays as the
-# human-edited source for the dev venv workflow and for regenerating the lock.
+# versions pinned against this base image, and only files whose hashes the
+# lock records; requirements.txt stays as the human-edited source for the dev
+# venv workflow and for regenerating the lock.
 COPY requirements.txt requirements.lock ./
 # pip is removed once the dependencies are installed. Nothing at runtime uses
 # it: the image starts uvicorn as an unprivileged user and never resolves or
@@ -59,7 +61,7 @@ COPY requirements.txt requirements.lock ./
 # the vendored code is the honest fix; suppressing the report is not. An
 # operator who needs a package inside a running container should rebuild the
 # image rather than mutate a running one.
-RUN pip install --no-cache-dir -r requirements.lock \
+RUN pip install --no-cache-dir --require-hashes -r requirements.lock \
     && python -m pip uninstall -y pip \
     && rm -rf /usr/local/lib/python3.13/site-packages/pip
 

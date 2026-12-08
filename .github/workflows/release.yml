@@ -16,6 +16,10 @@ jobs:
   prepare:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # actions: read lets the gate below read the commit's release preflight run.
+    permissions:
+      contents: read
+      actions: read
     outputs:
       image: ${{ steps.release.outputs.image }}
       revision: ${{ steps.release.outputs.revision }}
@@ -27,6 +31,21 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.sha }}
           persist-credentials: false
+      # A release commit is on main or a maintenance branch (release/ and a
+      # digit, such as release/1.x), never only on a release pull request's
+      # branch, and a source-mode Release preflight run on it passed.
+      - name: Require a reviewed commit with a passing release preflight
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          REVISION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin \
+            '+refs/heads/main:refs/remotes/origin/main' \
+            '+refs/heads/release/*:refs/remotes/origin/release/*'
+          python scripts/check_release_gate.py commit \
+            --repository "$REPOSITORY" --commit "$REVISION"
       - name: Validate tagged release inputs
         id: release
         env:
@@ -44,13 +63,20 @@ jobs:
           } >> "$GITHUB_OUTPUT"
       - name: Refuse to replace an existing GitHub release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
           VERSION: ${{ github.ref_name }}
         run: |
-          if gh release view "$VERSION" >/dev/null 2>&1; then
-            echo "A GitHub release already exists for $VERSION; release tags are immutable." >&2
-            exit 1
-          fi
+          python scripts/check_release_gate.py absent \
+            --repository "$REPOSITORY" --version "$VERSION" --github-release
+      # Anonymous registry read, as in the preflight; publish checks again.
+      - name: Refuse a version whose image tag exists
+        env:
+          REPOSITORY: ${{ github.repository }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          python scripts/check_release_gate.py absent \
+            --repository "$REPOSITORY" --version "$VERSION" --image
 
   test:
     needs: prepare
@@ -124,7 +150,7 @@ jobs:
 
   build-amd64:
     needs: [prepare, test]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
@@ -136,6 +162,10 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.revision }}
           persist-credentials: false
+      - name: Verify native amd64 runner
+        run: |
+          test "$RUNNER_ARCH" = X64
+          test "$(uname -m)" = x86_64
       - name: Prepare architecture-scoped scan acceptance
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -183,6 +213,28 @@ jobs:
           vuln-type: os,library
           severity: HIGH,CRITICAL
           scanners: vuln
+      # The pushed digest is what the multi-architecture tag will name, so
+      # it is smoke-tested on its own architecture before publish runs.
+      - name: Smoke-test pushed amd64 image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          REVISION: ${{ needs.prepare.outputs.revision }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          evidence="$RUNNER_TEMP/smoke-amd64.txt"
+          if ! scripts/release_preflight_smoke.sh \
+            "$IMAGE@$DIGEST" "$VERSION" "$REVISION" "$evidence" linux/amd64; then
+            for log in "$evidence.app.log" "$evidence.db.log"; do
+              if [ -f "$log" ]; then
+                echo "::group::$log"
+                cat "$log"
+                echo "::endgroup::"
+              fi
+            done
+            exit 1
+          fi
+          cat "$evidence"
       - name: Emit amd64 digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -191,7 +243,7 @@ jobs:
 
   build-arm64:
     needs: [prepare, test]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     permissions:
       contents: read
@@ -203,6 +255,10 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.revision }}
           persist-credentials: false
+      - name: Verify native arm64 runner
+        run: |
+          test "$RUNNER_ARCH" = ARM64
+          test "$(uname -m)" = aarch64
       - name: Prepare architecture-scoped scan acceptance
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -212,9 +268,6 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
-        with:
-          platforms: arm64
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Build and push untagged arm64 image
         id: build
@@ -253,6 +306,28 @@ jobs:
           vuln-type: os,library
           severity: HIGH,CRITICAL
           scanners: vuln
+      # The pushed digest is what the multi-architecture tag will name, so
+      # it is smoke-tested on its own architecture before publish runs.
+      - name: Smoke-test pushed arm64 image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          REVISION: ${{ needs.prepare.outputs.revision }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          evidence="$RUNNER_TEMP/smoke-arm64.txt"
+          if ! scripts/release_preflight_smoke.sh \
+            "$IMAGE@$DIGEST" "$VERSION" "$REVISION" "$evidence" linux/arm64; then
+            for log in "$evidence.app.log" "$evidence.db.log"; do
+              if [ -f "$log" ]; then
+                echo "::group::$log"
+                cat "$log"
+                echo "::endgroup::"
+              fi
+            done
+            exit 1
+          fi
+          cat "$evidence"
       - name: Emit arm64 digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -300,13 +375,11 @@ jobs:
           fi
       - name: Refuse to replace an existing image tag
         env:
-          IMAGE: ${{ needs.prepare.outputs.image }}
+          REPOSITORY: ${{ github.repository }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          if docker buildx imagetools inspect "$IMAGE:$VERSION" >/dev/null 2>&1; then
-            echo "An image already exists for $IMAGE:$VERSION; release tags are immutable." >&2
-            exit 1
-          fi
+          python scripts/check_release_gate.py absent \
+            --repository "$REPOSITORY" --version "$VERSION" --image
       - name: Verify architecture manifests
         env:
           AMD64_DIGEST: ${{ needs.build-amd64.outputs.digest }}

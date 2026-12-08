@@ -1,0 +1,367 @@
+{
+  "full_push": {
+    "run": {
+      "conclusion": "success",
+      "event": "push",
+      "head_sha": "99c97985f0aa5b6e6768b81c98318fe71aa65e36",
+      "id": 47915961202,
+      "path": ".github/workflows/release-preflight.yml",
+      "status": "completed"
+    },
+    "jobs": [
+      {
+        "conclusion": "success",
+        "name": "native-images (ubuntu-24.04, linux/amd64, amd64, X64, x86_64, trivy-amd64.ignore)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "native-images (ubuntu-24.04-arm, linux/arm64, arm64, ARM64, aarch64, trivy-arm64.ignore)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "prepare",
+        "status": "completed"
+      },
+      {
+        "conclusion": "skipped",
+        "name": "published-native-smoke",
+        "status": "completed"
+      },
+      {
+        "conclusion": "skipped",
+        "name": "published-upgrade-drill",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "quality",
+        "status": "completed"
+      },
+      {
+        "conclusion": "skipped",
+        "name": "resolve-published",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "source-upgrade-drill / Drill from v1.0.0",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "source-upgrade-drill / Drill from v1.0.0 (image only)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "source-upgrade-drill / Drill from v1.1.0",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "source-upgrade-drill / Drill from v1.2.0",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "source-upgrade-drill / Drill from v1.3.0",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "source-upgrade-drill / Drill from v1.3.1",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "source-upgrade-drill / Drill from v1.4.0",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "source-upgrade-drill / Drill from v1.4.1",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "source-upgrade-drill / Drill from v1.4.2",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "source-upgrade-drill / Drill from v1.5.0",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "source-upgrade-drill / Drill from v1.5.1",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "source-upgrade-drill / Drill from v1.6.0",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "source-upgrade-drill / bases",
+        "status": "completed"
+      }
+    ]
+  },
+  "skipped_push": {
+    "run": {
+      "conclusion": "success",
+      "event": "push",
+      "head_sha": "a715b7dedf3f41f40484b42a128525bc3e2052b2",
+      "id": 47237581856,
+      "path": ".github/workflows/release-preflight.yml",
+      "status": "completed"
+    },
+    "jobs": [
+      {
+        "conclusion": "skipped",
+        "name": "native-images",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "prepare",
+        "status": "completed"
+      },
+      {
+        "conclusion": "skipped",
+        "name": "published-native-smoke",
+        "status": "completed"
+      },
+      {
+        "conclusion": "skipped",
+        "name": "published-upgrade-drill",
+        "status": "completed"
+      },
+      {
+        "conclusion": "skipped",
+        "name": "quality",
+        "status": "completed"
+      },
+      {
+        "conclusion": "skipped",
+        "name": "resolve-published",
+        "status": "completed"
+      },
+      {
+        "conclusion": "skipped",
+        "name": "source-upgrade-drill",
+        "status": "completed"
+      }
+    ]
+  },
+  "skipped_pull_request": {
+    "run": {
+      "conclusion": "success",
+      "event": "pull_request",
+      "head_sha": "ab2be0de8b80902101565a28e5adc301408ee5d0",
+      "id": 47240347812,
+      "path": ".github/workflows/release-preflight.yml",
+      "status": "completed"
+    },
+    "jobs": [
+      {
+        "conclusion": "skipped",
+        "name": "native-images",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "prepare",
+        "status": "completed"
+      },
+      {
+        "conclusion": "skipped",
+        "name": "published-native-smoke",
+        "status": "completed"
+      },
+      {
+        "conclusion": "skipped",
+        "name": "published-upgrade-drill",
+        "status": "completed"
+      },
+      {
+        "conclusion": "skipped",
+        "name": "quality",
+        "status": "completed"
+      },
+      {
+        "conclusion": "skipped",
+        "name": "resolve-published",
+        "status": "completed"
+      },
+      {
+        "conclusion": "skipped",
+        "name": "source-upgrade-drill",
+        "status": "completed"
+      }
+    ]
+  },
+  "published_dispatch": {
+    "run": {
+      "conclusion": "success",
+      "event": "workflow_dispatch",
+      "head_sha": "99c97985f0aa5b6e6768b81c98318fe71aa65e36",
+      "id": 47936415304,
+      "path": ".github/workflows/release-preflight.yml",
+      "status": "completed"
+    },
+    "jobs": [
+      {
+        "conclusion": "skipped",
+        "name": "native-images",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "prepare",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "published-native-smoke (ubuntu-24.04, amd64, X64, x86_64, amd64-digest)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "published-native-smoke (ubuntu-24.04-arm, arm64, ARM64, aarch64, arm64-digest)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "published-upgrade-drill / Drill from v1.0.0",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "published-upgrade-drill / Drill from v1.0.0 (image only)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "published-upgrade-drill / Drill from v1.1.0",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "published-upgrade-drill / Drill from v1.2.0",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "published-upgrade-drill / Drill from v1.3.0",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "published-upgrade-drill / Drill from v1.3.1",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "published-upgrade-drill / Drill from v1.4.0",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "published-upgrade-drill / Drill from v1.4.1",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "published-upgrade-drill / Drill from v1.4.2",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "published-upgrade-drill / Drill from v1.5.0",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "published-upgrade-drill / Drill from v1.5.1",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "published-upgrade-drill / Drill from v1.6.0",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "published-upgrade-drill / bases",
+        "status": "completed"
+      },
+      {
+        "conclusion": "skipped",
+        "name": "quality",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "resolve-published",
+        "status": "completed"
+      },
+      {
+        "conclusion": "skipped",
+        "name": "source-upgrade-drill",
+        "status": "completed"
+      }
+    ]
+  },
+  "pull_request": {
+    "run": {
+      "conclusion": "failure",
+      "event": "pull_request",
+      "head_sha": "99c97985f0aa5b6e6768b81c98318fe71aa65e36",
+      "id": 47937980114,
+      "path": ".github/workflows/release-preflight.yml",
+      "status": "completed"
+    },
+    "jobs": [
+      {
+        "conclusion": "skipped",
+        "name": "native-images",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "prepare",
+        "status": "completed"
+      },
+      {
+        "conclusion": "skipped",
+        "name": "published-native-smoke",
+        "status": "completed"
+      },
+      {
+        "conclusion": "skipped",
+        "name": "published-upgrade-drill",
+        "status": "completed"
+      },
+      {
+        "conclusion": "skipped",
+        "name": "quality",
+        "status": "completed"
+      },
+      {
+        "conclusion": "skipped",
+        "name": "resolve-published",
+        "status": "completed"
+      },
+      {
+        "conclusion": "skipped",
+        "name": "source-upgrade-drill",
+        "status": "completed"
+      }
+    ]
+  }
+}

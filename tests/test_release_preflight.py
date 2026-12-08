@@ -191,6 +191,18 @@ def test_workflow_is_read_only_and_skips_unchanged_compose_versions():
     assert "gh release create" not in source
 
 
+def test_only_pull_request_runs_share_a_group_and_cancel():
+    workflow = load_workflow()
+
+    assert workflow["concurrency"] == {
+        "group": (
+            "release-preflight-${{ github.workflow }}-"
+            "${{ github.event_name == 'pull_request' && github.ref || github.run_id }}"
+        ),
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+    }
+
+
 def test_preflight_runs_full_policy_and_native_local_image_matrix():
     jobs = load_workflow()["jobs"]
     quality = jobs["quality"]
