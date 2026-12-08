@@ -509,7 +509,7 @@ jobs:
           set -euo pipefail
           python scripts/release_notes.py --tag "$VERSION"
           args=(release create "$VERSION" "$RUNNER_TEMP/compose.try.yaml"
-            "$RUNNER_TEMP/install/compose.yaml"
+            "$RUNNER_TEMP/install/compose.yaml" scripts/verify_image.sh
             --verify-tag --title "$VERSION" --notes-file release-notes.md)
           if [[ "$VERSION" == *-* ]]; then
             args+=(--prerelease)
@@ -537,3 +537,12 @@ jobs:
           gh release download "$VERSION" --pattern compose.yaml --dir "$RUNNER_TEMP/install-asset"
           python scripts/render_try_compose.py --mode install --image "$IMAGE" \
             --digest "$MANIFEST_DIGEST" --source compose.yaml --verify "$RUNNER_TEMP/install-asset/compose.yaml"
+      # An install without a checkout downloads the verifier from the release.
+      - name: Verify the attached verify_image.sh asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release download "$VERSION" --pattern verify_image.sh --dir "$RUNNER_TEMP/script-asset"
+          cmp scripts/verify_image.sh "$RUNNER_TEMP/script-asset/verify_image.sh"

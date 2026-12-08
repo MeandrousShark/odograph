@@ -395,3 +395,22 @@ def test_release_attaches_the_rendered_install_asset_after_signing():
     assert "--source compose.yaml" in verify["run"]
     assert "continue-on-error" not in verify
     assert "continue-on-error" not in render
+
+
+def test_release_attaches_verify_image_and_checks_the_attached_copy():
+    publish = load_workflow()["jobs"]["publish"]
+    steps = steps_by_name(publish)
+    names = [step.get("name") for step in publish["steps"]]
+    create = steps["Create GitHub release from changelog"]["run"]
+
+    # In the one release create, beside the compose assets.
+    assert create.count("release create") == 1
+    assert '"$RUNNER_TEMP/install/compose.yaml" scripts/verify_image.sh' in create
+    verify = steps["Verify the attached verify_image.sh asset"]
+    assert names.index("Create GitHub release from changelog") < names.index(
+        "Verify the attached verify_image.sh asset"
+    )
+    run = verify["run"]
+    assert run.index("gh release download") < run.index("cmp scripts/verify_image.sh")
+    assert "--pattern verify_image.sh " in run
+    assert "continue-on-error" not in verify
