@@ -213,7 +213,7 @@ def _bare_app(
     app.state.config = auth_config(TEST_DB,
         dev_no_auth=dev_no_auth,
         initial_admin_signup=False,
-        allowed_email="",
+        allowed_email="legacy@example.com" if oidc_enabled else "",
         oidc_issuer="https://idp.example.com",
         account_avatar_max_bytes=account_avatar_max_bytes,
     )
@@ -252,6 +252,7 @@ def _bare_app(
             "subject": "legacy-subject",
             "name": "Legacy User",
             "email": "legacy@example.com",
+            "email_verified": True,
         }
         return Response(status_code=204)
 

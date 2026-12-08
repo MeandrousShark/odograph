@@ -41,7 +41,7 @@ def test_release_is_tag_only_repo_scoped_and_serialized_per_tag():
 
     source = WORKFLOW.read_text()
     assert "ghcr.io/meandrousshark/odograph:" not in source.lower()
-    assert source.count("ghcr.io/meandrousshark/odograph-postgis@sha256:590ce320e242b1fa3d6bc652bf5a17cfc499be2025e18f1d570460d7204ec577") == 3
+    assert source.count("ghcr.io/meandrousshark/odograph-postgis@sha256:9117697694ad698762a0a228e6520a5b130b24c8df96ea2c8bd220b15c104eca") == 3
     assert ":latest" not in source
 
 
@@ -52,7 +52,7 @@ def test_release_test_gate_runs_full_postgis_suite_and_pip_audit():
     assert test["env"]["TEST_DATABASE_URL"].startswith("postgresql://")
     postgres = test["services"]["postgres"]
     assert postgres["image"] == (
-        "ghcr.io/meandrousshark/odograph-postgis@sha256:590ce320e242b1fa3d6bc652bf5a17cfc499be2025e18f1d570460d7204ec577"
+        "ghcr.io/meandrousshark/odograph-postgis@sha256:9117697694ad698762a0a228e6520a5b130b24c8df96ea2c8bd220b15c104eca"
     )
     assert "pg_isready" in postgres["options"]
 
@@ -143,7 +143,7 @@ def test_each_architecture_is_built_from_tagged_tree_and_scanned_by_digest():
         assert is_pinned(postgis_scan["uses"], "aquasecurity/trivy-action")
         assert postgis_scan["env"] == {"TRIVY_PLATFORM": platform}
         assert postgis_scan["with"] == {
-            "image-ref": "ghcr.io/meandrousshark/odograph-postgis@sha256:590ce320e242b1fa3d6bc652bf5a17cfc499be2025e18f1d570460d7204ec577",
+            "image-ref": "ghcr.io/meandrousshark/odograph-postgis@sha256:9117697694ad698762a0a228e6520a5b130b24c8df96ea2c8bd220b15c104eca",
             "format": "table",
             "exit-code": "1",
             "ignore-unfixed": "true",

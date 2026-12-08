@@ -19,6 +19,7 @@ from app.capacity import CapacityContractError, current_owner, owned_thread
 from app.preparation_resources import (
     PreparationBusy, PreparationCleanupUnconfirmed, PreparationResourceError, ResourceBudget, SpoolReservation,
 )
+from app.process_retention import retain_process
 from app.smtp_supervisor import _reap
 
 FRAME_BYTES = 65520
@@ -60,14 +61,6 @@ async def _settle(task):
             cancelled = True
             if task.done():
                 return task.result(), cancelled
-
-
-async def _retain():
-    while True:
-        try:
-            await asyncio.Future()
-        except asyncio.CancelledError:
-            continue
 
 
 def _json_frame(value):
@@ -229,7 +222,7 @@ class PreparationOperation:
                 self.reservation = exc.reservation
                 self._timer.cancel()
                 log.error('preparation reservation cleanup unconfirmed')
-                await _retain()
+                await retain_process('preparation reservation cleanup unconfirmed')
             finally:
                 await self.close()
             raise
@@ -237,7 +230,7 @@ class PreparationOperation:
             self.reservation = exc.reservation
             self._timer.cancel()
             log.error('preparation reservation cleanup unconfirmed')
-            await _retain()
+            await retain_process('preparation reservation cleanup unconfirmed')
         except BaseException:
             self._timer.cancel()
             raise
@@ -252,7 +245,7 @@ class PreparationOperation:
     async def __aexit__(self, exc_type, exc, tb):
         if isinstance(exc, (OperationalError, InterfaceError)) and exc.sqlstate is None:
             log.error('preparation backend cleanup unconfirmed (%s)', type(exc).__name__)
-            await _retain()
+            await retain_process('preparation backend cleanup unconfirmed')
         await self.close()
 
     def check(self):
@@ -279,7 +272,7 @@ class PreparationOperation:
         """Call inside the lifecycle lease before an uncertain client error unwinds."""
         if isinstance(exc, (OperationalError, InterfaceError)) and exc.sqlstate is None:
             log.error('preparation backend cleanup unconfirmed (%s)', type(exc).__name__)
-            await _retain()
+            await retain_process('preparation backend cleanup unconfirmed')
 
     async def perform(self, function, *args, **kwargs):
         self.check()
@@ -296,7 +289,7 @@ class PreparationOperation:
                 if exc.sqlstate is not None:
                     raise
                 log.error('preparation backend cleanup unconfirmed (%s)', type(exc).__name__)
-                await _retain()
+                await retain_process('preparation backend cleanup unconfirmed')
         task = self._work_task = asyncio.create_task(run())
         try:
             return await asyncio.shield(task)
@@ -418,7 +411,7 @@ class PreparationOperation:
                             self.budget.close()
                     except Exception as exc:
                         log.error('preparation file cleanup unconfirmed (%s)', type(exc).__name__)
-                        await _retain()
+                        await retain_process('preparation file cleanup unconfirmed')
                 self.closed = True
             self._cleanup = asyncio.create_task(cleanup())
         _, cancelled = await _settle(self._cleanup)
@@ -478,7 +471,7 @@ class PreparedFileResponse(Response):
                     cancelled |= was_cancelled
                 except Exception as exc:
                     log.error('prepared file close unconfirmed (%s)', type(exc).__name__)
-                    await _retain()
+                    await retain_process('prepared file close unconfirmed')
             await self.operation.close()
             if cancelled:
                 raise asyncio.CancelledError

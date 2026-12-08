@@ -5,9 +5,10 @@ each iteration is a real outbound token-exchange request to the identity
 provider from this app's own egress address. These tests prove: repeated
 rejected callbacks trip the shared login_limiter; a blocked caller never
 reaches authorize_access_token at all (the actual outbound call); an
-ALLOWED_EMAIL rejection also counts as a failure; and a non-OAuthError
-failure (standing in for the provider being unreachable) is not charged
-to the caller's ledger.
+ALLOWED_EMAIL or unverified-email rejection also counts as a failure; and
+a non-OAuthError failure (standing in for the provider being unreachable)
+is not charged to the caller's ledger. With no account and no
+ALLOWED_EMAIL, a sign-in callback is 404 before any provider call.
 
 tests/test_forwarded_allow_ips_spoofing.py covers the header-spoofing
 property for this same endpoint, following that file's conventions.
@@ -119,7 +120,7 @@ class _Templates:
         )
 
 
-def _app(oauth_client, *, allowed_email: str = ""):
+def _app(oauth_client, *, allowed_email: str = "admin@example.com"):
     app = FastAPI()
     app.state.security_link_base = ""
     app.state.templates = _Templates()
@@ -261,7 +262,9 @@ def test_rejected_allowed_email_also_counts_as_a_failure():
 
 
 def test_successful_callback_records_no_failure():
-    oauth_client = _SucceedingOAuthClient({"email": "admin@example.com", "sub": "1"})
+    oauth_client = _SucceedingOAuthClient(
+        {"email": "admin@example.com", "sub": "1", "email_verified": True}
+    )
     app = _app(oauth_client, allowed_email="admin@example.com")
 
     async def run():
@@ -320,7 +323,9 @@ def test_non_oauth_error_failure_is_not_charged_to_the_callers_ledger():
 
 
 def test_successful_callback_clears_pre_login_session_and_remints_csrf():
-    oauth_client = _SucceedingOAuthClient({"email": "admin@example.com", "sub": "1"})
+    oauth_client = _SucceedingOAuthClient(
+        {"email": "admin@example.com", "sub": "1", "email_verified": True}
+    )
     app = _app(oauth_client, allowed_email="admin@example.com")
 
     async def run():
@@ -341,6 +346,62 @@ def test_successful_callback_clears_pre_login_session_and_remints_csrf():
             assert "evil" not in session
             assert session["legacy_oidc"]["email"] == "admin@example.com"
             assert session["legacy_oidc"]["subject"] == "1"
+            assert session["legacy_oidc"]["email_verified"] is True
             assert session["csrf"] != "preplanted-csrf"
 
     asyncio.run(run())
+
+
+def test_accountless_callback_without_allowed_email_is_404_before_token_exchange():
+    oauth_client = _SucceedingOAuthClient(
+        {"email": "admin@example.com", "sub": "1", "email_verified": True}
+    )
+    app = _app(oauth_client, allowed_email="")
+
+    async def run():
+        return [(await _get_callback(app)).status_code for _ in range(MAX_FAILURES + 1)]
+
+    assert asyncio.run(run()) == [404] * (MAX_FAILURES + 1)
+    assert oauth_client.calls == 0
+
+
+@pytest.mark.parametrize(
+    "userinfo",
+    [
+        {"email": "admin@example.com", "sub": "1"},
+        {"email": "admin@example.com", "sub": "1", "email_verified": False},
+        {"email": "admin@example.com", "sub": "1", "email_verified": "true"},
+        {"email": "admin@example.com", "sub": "1", "email_verified": 1},
+        {"email": "other@example.com", "sub": "1", "email_verified": True},
+    ],
+)
+def test_accountless_claim_needs_allowed_email_and_verified_true(userinfo, caplog):
+    oauth_client = _SucceedingOAuthClient(userinfo)
+    app = _app(oauth_client)
+
+    async def run():
+        transport = httpx.ASGITransport(app=app, client=("203.0.113.5", 51000))
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver", follow_redirects=False
+        ) as client:
+            results = []
+            for _ in range(MAX_FAILURES + 1):
+                response = await client.get(
+                    "/auth/callback?code=garbage&state=login.whatever"
+                )
+                results.append(response.status_code)
+            session = (await client.get("/test/session")).json()
+            return results, session
+
+    with caplog.at_level("WARNING", logger="app.auth"):
+        results, session = asyncio.run(run())
+    assert results == [403] * MAX_FAILURES + [429]
+    assert {c["error"] for _, c in app.state.templates.rendered} == {
+        "This instance is not configured for your account."
+    }
+    warnings = [
+        r for r in caplog.records
+        if r.getMessage() == "Rejected legacy OIDC login from unauthorized account"
+    ]
+    assert len(warnings) == MAX_FAILURES
+    assert "legacy_oidc" not in session

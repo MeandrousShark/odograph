@@ -14,6 +14,7 @@ import logging
 import math
 import os
 import time
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import httpx
@@ -110,6 +111,29 @@ def test_poison_tst_is_dropped_not_stored(tst, caplog):
         assert response.status_code == 200
         assert await _points_count(pool) == 0
         assert "dropping location payload" in caplog.text
+
+    asyncio.run(_scenario(run))
+
+
+_TST_FLOOR = int(datetime(2010, 1, 1, tzinfo=timezone.utc).timestamp())
+
+
+def test_tst_before_2010_is_dropped_but_archived():
+    async def run(pool, client):
+        response = await _post(client, _base_payload(tst=_TST_FLOOR - 1))
+        assert response.status_code == 200
+        assert await _points_count(pool) == 0
+        assert await _raw_message_count(pool) == 1
+
+    asyncio.run(_scenario(run))
+
+
+def test_tst_at_the_2010_floor_is_stored():
+    async def run(pool, client):
+        response = await _post(client, _base_payload(tst=_TST_FLOOR))
+        assert response.status_code == 200
+        assert await _points_count(pool) == 1
+        assert await _raw_message_count(pool) == 1
 
     asyncio.run(_scenario(run))
 

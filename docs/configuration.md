@@ -108,7 +108,7 @@ values once. Later `.env` edits to them have no effect.
 | Variable | Default | Effect |
 |---|---|---|
 | `SESSION_SECRET` | generated, required | Signs browser session cookies. Startup refuses fewer than 32 characters. Changing it signs out every browser. |
-| `INITIAL_ADMIN_SIGNUP` | `0` | `1` allows browser signup of the first administrator while no account exists. |
+| `INITIAL_ADMIN_SIGNUP` | `0` | `1` allows browser signup of the first administrator while no account exists. `0` closes `/signup`. |
 | `INGEST_USERNAME` | `owntracks` | Upgrade import of the old shared tracking login. Devices get credentials in **Settings > Tracking**. |
 | `INGEST_PASSWORD` | empty (generated) | Upgrade import of the old shared tracking password. Editing it later changes nothing. |
 | `LOGIN_AUTH_MAX_FAILURES` | `10` | Failed sign-in and password checks allowed per client address per window. |
@@ -119,7 +119,7 @@ values once. Later `.env` edits to them have no effect.
 | `OIDC_ISSUER` | unset | Exact issuer URL of the OIDC provider. |
 | `OIDC_CLIENT_ID` | unset | OIDC client ID. |
 | `OIDC_CLIENT_SECRET` | unset | OIDC client secret. |
-| `ALLOWED_EMAIL` | unset | Lets an upgraded OIDC-only installation claim its account once. It does not limit OIDC sign-in. |
+| `ALLOWED_EMAIL` | unset | While no account exists, lets an OIDC sign-in with this email, verified by the provider, claim the first administrator account. Unset, OIDC sign-in is closed while no account exists: create the first account with `create-admin` and link the provider afterwards. It does not limit OIDC sign-in once an account exists. |
 | `MOBILE_SIGNIN` | `0` | `1` allows new mobile app sign-ins, over HTTPS. `0` refuses new ones; signed-in apps keep working. See [Mobile app sign-in](accounts.md#mobile-app-sign-in-and-signed-in-apps). |
 | `DEV_NO_AUTH` | `0` | `1` turns authentication off, for development and the local trial. Never set it on a deployed instance. |
 | `DEMO_MODE` | `0` | `1` shows a demo banner, for the local trial. Startup refuses it without `DEV_NO_AUTH=1`. |

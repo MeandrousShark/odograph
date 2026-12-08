@@ -569,7 +569,7 @@ document.addEventListener('click', function (event) {
         {% elif not worker.state_available %}
         <td colspan="5" class="muted">unavailable outside the running app process</td>
         {% else %}
-        <td>{{ worker.last_run_at | local_dt if worker.last_run_at else "unknown" }}</td>
+        <td>{% if worker.run_started_at %}{{ worker.run_started_at | local_dt }} (in progress){% else %}{{ worker.last_run_at | local_dt if worker.last_run_at else "unknown" }}{% endif %}</td>
         <td>{{ worker.last_success_at | local_dt if worker.last_success_at else "none since process start" }}</td>
         <td>{{ worker.last_skip_at | local_dt if worker.last_skip_at else "none since process start" }}</td>
         <td>{% if worker.last_failure_at %}{{ worker.last_failure_at | local_dt }} ({{ worker.last_failure_type }}){% else %}none since process start{% endif %}</td>

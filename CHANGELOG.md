@@ -9,18 +9,67 @@ reproduced here.
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-07
+
 The expense comparison's figures change for every year, including years
 already filed (see Fixed). If you filed from the comparison, recheck the
 business share and the standard-method estimate.
 
+The app now exits when it cannot confirm that the database released a lock
+it held, and relies on its supervisor to start it again (see Fixed). The
+shipped `compose.yaml` restarts it. If you run the image another way, check
+its restart policy: under systemd, use one that keeps retrying, such as
+`Restart=always` with `RestartSec=5` and `StartLimitIntervalSec=0`. The
+default start limit gives up after a few quick failures while the database
+is still down. Podman does not restart a container while a container it
+depends on is stopped: if you stopped or killed the database container
+yourself, start the app again after it.
+
+An install that has no account yet and signs in only through OIDC must set
+`ALLOWED_EMAIL` to the administrator's email, or run `create-admin`, before
+its first sign-in (see Changed).
+
+The database image is rebuilt with unchanged versions for Debian security
+fixes (see Security). After a backup you have validated, stop the database
+and swap the image in place as
+[Database image security rebuilds](docs/upgrading.md#database-image-security-rebuilds)
+describes, rather than running a plain `up -d`.
+
 ### Added
 
+- Settings diagnostics show when a worker's run in progress started.
 - The API's week dashboard, stats and expense comparison responses carry
   `carried_rate_year`: the year whose mileage rate priced the response's
   year when that year has no rate of its own, otherwise null.
 
+### Changed
+
+- While no account exists, OIDC sign-in is offered only when `ALLOWED_EMAIL`
+  is set, and the first administrator account can be claimed over OIDC only
+  with that email and only when the provider reports it as verified
+  (`email_verified`). Otherwise the sign-in page points to `create-admin`.
+  A claim started before upgrading must sign in through the provider again.
+- Fixes dated before 2010, as from a device with an unset clock, are now
+  dropped on `/ingest` and `/ingest/traccar`; the message is still archived.
+
 ### Fixed
 
+- A database connection lost during background work, a report or an export
+  no longer stops that work until a manual restart. When the app cannot
+  confirm that the database released the lock the work held, it logs why at
+  critical level and exits after 10 seconds, which closes its connections;
+  before, the work waited forever, held its slot and made shutdown hang.
+  `python -m app.resnap` and `python -m app.reprocess_detector` end with an
+  error in the same case instead of hanging. Pooled connections the
+  database closed while idle are replaced before use.
+- `psycopg-pool` moves from 3.3.1 to 3.3.3 in `requirements.lock`, and
+  `requirements.txt` now requires 3.3.2 or later. Before 3.3.2, a cancel
+  that arrived while the pool checked a connection was lost, which could
+  hang shutdown with the check above in place.
+- `/healthz` answers `503` with `{"ok": false}`, without querying the
+  database, while the app is about to exit for that reason or when a
+  background worker has stopped unexpectedly. It answered `{"ok": true}` in
+  both cases.
 - The odometer-backed business share in the expense comparison no longer
   spans more than the year. It used the nearest readings on either side of
   January 1, so quarterly readings entered a few days late stretched the
@@ -43,6 +92,45 @@ business share and the standard-method estimate.
   miles already did.
 - The report's unclassified-trips note no longer counts trips marked Not one
   of my vehicles.
+
+### Security
+
+- Upgrade Debian's OpenSSL packages (`libssl3t64`, `openssl` and
+  `openssl-provider-legacy`) to `3.5.10-1~deb13u1` for CVE-2026-107494 and
+  CVE-2026-124709, and `libzstd1` to `1.5.7+dfsg-1+deb13u1` for
+  CVE-2026-124851, in the application image. The base image and Python
+  version are unchanged.
+- The PostGIS database image is rebuilt for Debian's fixes to `libheif1`,
+  the `libpam` packages, `libtiff6`, `libzstd1`, `zstd` and `zlib1g`,
+  taking Debian's package fixes only. PostgreSQL, PostGIS, GEOS and PROJ
+  are unchanged.
+
+### Migrations
+
+- This release adds no migration; the schema stays at 51. The database image
+  is 1.6.0's rebuilt with unchanged versions.
+
+### Supported upgrade path
+
+- Every 1.x release upgrades directly. Each one's database image has the
+  same versions as this release's, so each upgrades in place through
+  [Database image security rebuilds](docs/upgrading.md#database-image-security-rebuilds)
+  and reads the notes of each release in between. A 0.x installation first
+  upgrades to `v1.0.0`.
+- Prior-release artifact upgrade gate: release preflight ran the Docker
+  Compose upgrade drill from `v1.6.0`, `v1.5.1`, `v1.5.0`, `v1.4.2`,
+  `v1.4.1`, `v1.4.0`, `v1.3.1`, `v1.3.0`, `v1.2.0`, `v1.1.0` and `v1.0.0`
+  in database image swap mode, and the image-only drill from `v1.0.0`,
+  before this release was tagged.
+
+### Breaking changes
+
+- None. There is no migration. The database image was rebuilt with
+  unchanged versions; stop the database and swap it in place as the
+  upgrading guide describes rather than running a plain `up -d`. The only
+  configuration step is for an install that has no account yet and signs in
+  only through OIDC: it sets `ALLOWED_EMAIL` or runs `create-admin` before
+  its first sign-in (see the note above).
 
 ## [1.6.0] - 2026-11-20
 

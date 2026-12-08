@@ -38,6 +38,7 @@ from app.role_setup import RolePools
 from app.dashboard import format_week_range
 from app.db import make_pool, run_migrations
 from app.detector.runner import DetectorDeferrals, DetectorRunner
+from app.diagnose import WORKER_SPECS
 from app.email_digest import EmailDigestWorker, run_prepared_email_turn
 from app.ntfy_preparation import run_prepared_nudge_turn, run_prepared_odometer_turn
 from app.expenses import EXPENSE_CONFLICT_LABELS, comparison_caveat_lines, comparison_status
@@ -53,6 +54,7 @@ from app.odometer import coverage_line
 from app.odometer_reminder import OdometerReminderWorker
 from app.password_reset import AttemptLimiter, RecoveryQueue, SecurityMailAdmission
 from app.places_desc import describe_compact_endpoint, describe_endpoint
+from app import process_retention
 from app.report import caveat_lines, format_rate_periods, quarter_bounds, range_label
 from app.retention import RetentionWorker
 from app.snap import SnapWorker
@@ -71,6 +73,18 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger(__name__)
 
 BASE_DIR = pathlib.Path(__file__).resolve().parent.parent
+
+def process_unhealthy_reason(state) -> str | None:
+    """Why this process cannot serve, from memory only, or None."""
+    if process_retention.retained():
+        return "process retained after an unconfirmed lease cleanup"
+    for attr, label in WORKER_SPECS:
+        worker = getattr(state, attr, None)
+        if worker is None:
+            continue
+        if getattr(worker, "task_exited", False):
+            return f"{label} worker task exited"
+    return None
 
 
 class RevalidatingStaticFiles(StaticFiles):
@@ -527,8 +541,19 @@ def create_app(config: Config | None = None) -> FastAPI:
     register_storage_errors(app)
     register_api_errors(app)
 
+    health = {"reason": None}
+
     @app.get("/healthz")
     async def healthz(request: Request):
+        reason = process_unhealthy_reason(request.app.state)
+        if reason != health["reason"]:
+            if reason is None:
+                log.warning("healthz: healthy again (was: %s)", health["reason"])
+            else:
+                log.error("healthz: unhealthy: %s", reason)
+            health["reason"] = reason
+        if reason is not None:
+            return JSONResponse({"ok": False}, status_code=503)
         async with control_connection(request.app.state.control_pool) as conn:
             await conn.execute("SELECT 1")
         return JSONResponse({"ok": True})

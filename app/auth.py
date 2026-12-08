@@ -358,6 +358,21 @@ def _legacy_gate(request: Request) -> bool:
         not cfg.dev_no_auth
         and not getattr(cfg, "initial_admin_signup", False)
         and request.app.state.oauth is not None
+        and bool(getattr(cfg, "allowed_email", ""))
+    )
+
+
+def _establishable_legacy_session(value, cfg) -> bool:
+    """A legacy session from a verified provider email equal to ALLOWED_EMAIL."""
+    if not _valid_legacy_oidc_session(value, cfg.oidc_issuer):
+        return False
+    email = value.get("email")
+    allowed_email = getattr(cfg, "allowed_email", "")
+    return (
+        value.get("email_verified") is True
+        and isinstance(email, str)
+        and bool(allowed_email)
+        and normalize_email(email) == allowed_email
     )
 
 
@@ -375,7 +390,7 @@ async def _oidc_login_available(request: Request) -> bool:
     async with control_connection(request.app.state.control_pool) as conn:
         if await account_exists(conn):
             return await identity_login_available(conn, cfg.oidc_issuer)
-    return not getattr(cfg, "initial_admin_signup", False)
+    return _legacy_gate(request)
 
 
 async def _bind_account(
@@ -487,42 +502,14 @@ async def require_legacy_establishment(request: Request) -> dict:
     cfg = request.app.state.config
     has_legacy = "legacy_oidc" in request.session
     legacy = request.session.get("legacy_oidc")
-    if has_legacy and not _valid_legacy_oidc_session(legacy, cfg.oidc_issuer):
-        request.session.clear()
-        raise AuthRedirect()
-
-    has_old_user = "user" in request.session
-    old_user = request.session.get("user")
-    old_subject = old_user.get("sub") if isinstance(old_user, Mapping) else None
-    if has_old_user and not (
-        isinstance(old_user, Mapping)
-        and isinstance(old_subject, str)
-        and bool(old_subject)
-    ):
-        request.session.clear()
-        raise AuthRedirect()
+    # A session from before accounts (`user`) or before the verified mark is
+    # refused; the person signs in through the provider again.
     if (
-        not has_legacy
-        and has_old_user
+        has_legacy
+        and _legacy_gate(request)
+        and _establishable_legacy_session(legacy, cfg)
         and await _legacy_oidc_available(request)
     ):
-        # Before accounts, both local and OIDC sessions used a free-standing
-        # `user` dictionary. With no account row, the installation cannot have
-        # had local login, so a valid old session in the OIDC-only upgrade
-        # state is unambiguous. Convert it once into the isolated compatibility
-        # shape that linked-identity work can later claim and retire.
-        legacy = {
-            "issuer": normalize_issuer(cfg.oidc_issuer),
-            "subject": old_subject,
-            "name": old_user.get("name"),
-            "email": old_user.get("email"),
-        }
-        request.session.clear()
-        request.session["legacy_oidc"] = legacy
-        _ensure_csrf(request)
-        has_legacy = True
-        has_old_user = False
-    if has_legacy and await _legacy_oidc_available(request):
         return {
             "id": None,
             "name": legacy.get("name"),
@@ -537,7 +524,7 @@ async def require_legacy_establishment(request: Request) -> dict:
             "avatar_version": 0,
         }
 
-    if has_legacy or has_old_user:
+    if has_legacy or "user" in request.session:
         request.session.clear()
     raise AuthRedirect()
 
@@ -1494,7 +1481,11 @@ def make_router() -> APIRouter:
             raise HTTPException(status_code=403, detail=GENERIC_OIDC_ERROR)
 
         email = normalize_email(provider_email) if provider_email else ""
-        if cfg.allowed_email and email != cfg.allowed_email:
+        if (
+            not email
+            or email != cfg.allowed_email
+            or userinfo.get("email_verified") is not True
+        ):
             limiter.record_failure(ip)
             log.warning("Rejected legacy OIDC login from unauthorized account")
             raise HTTPException(
@@ -1508,6 +1499,7 @@ def make_router() -> APIRouter:
             "subject": subject,
             "name": display_name,
             "email": provider_email,
+            "email_verified": True,
         }
         _ensure_csrf(request)
         return RedirectResponse("/account/establish", status_code=303)
@@ -1557,9 +1549,7 @@ def make_router() -> APIRouter:
             )
 
         legacy = request.session.get("legacy_oidc")
-        if not _valid_legacy_oidc_session(
-            legacy, request.app.state.config.oidc_issuer
-        ):
+        if not _establishable_legacy_session(legacy, request.app.state.config):
             request.session.clear()
             raise AuthRedirect()
         password_hash = await owned_thread(hash_password, password)

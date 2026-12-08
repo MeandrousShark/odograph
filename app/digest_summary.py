@@ -13,6 +13,7 @@ from psycopg.rows import tuple_row
 
 from app.account_context import account_id
 from app.capacity import await_completion, owned_thread
+from app.process_retention import retain_process
 from app.rates import CarriedRate, YearRate, carried_rate
 from app.report import sum_month_deductions
 
@@ -89,11 +90,7 @@ class DigestTurn:
 
 
 async def _retain_unconfirmed_cleanup():
-    while True:
-        try:
-            await asyncio.Future()
-        except asyncio.CancelledError:
-            continue
+    await retain_process('digest cleanup unconfirmed')
 
 
 async def owned_digest_turn(function, *args):
@@ -107,7 +104,7 @@ async def owned_digest_turn(function, *args):
                 raise
             log.error("digest cleanup unconfirmed (%s); turn remains owned", type(exc).__name__)
             # A failed connection/rollback wait cannot prove backend work ended.
-            # Keep the operation and lifecycle lease until process recovery.
+            # Keep the operation and lifecycle lease until the process ends.
             await _retain_unconfirmed_cleanup()
             raise
 
