@@ -197,3 +197,59 @@ def test_generate_env_contract_covers_each_secret_backend(tmp_path, backend):
     assert values["INGEST_PASSWORD"]
     assert values["SESSION_SECRET"]
     assert values["POSTGRES_PASSWORD"] not in result.stdout
+
+
+@pytest.mark.parametrize("target_exists", [False, True])
+def test_generate_env_refuses_a_symlink_at_the_output_path(tmp_path, target_exists):
+    script = _stage_generator(tmp_path, "POSTGRES_PASSWORD=\n")
+    target = tmp_path / "elsewhere"
+    if target_exists:
+        target.write_text("keep=this\n")
+    (tmp_path / ".env").symlink_to(target)
+
+    result = subprocess.run(
+        ["bash", str(script)], cwd=tmp_path, capture_output=True, text=True
+    )
+
+    assert result.returncode != 0
+    assert "is a symlink" in result.stderr
+    assert (tmp_path / ".env").is_symlink()
+    if target_exists:
+        assert target.read_text() == "keep=this\n"
+    else:
+        assert not target.exists()
+
+
+def test_generate_env_passes_no_secret_in_awk_arguments(tmp_path):
+    script = _stage_generator(
+        tmp_path, "POSTGRES_PASSWORD=\nINGEST_PASSWORD=\nSESSION_SECRET=\nDISPLAY_TZ=UTC\n"
+    )
+    bin_dir = _isolated_tool_path(tmp_path, "openssl")
+    real_awk = shutil.which("awk")
+    (bin_dir / "awk").unlink()
+    awk_log = tmp_path / "awk-args"
+    (bin_dir / "awk").write_text(
+        "#!/bin/sh\n"
+        f"for arg in \"$@\"; do printf '%s\\n' \"$arg\" >> '{awk_log}'; done\n"
+        f"exec '{real_awk}' \"$@\"\n"
+    )
+    (bin_dir / "awk").chmod(0o755)
+
+    subprocess.run(
+        ["/bin/bash", str(script)],
+        check=True,
+        cwd=tmp_path,
+        env={"PATH": str(bin_dir)},
+        capture_output=True,
+        text=True,
+    )
+
+    values = dict(
+        line.split("=", 1) for line in (tmp_path / ".env").read_text().splitlines()
+    )
+    args = awk_log.read_text()
+    assert args
+    for name in ("POSTGRES_PASSWORD", "INGEST_PASSWORD", "SESSION_SECRET"):
+        assert values[name]
+        assert values[name] not in args
+    assert values["DISPLAY_TZ"] == "UTC"
