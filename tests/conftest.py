@@ -661,6 +661,7 @@ _OPS_MODULE_STEMS = {
     "test_public_docs",
     "test_public_tree",
     "test_release_contract",
+    "test_release_gate",
     "test_release_notes",
     "test_release_preflight",
     "test_release_workflow",

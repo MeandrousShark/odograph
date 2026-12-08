@@ -35,14 +35,40 @@ def test_release_is_tag_only_repo_scoped_and_serialized_per_tag():
     assert "git rev-parse HEAD" in validate["run"]
     assert "scripts/check_release_contract.py" in validate["run"]
     assert '--tag "$VERSION" --image "$image"' in validate["run"]
-    assert "gh release view" in steps_by_name(prepare)[
-        "Refuse to replace an existing GitHub release"
-    ]["run"]
+    absent = steps_by_name(prepare)["Refuse to replace an existing GitHub release"]
+    assert "scripts/check_release_gate.py absent" in absent["run"]
+    assert '--version "$VERSION" --github-release' in absent["run"]
+    assert absent["env"]["GITHUB_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
 
     source = WORKFLOW.read_text()
     assert "ghcr.io/meandrousshark/odograph:" not in source.lower()
     assert source.count("ghcr.io/meandrousshark/odograph-postgis@sha256:9117697694ad698762a0a228e6520a5b130b24c8df96ea2c8bd220b15c104eca") == 3
     assert ":latest" not in source
+
+
+def test_first_job_gates_on_branch_and_preflight_with_actions_read_alone():
+    jobs = load_workflow()["jobs"]
+    prepare = jobs["prepare"]
+
+    assert prepare["permissions"] == {"contents": "read", "actions": "read"}
+    for name, job in jobs.items():
+        if name != "prepare":
+            assert "actions" not in job.get("permissions", {}), name
+
+    names = [step.get("name") for step in prepare["steps"]]
+    gate = steps_by_name(prepare)["Require a reviewed commit with a passing release preflight"]
+    assert names.index(gate["name"]) == 1
+    assert gate["env"] == {
+        "GITHUB_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+        "REPOSITORY": "${{ github.repository }}",
+        "REVISION": "${{ github.sha }}",
+    }
+    run = gate["run"]
+    assert "git fetch --no-tags origin" in run
+    assert "'+refs/heads/main:refs/remotes/origin/main'" in run
+    assert "'+refs/heads/release/*:refs/remotes/origin/release/*'" in run
+    assert run.index("git fetch") < run.index("scripts/check_release_gate.py commit")
+    assert '--repository "$REPOSITORY" --commit "$REVISION"' in run
 
 
 def test_release_test_gate_runs_full_postgis_suite_and_pip_audit():
@@ -176,7 +202,9 @@ def test_publish_happens_only_after_both_scan_gates_and_emits_all_digests():
     assert "repos/$REPOSITORY/commits/$VERSION" in steps[
         "Verify tag still identifies the built revision"
     ]["run"]
-    assert "imagetools inspect" in steps["Refuse to replace an existing image tag"]["run"]
+    image_absent = steps["Refuse to replace an existing image tag"]["run"]
+    assert "scripts/check_release_gate.py absent" in image_absent
+    assert '--version "$VERSION" --image' in image_absent
 
     verify = steps["Verify architecture manifests"]["run"]
     assert 'architecture == "amd64"' in verify

@@ -16,6 +16,10 @@ jobs:
   prepare:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # actions: read lets the gate below read the commit's release preflight run.
+    permissions:
+      contents: read
+      actions: read
     outputs:
       image: ${{ steps.release.outputs.image }}
       revision: ${{ steps.release.outputs.revision }}
@@ -27,6 +31,21 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.sha }}
           persist-credentials: false
+      # A release commit is on main or a maintenance branch (release/ and a
+      # digit, such as release/1.x), never only on a release pull request's
+      # branch, and a source-mode Release preflight run on it passed.
+      - name: Require a reviewed commit with a passing release preflight
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          REVISION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin \
+            '+refs/heads/main:refs/remotes/origin/main' \
+            '+refs/heads/release/*:refs/remotes/origin/release/*'
+          python scripts/check_release_gate.py commit \
+            --repository "$REPOSITORY" --commit "$REVISION"
       - name: Validate tagged release inputs
         id: release
         env:
@@ -44,13 +63,12 @@ jobs:
           } >> "$GITHUB_OUTPUT"
       - name: Refuse to replace an existing GitHub release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
           VERSION: ${{ github.ref_name }}
         run: |
-          if gh release view "$VERSION" >/dev/null 2>&1; then
-            echo "A GitHub release already exists for $VERSION; release tags are immutable." >&2
-            exit 1
-          fi
+          python scripts/check_release_gate.py absent \
+            --repository "$REPOSITORY" --version "$VERSION" --github-release
 
   test:
     needs: prepare
@@ -300,13 +318,11 @@ jobs:
           fi
       - name: Refuse to replace an existing image tag
         env:
-          IMAGE: ${{ needs.prepare.outputs.image }}
+          REPOSITORY: ${{ github.repository }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          if docker buildx imagetools inspect "$IMAGE:$VERSION" >/dev/null 2>&1; then
-            echo "An image already exists for $IMAGE:$VERSION; release tags are immutable." >&2
-            exit 1
-          fi
+          python scripts/check_release_gate.py absent \
+            --repository "$REPOSITORY" --version "$VERSION" --image
       - name: Verify architecture manifests
         env:
           AMD64_DIGEST: ${{ needs.build-amd64.outputs.digest }}

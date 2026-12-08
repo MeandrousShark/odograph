@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Gate a release tag on where its commit is and on its release preflight run."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import urllib.parse
+from pathlib import Path
+from typing import Callable, Iterable, Mapping
+
+from check_release_preflight import (
+    PreflightError,
+    _github_resource,
+    _registry_manifest_status,
+)
+
+
+PREFLIGHT_WORKFLOW = "release-preflight.yml"
+# Only these events validate the commit itself; a pull request run reports the
+# head commit but tests the merge ref.
+SOURCE_EVENTS = frozenset({"push", "workflow_dispatch"})
+# A maintenance branch such as release/1.x; release/v1.7.0 prepares a release
+# and is not one.
+MAINTENANCE_BRANCH_RE = re.compile(r"^release/[0-9]")
+REMOTE = "origin"
+DRILL_PREFIX = "source-upgrade-drill / "
+DRILL_BASES_JOB = "source-upgrade-drill / bases"
+NATIVE_PREFIX = "native-images ("
+NATIVE_PLATFORMS = ("linux/amd64", "linux/arm64")
+MAX_PAGES = 20
+
+
+class GateError(PreflightError):
+    pass
+
+
+def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            ["git", *args], cwd=root, check=False, capture_output=True, text=True
+        )
+    except OSError as exc:
+        raise GateError(f"could not run git: {exc}") from exc
+
+
+def release_branches(root: Path) -> list[str]:
+    """Remote branches a release commit may come from: main and maintenance."""
+    result = _git(
+        root, "for-each-ref", "--format=%(refname:strip=3)", f"refs/remotes/{REMOTE}/"
+    )
+    if result.returncode != 0:
+        raise GateError(f"could not list remote branches: {result.stderr.strip()}")
+    names = result.stdout.split()
+    if "main" not in names:
+        raise GateError(f"{REMOTE}/main was not fetched")
+    return ["main"] + sorted(name for name in names if MAINTENANCE_BRANCH_RE.match(name))
+
+
+def containing_branch(root: Path, commit: str) -> str:
+    branches = release_branches(root)
+    for branch in branches:
+        result = _git(
+            root, "merge-base", "--is-ancestor", commit, f"refs/remotes/{REMOTE}/{branch}"
+        )
+        if result.returncode == 0:
+            return branch
+        if result.returncode != 1:
+            raise GateError(
+                f"could not compare {commit} with {REMOTE}/{branch}: "
+                f"{result.stderr.strip()}"
+            )
+    raise GateError(
+        f"{commit} is not on {REMOTE}/main or a maintenance branch "
+        f"(checked: {', '.join(branches)})"
+    )
+
+
+def run_failures(run: Mapping, jobs: Iterable[Mapping], commit: str) -> list[str]:
+    """Why a preflight run does not prove the commit; empty when it does."""
+    problems = []
+    if not str(run.get("path", "")).endswith(f".github/workflows/{PREFLIGHT_WORKFLOW}"):
+        problems.append(f"workflow is {run.get('path')!r}")
+    if run.get("event") not in SOURCE_EVENTS:
+        problems.append(f"event is {run.get('event')!r}, not push or workflow_dispatch")
+    if run.get("head_sha") != commit:
+        problems.append(f"head_sha is {run.get('head_sha')!r}")
+    if run.get("status") != "completed" or run.get("conclusion") != "success":
+        problems.append(
+            f"run is {run.get('status')!r} with conclusion {run.get('conclusion')!r}"
+        )
+
+    jobs = list(jobs)
+
+    def failed(selected: list[Mapping]) -> list[str]:
+        return [
+            f"{job.get('name')}={job.get('conclusion')}"
+            for job in selected
+            if job.get("status") != "completed" or job.get("conclusion") != "success"
+        ]
+
+    for name in ("prepare", "quality"):
+        named = [job for job in jobs if job.get("name") == name]
+        if len(named) != 1:
+            problems.append(f"expected one {name!r} job, found {len(named)}")
+        problems.extend(failed(named))
+
+    native = [job for job in jobs if str(job.get("name", "")).startswith(NATIVE_PREFIX)]
+    if len(native) != 2:
+        problems.append(f"expected two native-images jobs, found {len(native)}")
+    for platform in NATIVE_PLATFORMS:
+        if not any(platform in str(job.get("name")) for job in native):
+            problems.append(f"no native-images job for {platform}")
+    problems.extend(failed(native))
+
+    drill = [job for job in jobs if str(job.get("name", "")).startswith(DRILL_PREFIX)]
+    if not any(job.get("name") == DRILL_BASES_JOB for job in drill):
+        problems.append(f"no {DRILL_BASES_JOB!r} job")
+    if not any(job.get("name") != DRILL_BASES_JOB for job in drill):
+        problems.append("no source upgrade drill ran from a base release")
+    problems.extend(failed(drill))
+    return problems
+
+
+def choose_preflight_run(
+    runs: Iterable[Mapping],
+    jobs_for_run: Callable[[int], list[Mapping]],
+    commit: str,
+) -> int:
+    """Return the id of a run that proves the commit, or explain why none does."""
+    reasons = []
+    for run in runs:
+        if run.get("head_sha") != commit or run.get("event") not in SOURCE_EVENTS:
+            continue
+        run_id = run["id"]
+        problems = run_failures(run, jobs_for_run(run_id), commit)
+        if not problems:
+            return run_id
+        reasons.append(f"run {run_id}: " + "; ".join(problems))
+    if not reasons:
+        raise GateError(
+            f"no push or dispatched {PREFLIGHT_WORKFLOW} run exists for {commit}"
+        )
+    raise GateError(
+        f"no {PREFLIGHT_WORKFLOW} run proves {commit}:\n  " + "\n  ".join(reasons)
+    )
+
+
+def _paged(repository: str, path: str, key: str, token: str) -> list[Mapping]:
+    items: list[Mapping] = []
+    separator = "&" if "?" in path else "?"
+    for page in range(1, MAX_PAGES + 1):
+        status, body = _github_resource(
+            repository, f"{path}{separator}per_page=100&page={page}", token
+        )
+        if status != 200:
+            raise GateError(f"GitHub returned HTTP {status} for {path}")
+        try:
+            payload = json.loads(body)
+            batch = payload[key]
+            total = int(payload["total_count"])
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            raise GateError(f"GitHub returned an invalid response for {path}") from exc
+        items.extend(batch)
+        if not batch or len(items) >= total:
+            return items
+    raise GateError(f"{path} has more than {MAX_PAGES} pages; refusing to guess")
+
+
+def check_preflight(repository: str, commit: str, token: str) -> int:
+    if not token:
+        raise GateError("GITHUB_TOKEN is required to read preflight runs")
+    query = urllib.parse.urlencode({"head_sha": commit, "exclude_pull_requests": "true"})
+    runs = _paged(
+        repository,
+        f"actions/workflows/{PREFLIGHT_WORKFLOW}/runs?{query}",
+        "workflow_runs",
+        token,
+    )
+    return choose_preflight_run(
+        runs,
+        lambda run_id: _paged(repository, f"actions/runs/{run_id}/jobs", "jobs", token),
+        commit,
+    )
+
+
+def check_absent(
+    repository: str, version: str, token: str, github_release: bool, image: bool
+) -> None:
+    """Only an explicit not-found counts as absent; any other answer fails."""
+    if github_release:
+        if not token:
+            raise GateError("GITHUB_TOKEN is required to check the GitHub release")
+        quoted = urllib.parse.quote(version, safe="")
+        status, _body = _github_resource(repository, f"releases/tags/{quoted}", token)
+        if status != 404:
+            raise GateError(
+                f"a GitHub release already exists for {version}; release tags are immutable"
+            )
+    if image:
+        if _registry_manifest_status(repository, version) != 404:
+            raise GateError(
+                f"an image already exists for {version}; release tags are immutable"
+            )
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    commit = subparsers.add_parser(
+        "commit", help="require a release branch commit with a passing preflight"
+    )
+    commit.add_argument("--root", type=Path, default=Path("."))
+    commit.add_argument("--repository", required=True)
+    commit.add_argument("--commit", required=True)
+
+    absent = subparsers.add_parser("absent", help="require an unused release version")
+    absent.add_argument("--repository", required=True)
+    absent.add_argument("--version", required=True)
+    absent.add_argument("--github-release", action="store_true")
+    absent.add_argument("--image", action="store_true")
+    args = parser.parse_args()
+    if args.command == "absent" and not (args.github_release or args.image):
+        parser.error("absent needs --github-release, --image or both")
+    return args
+
+
+def main() -> None:
+    args = parse_args()
+    token = os.environ.get("GITHUB_TOKEN", "")
+    try:
+        if args.command == "commit":
+            branch = containing_branch(args.root.resolve(), args.commit)
+            run_id = check_preflight(args.repository, args.commit, token)
+            print(
+                f"{args.commit} is on {REMOTE}/{branch}; "
+                f"release preflight run {run_id} passed on it"
+            )
+        else:
+            check_absent(
+                args.repository, args.version, token, args.github_release, args.image
+            )
+            print(f"{args.version} has no published release or image")
+    except (OSError, PreflightError) as exc:
+        raise SystemExit(f"release gate error: {exc}") from exc
+
+
+if __name__ == "__main__":
+    main()
