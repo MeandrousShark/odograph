@@ -249,8 +249,9 @@ track_v1() {
     output="$(verify_v1 "$floating")" \
         || die "signature verification FAILED for $floating; nothing was pulled and the local v1 tag is unchanged."
     digests="$(signed_digests "$output")"
-    [ -n "$digests" ] && [[ "$digests" != *$'\n'* ]] \
-        || die "$floating did not resolve to exactly one signed digest; nothing was pulled and the local v1 tag is unchanged."
+    if [ -z "$digests" ] || [[ "$digests" == *$'\n'* ]]; then
+        die "$floating did not resolve to exactly one signed digest; nothing was pulled and the local v1 tag is unchanged."
+    fi
     digest="$digests"
 
     output="$(verify_v1 "${IMAGE_REPO}@${digest}")" \
