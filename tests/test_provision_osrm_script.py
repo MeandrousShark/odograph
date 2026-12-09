@@ -465,3 +465,60 @@ def test_customize_failure_still_reported_after_earlier_steps_succeed(tmp_path):
     calls = [line for line in read_log(log_path) if line.startswith("--profile osrm run")]
     assert any("osrm-partition" in c for c in calls)
     assert any("osrm-customize" in c for c in calls)
+
+
+def test_filename_with_a_space_reaches_every_step_intact(tmp_path):
+    script = _install_script(tmp_path)
+    log_path = tmp_path / "fake.log"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    install_curl_fake(bin_dir)
+    calls = tmp_path / "calls"
+    calls.mkdir()
+    # Records each `run` call's arguments one per file, so word boundaries
+    # survive, then answers like the shared fake.
+    _write_executable(
+        bin_dir / "docker",
+        "#!/usr/bin/env bash\nset -u\n"
+        'if [ "${1-}" = compose ] && [ "${2-}" = --profile ]; then\n'
+        '    dir="$FAKE_CALLS/$(ls "$FAKE_CALLS" | wc -l)"\n'
+        '    mkdir "$dir"\n'
+        '    i=0\n'
+        '    for arg in "$@"; do printf \'%s\' "$arg" > "$dir/$i"; i=$((i + 1)); done\n'
+        "fi\n"
+        'if [ "${1-}" = "compose" ]; then shift; fi\n' + _CORE_DISPATCH,
+    )
+    name = "my region-latest.osm.pbf"
+    url = "https://download.example.test/" + name
+
+    result = run_script(
+        script, [url], tmp_path, base_env(bin_dir, log_path, compose_cmd="docker compose", FAKE_CALLS=str(calls))
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "OSRM_DATASET=my region-latest.osrm" in result.stdout
+
+    def argv(index: int) -> list[str]:
+        directory = calls / str(index)
+        return [(directory / str(i)).read_text() for i in range(len(list(directory.iterdir())))]
+
+    prepare, extract, partition, customize = (argv(i) for i in range(4))
+    assert prepare[-5:-3] == ["sh", "-c"]
+    assert prepare[-2:] == ["sh", name]
+    assert extract[-1] == f"/data/{name}"
+    assert partition[-1] == "/data/my region-latest.osrm"
+    assert customize[-1] == "/data/my region-latest.osrm"
+
+    # Run the prepare step's shell program against stand-in directories.
+    program = prepare[-3]
+    download = tmp_path / "download"
+    data = tmp_path / "data"
+    download.mkdir()
+    data.mkdir()
+    (download / name).write_text("pbf")
+    (data / "old.osrm").write_text("old")
+    local = program.replace("/download/", f"{download}/").replace("/data/", f"{data}/")
+    assert local.count(str(data)) == 2 and local.count(str(download)) == 1
+    subprocess.run(["sh", "-c", local, "sh", name], check=True, timeout=10)
+    assert sorted(p.name for p in data.iterdir()) == [name]
+    assert (data / name).read_text() == "pbf"

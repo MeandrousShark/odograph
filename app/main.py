@@ -153,6 +153,7 @@ class SecurityHeadersMiddleware:
                     headers["X-Odograph-Account"] = str(principal.account_id)
                 if headers.get("content-type", "").startswith("text/html"):
                     headers["Content-Security-Policy"] = (
+                        "default-src 'self'; "
                         f"script-src 'self' 'nonce-{nonce}'; "
                         "style-src 'self' 'unsafe-inline'; "
                         f"img-src 'self' data: {self.tile_host}; "

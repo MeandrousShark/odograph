@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from app.capacity import owned_thread
 import hashlib
+import re
 import secrets
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
@@ -14,6 +15,8 @@ from app.local_auth import hash_password
 from app.storage import is_account_grant_refusal
 
 MIN_LOCAL_PASSWORD_LENGTH = 8
+# Every token comes from secrets.token_urlsafe(32).
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 
 
 class InvitationUnavailable(ValueError):
@@ -29,6 +32,11 @@ def _redemption_refusal(exc: Error) -> InvitationUnavailable:
     if is_account_grant_refusal(exc):
         return InvitationCapacityExceeded()
     return InvitationUnavailable()
+
+
+def valid_invitation_token(token) -> bool:
+    """True when the value has the shape of an issued invitation token."""
+    return isinstance(token, str) and _TOKEN_RE.fullmatch(token) is not None
 
 
 def _digest(token: str) -> str:
@@ -142,7 +150,7 @@ async def invitation_mail_admission(conn, admin_user: Mapping, invitation_id: in
 
 async def redeem_invitation(conn, token: str, password: str, *, display_timezone: str = "UTC") -> int:
     """Provision a member and consume the invitation in one SQL statement."""
-    if not isinstance(token, str) or not token.isascii() or len(token) > 256:
+    if not valid_invitation_token(token):
         raise InvitationUnavailable()
     if not isinstance(password, str) or len(password) < MIN_LOCAL_PASSWORD_LENGTH:
         raise InvitationUnavailable()

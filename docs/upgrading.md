@@ -55,6 +55,15 @@ container, because the image name has not changed. podman-compose 1.3.0
 ignores `--no-deps` with it and recreates the `db` container too; its volume
 and data are kept.
 
+With [cosign](https://docs.sigstore.dev/cosign/system_config/installation/)
+installed, run `scripts/verify_image.sh --track v1` in place of the
+`docker pull` (`CONTAINER_RUNTIME=podman` for Podman). It checks that `v1` is
+signed by this project's release workflow at a stable 1.x tag before
+anything is pulled, pulls that one digest, and only then moves your local
+`v1` to it. If any check fails, it pulls nothing and leaves `v1` as it was.
+A [minimal installation](install-compose.md#upgrading) downloads the script
+from a release. Without cosign, the `docker pull` is not signature-checked.
+
 Every 1.x release keeps these promises, and a release that cannot is a 2.0:
 
 - Pulling a newer `v1` image into a working 1.x install, with its existing
@@ -72,10 +81,8 @@ follow [Database image changes](#database-image-changes).
 Until you do, the database keeps its old image and pulling `v1` keeps
 working.
 
-This path does not check the image signature: `verify_image.sh` verifies
-exact release tags only. `v1` never points at a prerelease or a 2.x release,
-and there is no `latest` tag. A `vX.Y` alias follows the newest patch of one
-minor release.
+`v1` never points at a prerelease or a 2.x release, and there is no `latest`
+tag. A `vX.Y` alias follows the newest patch of one minor release.
 
 ## Pin an exact release
 

@@ -113,6 +113,17 @@ def test_html_response_carries_the_exact_header_set(monkeypatch):
     assert match, csp
 
 
+def test_policy_defaults_every_other_fetch_to_self(monkeypatch):
+    app = _build_app(monkeypatch)
+    response = asyncio.run(_get(app))
+    directives = [
+        directive.strip()
+        for directive in response.headers["Content-Security-Policy"].split(";")
+    ]
+    assert directives[0] == "default-src 'self'"
+    assert sum(directive.startswith("default-src") for directive in directives) == 1
+
+
 def test_unauthenticated_private_redirect_is_not_cacheable(monkeypatch):
     app = _build_app(monkeypatch)
     response = asyncio.run(_get(app, "/trips"))

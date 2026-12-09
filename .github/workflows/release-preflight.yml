@@ -28,9 +28,13 @@ defaults:
   run:
     shell: bash
 
+# Pull request runs share a group per ref so a new push cancels the stale run.
+# A push to main or a maintenance branch, and a dispatched run, each get their
+# own group: the release gate needs that exact commit's run, and a shared group
+# would still drop a pending run when a newer one queues.
 concurrency:
-  group: release-preflight-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: release-preflight-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   prepare:
@@ -460,6 +464,20 @@ jobs:
             ' \
               "evidence/attestation-${arch}.statement.json" >/dev/null
           done
+      # The attached verifier must be the tag's own script, and must verify
+      # the published image named by the attached install compose.yaml.
+      - name: Check the published verify_image.sh asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          install_dir="$RUNNER_TEMP/verify-asset"
+          mkdir "$install_dir"
+          gh release download "$VERSION" --pattern verify_image.sh --pattern compose.yaml --dir "$install_dir"
+          cmp scripts/verify_image.sh "$install_dir/verify_image.sh"
+          (cd "$install_dir" && bash ./verify_image.sh --version "$VERSION") \
+            | tee evidence/verify-image-asset.txt
       - name: Upload published signature evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

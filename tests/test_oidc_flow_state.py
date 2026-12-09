@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+import httpx
 import pytest
-from fastapi import HTTPException
-from starlette.responses import RedirectResponse
+from fastapi import FastAPI, HTTPException, Request
+from starlette.middleware.sessions import SessionMiddleware
+from starlette.responses import JSONResponse, RedirectResponse
 
 from app.auth import (
     OIDC_PROTECTED_ATTEMPT_KEY,
@@ -398,3 +403,158 @@ def test_fresh_action_requests_max_age_and_reuses_browser_binding(monkeypatch):
     assert attempts[1]["auth_version"] == 2
     assert attempts[1]["proof_action"] == "change_email"
     assert attempts[1]["target"] == "new@example.com"
+
+
+def _real_oauth():
+    oauth = auth.build_oauth(SimpleNamespace(
+        dev_no_auth=False, oidc_configured=True, oidc_client_id="odograph",
+        oidc_client_secret="client-secret", oidc_issuer="https://idp.example/",
+    ))
+    # Preloaded metadata keeps the client from fetching the discovery document.
+    oauth.pocketid.server_metadata.update({
+        "authorization_endpoint": "https://idp.example/authorize",
+        "token_endpoint": "https://idp.example/token",
+        "_loaded_at": time.time(),
+    })
+    return oauth
+
+
+def _login_route_app(monkeypatch):
+    @asynccontextmanager
+    async def connection(_pool, *, lane="identity"):
+        yield object()
+
+    async def account_exists(_conn):
+        return True
+
+    async def identity_login_available(_conn, _issuer):
+        return True
+
+    monkeypatch.setattr(auth, "control_connection", connection)
+    monkeypatch.setattr(auth, "account_exists", account_exists)
+    monkeypatch.setattr(auth, "identity_login_available", identity_login_available)
+    app = FastAPI()
+    app.state.config = SimpleNamespace(
+        dev_no_auth=False, oidc_issuer="https://idp.example/", initial_admin_signup=False,
+        allowed_email="",
+    )
+    app.state.oauth = _real_oauth()
+    app.state.control_pool = object()
+    app.add_middleware(SessionMiddleware, secret_key="test-secret", https_only=False)
+    app.include_router(auth.make_router())
+
+    @app.post("/test/session")
+    async def plant(request: Request):
+        request.session.update(await request.json())
+        return JSONResponse({})
+
+    @app.get("/test/session")
+    async def read(request: Request):
+        return JSONResponse(dict(request.session))
+
+    return app
+
+
+def test_login_route_keeps_signed_in_session_and_resets_only_flow_state(monkeypatch):
+    app = _login_route_app(monkeypatch)
+
+    async def run():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            await client.post("/test/session", json={
+                "account_id": 7, "auth_version": 2, "csrf": "csrf",
+                "oidc_action_proof_nonce": "browser",
+                "_state_pocketid_login.old": {"data": {}, "exp": time.time() + 60},
+                OIDC_PROTECTED_ATTEMPT_KEY: {"action": "link", "state": "link.old"},
+            })
+            response = await client.get("/login/oidc")
+            return response, (await client.get("/test/session")).json()
+
+    response, session = asyncio.run(run())
+
+    assert response.status_code == 302
+    state = parse_qs(urlsplit(response.headers["location"]).query)["state"][0]
+    assert state.startswith("login.")
+    assert session["account_id"] == 7
+    assert session["auth_version"] == 2
+    assert session["csrf"] == "csrf"
+    assert session["oidc_action_proof_nonce"] == "browser"
+    assert OIDC_PROTECTED_ATTEMPT_KEY not in session
+    assert [key for key in session if key.startswith("_state_")] == [
+        f"_state_pocketid_{state}"
+    ]
+
+
+def _s256(verifier: str) -> str:
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def _assert_pkce(destination: str, session: dict) -> str:
+    params = parse_qs(urlsplit(destination).query)
+    assert params["code_challenge_method"] == ["S256"]
+    state = params["state"][0]
+    verifier = session[f"_state_pocketid_{state}"]["data"]["code_verifier"]
+    assert params["code_challenge"] == [_s256(verifier)]
+    assert verifier not in destination
+    return verifier
+
+
+def test_build_oauth_client_sends_s256_challenge_and_its_verifier(monkeypatch):
+    oauth = _real_oauth()
+    request, _ = _request({})
+    request.app.state.oauth = oauth
+
+    response = asyncio.run(_oidc_authorize_redirect(request))
+    destination = response.headers["location"]
+    verifier = _assert_pkce(destination, request.session)
+
+    exchanged = []
+
+    async def fetch_access_token(**kwargs):
+        exchanged.append(kwargs)
+        return {}
+
+    monkeypatch.setattr(oauth.pocketid, "fetch_access_token", fetch_access_token)
+    callback = SimpleNamespace(
+        scope={"method": "GET"}, session=request.session,
+        query_params={"code": "code", "state": parse_qs(urlsplit(destination).query)["state"][0]},
+    )
+    asyncio.run(oauth.pocketid.authorize_access_token(callback))
+
+    assert exchanged[0]["code_verifier"] == verifier
+
+
+@pytest.mark.parametrize("action,options", [
+    ("link", {}),
+    ("reauth", {"proof_action": "add_password", "target": ""}),
+    ("invite", {"invite_token": "invitation-token", "timezone_name": "UTC"}),
+])
+def test_protected_flows_send_s256_challenge(monkeypatch, action, options):
+    request, _ = _request({"account_id": 1, "auth_version": 4, "csrf": "csrf"})
+    request.app.state.oauth = _real_oauth()
+    request.app.state.config = SimpleNamespace(
+        oidc_issuer="https://idp.example/", display_tz="UTC", app_version="test",
+    )
+
+    @asynccontextmanager
+    async def connection(_pool, *, lane="identity"):
+        yield object()
+
+    async def start(_conn, **_kwargs):
+        return True
+
+    monkeypatch.setattr(auth, "control_connection", connection)
+    monkeypatch.setattr(auth, "start_oidc_attempt", start)
+    account = None if action == "invite" else {"id": 1, "auth_version": 4}
+
+    response = asyncio.run(_oidc_protected_redirect(
+        request, action=action, account=account, **options
+    ))
+
+    destination = oidc_authorization_url(response)
+    _assert_pkce(destination, request.session)
+    if action == "reauth":
+        params = parse_qs(urlsplit(destination).query)
+        assert params["max_age"] == ["0"]
+        assert params["prompt"] == ["login"]

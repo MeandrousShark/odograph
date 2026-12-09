@@ -896,7 +896,7 @@ def test_oidc_only_email_request_requires_target_bound_proof(monkeypatch):
         request, user={"id": 7, "email": "old@example.com"},
     ))
     assert response.status_code == 401
-    assert calls == [("proof", "change_email", "new@example.com")]
+    assert calls == []
 
 
 def _invite_session(state="invite.valid"):
@@ -1093,3 +1093,35 @@ def test_signed_in_invitation_callback_failure_still_renders_invitation_page(mon
     response = asyncio.run(_endpoint("/auth/callback", "GET")(request))
 
     _assert_rejected(request, response, 401, page="invite.html")
+
+
+def test_oidc_only_current_email_request_is_refused_without_issuing(monkeypatch):
+    request, _ = _request(session={
+        "account_id": 7, "auth_version": 2, "csrf": "csrf",
+        "oidc_action_proof_nonce": "browser",
+    })
+    monkeypatch.setattr(auth, "control_connection", _connection)
+    calls = []
+
+    async def form(_request, fields):
+        assert fields == {"csrf_token"}
+        return {"csrf_token": "csrf"}
+
+    async def consume(_conn, **kwargs):
+        calls.append(("proof", kwargs["action"]))
+        return True
+
+    async def issue(*_args):
+        calls.append(("issue",))
+        return "token"
+
+    monkeypatch.setattr(auth, "_email_form", form)
+    monkeypatch.setattr(auth, "consume_action_proof", consume)
+    monkeypatch.setattr(auth, "issue_email_challenge", issue)
+
+    response = asyncio.run(_endpoint("/settings/account/email/verify/request", "POST")(
+        request, user={"id": 7, "email": "old@example.com"},
+    ))
+    assert response.status_code == 401
+    assert calls == []
+    assert request.session["oidc_action_proof_nonce"] == "browser"

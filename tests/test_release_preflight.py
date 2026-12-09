@@ -191,6 +191,18 @@ def test_workflow_is_read_only_and_skips_unchanged_compose_versions():
     assert "gh release create" not in source
 
 
+def test_only_pull_request_runs_share_a_group_and_cancel():
+    workflow = load_workflow()
+
+    assert workflow["concurrency"] == {
+        "group": (
+            "release-preflight-${{ github.workflow }}-"
+            "${{ github.event_name == 'pull_request' && github.ref || github.run_id }}"
+        ),
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+    }
+
+
 def test_preflight_runs_full_policy_and_native_local_image_matrix():
     jobs = load_workflow()["jobs"]
     quality = jobs["quality"]
@@ -443,3 +455,20 @@ def test_published_verification_installs_from_the_release_asset():
     assert "--source compose.yaml" in run
     assert "continue-on-error" not in step
     assert 'test -z "$(docker images -q "$IMAGE:$VERSION")"' in run
+
+
+def test_published_verification_checks_the_verify_image_asset():
+    workflow = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)
+    steps = workflow["jobs"]["resolve-published"]["steps"]
+    names = [s.get("name") for s in steps]
+    [step] = [s for s in steps if s.get("name") == "Check the published verify_image.sh asset"]
+
+    assert names.index("Install cosign") < names.index("Check the published verify_image.sh asset")
+    run = step["run"]
+    assert "--pattern verify_image.sh " in run and "--pattern compose.yaml " in run
+    # The attached copy is the tag's own script, and it verifies the
+    # published image that the attached install compose.yaml names.
+    assert run.index("gh release download") < run.index("cmp scripts/verify_image.sh") < run.index(
+        './verify_image.sh --version "$VERSION"'
+    )
+    assert "continue-on-error" not in step

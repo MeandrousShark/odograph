@@ -163,8 +163,10 @@ report_step_failure() {
 echo "WARNING: this replaces the current contents of the 'osrmdata' volume. Any previously provisioned dataset is gone once this step completes." >&2
 echo "Preparing the osrmdata volume ..."
 set +e
+# The filename is a positional argument, so the container's shell never
+# re-splits it.
 $compose_cmd --profile osrm run --rm --no-deps -v "$stage_dir:/download:ro" osrm \
-    sh -c "rm -rf /data/* && cp /download/$pbf_filename /data/$pbf_filename"
+    sh -c 'rm -rf /data/* && cp "/download/$1" "/data/$1"' sh "$pbf_filename"
 step_code=$?
 set -e
 if [ "$step_code" -ne 0 ]; then

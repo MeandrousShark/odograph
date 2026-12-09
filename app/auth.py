@@ -64,7 +64,9 @@ from app.email_challenges import (
 )
 from app.ingest import FailedAuthLimiter, _AuthSaturated, client_ip
 from app.ingest import _read_capped_body
-from app.invitations import InvitationCapacityExceeded, InvitationUnavailable, redeem_invitation
+from app.invitations import (
+    InvitationCapacityExceeded, InvitationUnavailable, redeem_invitation, valid_invitation_token,
+)
 from app.local_auth import hash_password, verify_password
 from app.mailer import Mailer
 from app.mobile_authorization import signed_in_destination
@@ -550,7 +552,7 @@ def build_oauth(config) -> OAuth | None:
         server_metadata_url=(
             f"{config.oidc_issuer.rstrip('/')}/.well-known/openid-configuration"
         ),
-        client_kwargs={"scope": "openid profile email"},
+        client_kwargs={"scope": "openid profile email", "code_challenge_method": "S256"},
     )
     return oauth
 
@@ -560,7 +562,14 @@ async def _oidc_authorize_redirect(request: Request):
     redirect_uri = str(request.url_for("auth_callback"))
     state = f"login.{secrets.token_urlsafe(32)}"
     nonce = secrets.token_urlsafe(32)
-    request.session.clear()
+    if "account_id" in request.session:
+        # A cross-site link to this route must not sign the browser out, so a
+        # signed-in session loses only its pending OIDC flow state.
+        request.session.pop(OIDC_PROTECTED_ATTEMPT_KEY, None)
+        for key in [key for key in request.session if key.startswith("_state_")]:
+            request.session.pop(key, None)
+    else:
+        request.session.clear()
     return await oauth.pocketid.authorize_redirect(
         request,
         redirect_uri,
@@ -1058,7 +1067,8 @@ def make_router() -> APIRouter:
         token = values["token"]
         password = values["password"]
         timezone_name = values["display_timezone"].strip()
-        if not token or not token.isascii() or len(token) > 256:
+        # A malformed token is refused before it can take a sign-in slot.
+        if not valid_invitation_token(token):
             limiter.record_failure(ip)
             return await _render_invite(request, error=GENERIC_INVITE_ERROR, status_code=400)
         error = _new_password_error(password, values["password_confirm"])
@@ -1875,18 +1885,13 @@ def make_router() -> APIRouter:
             return await _render_account(request, account, user, error="Enter a valid email address.", status_code=400)
         if purpose == PURPOSE_CHANGE and target == account["email"]:
             return await _render_account(request, account, user, error="Enter a different email address.", status_code=400)
-        proof_nonce = None
         if account["password_hash"] is None:
-            proof_nonce = request.session.pop("oidc_action_proof_nonce", None)
-            if not proof_nonce:
-                return await _render_account(
-                    request, account, user, error=GENERIC_EMAIL_ERROR, status_code=401
-                )
-        delivered = await _issue_and_deliver_email_challenge(
-            request, account, purpose, target, proof_nonce=proof_nonce,
-        )
-        if delivered is None:
-            return await _render_account(request, account, user, error=GENERIC_EMAIL_ERROR, status_code=401)
+            # An account without a password proves itself through the OIDC
+            # reauth callback, which issues the challenge there.
+            return await _render_account(
+                request, account, user, error=GENERIC_EMAIL_ERROR, status_code=401
+            )
+        delivered = await _issue_and_deliver_email_challenge(request, account, purpose, target)
         if not delivered:
             return await _render_account(
                 request, account, user, error=GENERIC_EMAIL_ERROR, status_code=503
