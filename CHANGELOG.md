@@ -9,6 +9,18 @@ reproduced here.
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-08
+
+OIDC sign-in now sends a PKCE challenge with the `S256` method (see
+Changed). Providers that support PKCE, as most do, need no change; if
+sign-in fails after upgrading, allow PKCE with `S256` for this client at
+the provider. Take a backup you have validated before upgrading, as for
+any release.
+
+The release images are built and published by the gated release workflow
+on native amd64 and arm64 runners. Nothing changes in how you pull or run
+them, and `scripts/verify_image.sh` is now also attached to each release.
+
 ### Added
 
 - `scripts/verify_image.sh --track v1` verifies the floating `v1` image
@@ -47,6 +59,31 @@ reproduced here.
 
 - `scripts/provision_osrm.sh` keeps an extract filename that contains a space
   intact when it copies the download into the volume.
+
+### Migrations
+
+- This release adds no migration; the schema stays at 51. The database
+  image is unchanged from 1.7.0's.
+
+### Supported upgrade path
+
+- Every 1.x release upgrades directly. 1.7.0 upgrades with a plain
+  `up -d`. An earlier 1.x release also swaps its database image in place
+  through
+  [Database image security rebuilds](docs/upgrading.md#database-image-security-rebuilds),
+  as 1.7.0's notes describe, and reads the notes of each release in
+  between. A 0.x installation first upgrades to `v1.0.0`.
+- Prior-release artifact upgrade gate: release preflight ran the Docker
+  Compose upgrade drill from `v1.7.0` in standard mode, from `v1.6.0`,
+  `v1.5.1`, `v1.5.0`, `v1.4.2`, `v1.4.1`, `v1.4.0`, `v1.3.1`, `v1.3.0`,
+  `v1.2.0`, `v1.1.0` and `v1.0.0` in database image swap mode, and the
+  image-only drill from `v1.0.0`, before this release was tagged.
+
+### Breaking changes
+
+- None. There is no migration and no configuration change. An identity
+  provider that refuses PKCE needs it allowed for this client (see the
+  note above).
 
 ## [1.7.0] - 2026-12-07
 
