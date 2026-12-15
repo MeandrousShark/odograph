@@ -9,6 +9,14 @@ reproduced here.
 
 ## [Unreleased]
 
+### Fixed
+
+- A trip row's More menu in the trip archive opens above the rows below it
+  instead of underneath them.
+- Trip row More menus, on the dashboard and in the archive, and the archive
+  selection bar's More menu close when you click elsewhere or press Escape,
+  as the header menus already did.
+
 ### Security
 
 - Upgrade Debian's `libc6` and `libc-bin` to `2.41-12+deb13u6` in the
