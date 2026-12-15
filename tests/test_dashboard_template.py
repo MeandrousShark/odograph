@@ -762,6 +762,16 @@ def test_dashboard_and_archive_rows_share_the_classify_pair_macro():
         assert 'class="trip-quick-actions"' not in source
 
 
+def test_dashboard_row_menu_opts_into_outside_click_and_escape_dismissal():
+    trip = _trip(42, datetime(2026, 7, 13, 9, tzinfo=TZ),
+                 datetime(2026, 7, 13, 10, tzinfo=TZ), category="business")
+    body = _render(_dashboard(
+        trip_count=1,
+        day_groups=[DayGroup(day=date(2026, 7, 13), is_today=False, is_yesterday=False, trips=[trip])],
+    ))
+    assert '<details class="dashboard-row-more" data-header-disclosure="trip-row">' in body
+
+
 def test_dashboard_row_more_menu_offers_clear_category_for_a_committed_trip():
     trip = _trip(42, datetime(2026, 7, 13, 9, tzinfo=TZ),
                  datetime(2026, 7, 13, 10, tzinfo=TZ), category="business")

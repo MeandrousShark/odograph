@@ -139,6 +139,7 @@ def test_selection_action_bar_renders_bar_and_no_combined_form():
     assert 'id="purpose-dialog-open"' in body and ">Purpose</button>" in body
     assert 'id="vehicle-dialog-open"' in body and ">Vehicle</button>" in body
     assert 'class="selection-more"' in body and "<summary>More</summary>" in body
+    assert '<details class="selection-more" data-header-disclosure="selection-more">' in body
     assert 'id="merge-dialog-open"' in body and ">Merge selected...</button>" in body
     assert 'id="delete-selected-open"' in body and ">Delete selected</button>" in body
     assert 'id="selection-clear"' in body and ">Clear selection</button>" in body

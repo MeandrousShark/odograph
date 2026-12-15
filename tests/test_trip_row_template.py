@@ -224,6 +224,26 @@ def test_manual_trip_with_route_geometry_keeps_a_single_details_link():
     assert body.count('href="/trips/42"') == 1
 
 
+def test_archive_row_menu_opts_into_outside_click_and_escape_dismissal():
+    body = _render(_trip(source="detected"))
+    assert '<details class="trip-archive-row-more" data-header-disclosure="trip-row">' in body
+
+
+def test_open_archive_row_menu_is_lifted_above_following_rows():
+    css = (Path(__file__).parents[1] / "static/style.css").read_text()
+    # The cluster is its own stacking context (opacity plus z-index), so an
+    # open menu must outrank the following rows' category and action clusters.
+    actions_rule = css.split(".trip-archive-row-actions {", 1)[1].split("}", 1)[0]
+    assert "position: relative; z-index: 1;" in actions_rule
+    assert "opacity: .35" in actions_rule
+    assert ".trip-archive-row-actions:has(.trip-archive-row-more[open]) { z-index: 2; }" in css
+    assert ".trip-archive-row-actions:focus-within," in css
+    category_rule = css.split(".trip-archive-row-category {", 1)[1].split("}", 1)[0]
+    assert "z-index: 1;" in category_rule
+    panel_rule = css.split(".trip-archive-row-more-panel {", 1)[1].split("}", 1)[0]
+    assert "z-index: 20" in panel_rule
+
+
 def test_trip_row_action_cluster_has_edit_shortcut_and_full_more_menu():
     body = _render(_trip(source="detected"))
     row = body.split('<article id="trip-42"', 1)[1].split("</article>", 1)[0]
