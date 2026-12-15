@@ -9,6 +9,8 @@ reproduced here.
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-12-15
+
 The database image is rebuilt with unchanged versions for Debian security
 fixes (see Security). After a backup you have validated, stop the database
 and swap the image in place as
@@ -39,6 +41,31 @@ describes, rather than running a plain `up -d`.
   CVE (`2.36-9+deb12u15`) and its `util-linux` fix for CVE-2026-53613
   (`2.38.1-5+deb12u4`), taking Debian's package fixes only. PostgreSQL,
   PostGIS, GEOS and PROJ are unchanged.
+
+### Migrations
+
+- This release adds no migration; the schema stays at 51. The database
+  image is 1.8.0's rebuilt with unchanged versions.
+
+### Supported upgrade path
+
+- Every 1.x release upgrades directly. Each one's database image has the
+  same versions as this release's, so each upgrades in place through
+  [Database image security rebuilds](docs/upgrading.md#database-image-security-rebuilds)
+  and reads the notes of each release in between. A 0.x installation first
+  upgrades to `v1.0.0`.
+- Prior-release artifact upgrade gate: release preflight ran the Docker
+  Compose upgrade drill from `v1.8.0`, `v1.7.0`, `v1.6.0`, `v1.5.1`,
+  `v1.5.0`, `v1.4.2`, `v1.4.1`, `v1.4.0`, `v1.3.1`, `v1.3.0`, `v1.2.0`,
+  `v1.1.0` and `v1.0.0` in database image swap mode, and the image-only
+  drill from `v1.0.0`, before this release was tagged.
+
+### Breaking changes
+
+- None. There is no migration and no configuration change. The database
+  image was rebuilt with unchanged versions; stop the database and swap it
+  in place as the upgrading guide describes rather than running a plain
+  `up -d`.
 
 ## [1.8.0] - 2026-12-08
 
