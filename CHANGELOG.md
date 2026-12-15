@@ -9,6 +9,44 @@ reproduced here.
 
 ## [Unreleased]
 
+The database image is rebuilt with unchanged versions for Debian security
+fixes (see Security). After a backup you have validated, stop the database
+and swap the image in place as
+[Database image security rebuilds](docs/upgrading.md#database-image-security-rebuilds)
+describes, rather than running a plain `up -d`.
+
+### Fixed
+
+- A trip row's More menu in the trip archive opens above the rows below it
+  instead of underneath them.
+- Trip row More menus, on the dashboard and in the archive, and the archive
+  selection bar's More menu close when you click elsewhere or press Escape,
+  as the header menus already did.
+
+### Security
+
+- Upgrade Debian's `libc6` and `libc-bin` to `2.41-12+deb13u6` in the
+  application image for CVE-2026-136270, a privilege escalation through
+  setuid programs. The app container runs as a non-root user with
+  `no-new-privileges`, so setuid programs gain nothing there; the base image
+  and Python version are unchanged.
+- The PostGIS database image is rebuilt for Debian's glibc fix for the same
+  CVE (`2.36-9+deb12u15`) and its `util-linux` fix for CVE-2026-53613
+  (`2.38.1-5+deb12u4`), taking Debian's package fixes only. PostgreSQL,
+  PostGIS, GEOS and PROJ are unchanged.
+
+## [1.8.0] - 2026-12-08
+
+OIDC sign-in now sends a PKCE challenge with the `S256` method (see
+Changed). Providers that support PKCE, as most do, need no change; if
+sign-in fails after upgrading, allow PKCE with `S256` for this client at
+the provider. Take a backup you have validated before upgrading, as for
+any release.
+
+The release images are built and published by the gated release workflow
+on native amd64 and arm64 runners. Nothing changes in how you pull or run
+them, and `scripts/verify_image.sh` is now also attached to each release.
+
 ### Added
 
 - `scripts/verify_image.sh --track v1` verifies the floating `v1` image
@@ -47,6 +85,31 @@ reproduced here.
 
 - `scripts/provision_osrm.sh` keeps an extract filename that contains a space
   intact when it copies the download into the volume.
+
+### Migrations
+
+- This release adds no migration; the schema stays at 51. The database
+  image is unchanged from 1.7.0's.
+
+### Supported upgrade path
+
+- Every 1.x release upgrades directly. 1.7.0 upgrades with a plain
+  `up -d`. An earlier 1.x release also swaps its database image in place
+  through
+  [Database image security rebuilds](docs/upgrading.md#database-image-security-rebuilds),
+  as 1.7.0's notes describe, and reads the notes of each release in
+  between. A 0.x installation first upgrades to `v1.0.0`.
+- Prior-release artifact upgrade gate: release preflight ran the Docker
+  Compose upgrade drill from `v1.7.0` in standard mode, from `v1.6.0`,
+  `v1.5.1`, `v1.5.0`, `v1.4.2`, `v1.4.1`, `v1.4.0`, `v1.3.1`, `v1.3.0`,
+  `v1.2.0`, `v1.1.0` and `v1.0.0` in database image swap mode, and the
+  image-only drill from `v1.0.0`, before this release was tagged.
+
+### Breaking changes
+
+- None. There is no migration and no configuration change. An identity
+  provider that refuses PKCE needs it allowed for this client (see the
+  note above).
 
 ## [1.7.0] - 2026-12-07
 

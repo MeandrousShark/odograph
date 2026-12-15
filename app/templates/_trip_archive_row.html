@@ -88,7 +88,7 @@
             hx-get="/trips/{{ trip.id }}/edit" hx-target="#trip-{{ trip.id }}" hx-swap="outerHTML">
       {{ icon('pencil') }}
     </button>
-    <details class="trip-archive-row-more">
+    <details class="trip-archive-row-more" data-header-disclosure="trip-row">
       <summary class="trip-archive-row-more-trigger" title="More trip actions" aria-label="More trip actions">
         {{ icon('dots-three') }}
       </summary>

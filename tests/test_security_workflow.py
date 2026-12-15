@@ -128,7 +128,7 @@ def test_scheduled_postgis_scans_use_the_pinned_remote_children_without_emulatio
     assert is_pinned(scan["uses"], "aquasecurity/trivy-action")
     assert scan["env"] == {"TRIVY_PLATFORM": "${{ matrix.platform }}"}
     assert scan["with"] == {
-        "image-ref": "ghcr.io/meandrousshark/odograph-postgis@sha256:9117697694ad698762a0a228e6520a5b130b24c8df96ea2c8bd220b15c104eca",
+        "image-ref": "ghcr.io/meandrousshark/odograph-postgis@sha256:bafbda381cf056d87ca05b90f1d8f338f2a12aaef0f7409d49b35d07f0d32ea8",
         "format": "table",
         "exit-code": "1",
         "ignore-unfixed": "true",

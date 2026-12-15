@@ -165,6 +165,7 @@ echo "Preparing the osrmdata volume ..."
 set +e
 # The filename is a positional argument, so the container's shell never
 # re-splits it.
+# shellcheck disable=SC2016 # $1 expands in the container shell
 $compose_cmd --profile osrm run --rm --no-deps -v "$stage_dir:/download:ro" osrm \
     sh -c 'rm -rf /data/* && cp "/download/$1" "/data/$1"' sh "$pbf_filename"
 step_code=$?

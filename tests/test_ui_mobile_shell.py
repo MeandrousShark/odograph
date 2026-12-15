@@ -177,6 +177,33 @@ def test_mobile_disclosures_use_one_delegated_mutual_dismissal_script():
     assert 'if (summary) summary.focus();' in body
 
 
+def test_disclosure_script_leaves_clicks_and_escape_to_open_dialogs():
+    # Row menus contain the delete confirmation <dialog>, and the selection
+    # More menu opens body-level dialogs. A click inside a dialog (backdrop
+    # included, where the target is the dialog itself) dismisses only menus
+    # inside that dialog, and Escape must reach the dialog untouched.
+    body = _render()
+    script = body.split('var selector = "[data-header-disclosure]";', 1)[1].split("</script>", 1)[0]
+    click = script.split('document.addEventListener("click"', 1)[1].split("});", 1)[0]
+    assert 'var dialog = event.target.closest("dialog");' in click
+    assert "if (dialog && !dialog.contains(disclosure)) return;" in click
+    assert click.index("!dialog.contains(disclosure)") < click.index("close(disclosure, false)")
+    keydown = script.split('document.addEventListener("keydown"', 1)[1]
+    guard = keydown.index('if (document.querySelector("dialog[open]")) return;')
+    assert guard < keydown.index("event.preventDefault();")
+    assert guard < keydown.index("close(openDisclosure, true);")
+
+
+def test_trip_row_and_selection_menus_opt_into_the_disclosure_script():
+    templates = ROOT / "app/templates"
+    for name, tag in (
+        ("_trip_archive_row.html", '<details class="trip-archive-row-more" data-header-disclosure="trip-row">'),
+        ("_dashboard_trip_row.html", '<details class="dashboard-row-more" data-header-disclosure="trip-row">'),
+        ("trips.html", '<details class="selection-more" data-header-disclosure="selection-more">'),
+    ):
+        assert tag in (templates / name).read_text()
+
+
 def test_header_menu_panels_rely_on_native_details_hiding():
     # iOS WebKit kept painting a panel switched to display: none inside a
     # closed <details>, so the menus stayed on screen after closing.
