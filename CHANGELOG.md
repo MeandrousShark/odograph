@@ -9,7 +9,7 @@ reproduced here.
 
 ## [Unreleased]
 
-## [1.8.1] - 2026-12-15
+## [1.8.2] - 2026-12-15
 
 The database image is rebuilt with unchanged versions for Debian security
 fixes (see Security). After a backup you have validated, stop the database
@@ -66,6 +66,12 @@ describes, rather than running a plain `up -d`.
   image was rebuilt with unchanged versions; stop the database and swap it
   in place as the upgrading guide describes rather than running a plain
   `up -d`.
+
+## [1.8.1] - 2026-12-15
+
+Unpublished: the release workflow's test suite failed on a test database
+port conflict before any image was built. The immutable source tag is
+retained; use v1.8.2 instead, which carries the same changes.
 
 ## [1.8.0] - 2026-12-08
 
