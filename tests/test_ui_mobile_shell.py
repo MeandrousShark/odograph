@@ -178,14 +178,16 @@ def test_mobile_disclosures_use_one_delegated_mutual_dismissal_script():
 
 
 def test_disclosure_script_leaves_clicks_and_escape_to_open_dialogs():
-    # Row menus contain the delete confirmation <dialog>. A click inside a
-    # dialog (backdrop included, where the target is the dialog itself) must
-    # not dismiss a menu, and Escape must reach the dialog untouched.
+    # Row menus contain the delete confirmation <dialog>, and the selection
+    # More menu opens body-level dialogs. A click inside a dialog (backdrop
+    # included, where the target is the dialog itself) dismisses only menus
+    # inside that dialog, and Escape must reach the dialog untouched.
     body = _render()
     script = body.split('var selector = "[data-header-disclosure]";', 1)[1].split("</script>", 1)[0]
     click = script.split('document.addEventListener("click"', 1)[1].split("});", 1)[0]
-    assert 'if (event.target.closest("dialog")) return;' in click
-    assert click.index('closest("dialog")') < click.index("close(disclosure, false)")
+    assert 'var dialog = event.target.closest("dialog");' in click
+    assert "if (dialog && !dialog.contains(disclosure)) return;" in click
+    assert click.index("!dialog.contains(disclosure)") < click.index("close(disclosure, false)")
     keydown = script.split('document.addEventListener("keydown"', 1)[1]
     guard = keydown.index('if (document.querySelector("dialog[open]")) return;')
     assert guard < keydown.index("event.preventDefault();")

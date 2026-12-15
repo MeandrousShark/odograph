@@ -236,8 +236,9 @@ def test_open_archive_row_menu_is_lifted_above_following_rows():
     actions_rule = css.split(".trip-archive-row-actions {", 1)[1].split("}", 1)[0]
     assert "position: relative; z-index: 1;" in actions_rule
     assert "opacity: .35" in actions_rule
-    assert ".trip-archive-row-actions:has(.trip-archive-row-more[open]) { z-index: 2; }" in css
-    assert ".trip-archive-row-actions:focus-within," in css
+    # Open outranks focused, so tabbing to a later row cannot tie the open menu.
+    assert ".trip-archive-row-actions:focus-within { z-index: 2; }" in css
+    assert ".trip-archive-row-actions:has(.trip-archive-row-more[open]) { z-index: 3; }" in css
     category_rule = css.split(".trip-archive-row-category {", 1)[1].split("}", 1)[0]
     assert "z-index: 1;" in category_rule
     panel_rule = css.split(".trip-archive-row-more-panel {", 1)[1].split("}", 1)[0]

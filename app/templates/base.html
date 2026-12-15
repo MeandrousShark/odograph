@@ -196,9 +196,11 @@
       }, true);
       document.addEventListener("click", function (event) {
         if (event.target.closest(selector)) return;
-        // Clicks inside a dialog (or on its backdrop) never dismiss a menu.
-        if (event.target.closest("dialog")) return;
+        // A click inside a dialog (or on its backdrop) dismisses only menus
+        // inside that dialog, never the menu that opened it.
+        var dialog = event.target.closest("dialog");
         document.querySelectorAll(selector).forEach(function (disclosure) {
+          if (dialog && !dialog.contains(disclosure)) return;
           close(disclosure, false);
         });
       });

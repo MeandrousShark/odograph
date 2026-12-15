@@ -1453,9 +1453,11 @@
 
   // Escape's browser-native effect is closing an open <dialog>; give it a
   // consistent "back out of whatever's active" meaning by also clearing the
-  // current selection (which hides the bar) when no dialog is open.
+  // current selection (which hides the bar) when no dialog or menu is open.
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
+    // base.html's menu handler runs first and claims an Escape that closes a menu.
+    if (e.defaultPrevented) return;
     if (window.archiveController?.isWriteBusy?.()) return;
     if (document.querySelector('dialog[open]')) return;
     if (selection.size >= 1) clearSelection();

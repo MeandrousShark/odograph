@@ -443,6 +443,9 @@ def test_selection_has_no_mode_bar_follows_selection_size_and_escape_clears():
     # own guard rather than by the shared listener registration.
     escape_handler = body.split("if (e.key !== 'Escape') return;", 1)[1].split("});", 1)[0]
     assert "if (selection.size >= 1) clearSelection();" in escape_handler
+    # An Escape that base.html's menu handler already used to close a menu
+    # must not also clear the selection.
+    assert escape_handler.index("if (e.defaultPrevented) return;") < escape_handler.index("clearSelection()")
 
     assert "function reconcileSelection()" in body
     # An id whose row is not rendered is no longer dropped on sight: a batch

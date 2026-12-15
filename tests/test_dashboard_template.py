@@ -844,7 +844,8 @@ def test_dashboard_row_overlay_link_css_lifts_controls_above_it():
     actions_rule = css.split(".dashboard-row-actions {", 1)[1].split("}", 1)[0]
     assert "position: relative; z-index: 1;" in actions_rule
     assert "opacity: .35" in actions_rule
-    assert ".dashboard-row-actions:has(.dashboard-row-more[open]) { z-index: 2; }" in css
+    assert ".dashboard-row-actions:focus-within { z-index: 2; }" in css
+    assert ".dashboard-row-actions:has(.dashboard-row-more[open]) { z-index: 3; }" in css
     panel_rule = css.split(".dashboard-row-more-panel {", 1)[1].split("}", 1)[0]
     assert "z-index: 20" in panel_rule
     assert ".dashboard-row-link:focus-visible { outline-offset: -3px;" in css
