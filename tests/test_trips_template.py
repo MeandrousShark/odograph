@@ -1318,7 +1318,10 @@ def test_batch_dialog_write_holds_its_confirm_button_and_closes_before_refreshin
     assert "setDialogBusy(dialog, true);" in batch
     assert "setDialogBusy(dialog, false);" in batch
     assert "dialog.dataset.archiveBusy = busy ? 'true' : 'false';" in body
-    assert "document.addEventListener('cancel'" in body
+    # cancel does not bubble, so the busy guard must listen in the capture
+    # phase to see a dialog's Escape.
+    guard = body.split("document.addEventListener('cancel'", 1)[1].split("\n\n", 1)[0]
+    assert guard.rstrip().endswith("}, true);")
     # Closing is what returns focus to the triggering button, through the
     # dialog's own close handler.
     assert batch.index("else dialog.close();") < batch.index(

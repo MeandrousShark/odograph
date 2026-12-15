@@ -22,6 +22,9 @@ describes, rather than running a plain `up -d`.
 - Trip row More menus, on the dashboard and in the archive, and the archive
   selection bar's More menu close when you click elsewhere or press Escape,
   as the header menus already did.
+- Escape no longer closes a trip archive dialog, such as Merge or a bulk
+  edit, while its request is still running, as its Cancel button already
+  could not.
 
 ### Security
 

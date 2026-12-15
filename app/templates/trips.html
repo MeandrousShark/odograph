@@ -1597,11 +1597,13 @@
     dialog?.close('cancel');
   });
 
+  // A dialog's cancel event does not bubble, so this listens in the capture
+  // phase to keep Escape from closing a dialog while its request runs.
   document.addEventListener('cancel', (e) => {
     if (e.target.matches('dialog') && e.target.dataset.archiveBusy === 'true') {
       e.preventDefault();
     }
-  });
+  }, true);
 
   // Each dialog's content is a <form> (for fieldset/label semantics), so a
   // lone text input (the purpose dialog's free-text field, or the merge
