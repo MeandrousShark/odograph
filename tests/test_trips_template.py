@@ -1331,6 +1331,15 @@ def test_batch_dialog_write_holds_its_confirm_button_and_closes_before_refreshin
     assert "holdDialogOpen(dialog, busy);" in busy
     sheet = body.split("function setCategoryActionBusy", 1)[1].split("\n  }\n", 1)[0]
     assert "holdDialogOpen(selectionActionsDialog, busy);" in sheet
+    # Merge and delete read a failed response's error before releasing the
+    # dialog, so Escape cannot close it while the body is still arriving.
+    for start, end, dialog in (
+        ("'/trips/merge_selected'", "</script>", "mergeDialog"),
+        ("const deletedIds", "for (const [trigger, category]", "deleteSelectedDialog"),
+    ):
+        handler = body.split(start, 1)[1].split(end, 1)[0]
+        failure = handler.split("const err = await resp.json()", 1)[1]
+        assert f"setDialogBusy({dialog}, false);" in failure.split("showDialogError", 1)[0]
     # Closing is what returns focus to the triggering button, through the
     # dialog's own close handler.
     assert batch.index("else dialog.close();") < batch.index(

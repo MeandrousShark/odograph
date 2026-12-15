@@ -1818,9 +1818,10 @@
       window.archiveController.finishWrite(true);
       return;
     }
+    // Read the error before releasing the dialog, so it cannot close first.
+    const err = await resp.json().catch(() => ({}));
     setDialogBusy(deleteSelectedDialog, false);
     window.archiveController.finishWrite(false);
-    const err = await resp.json().catch(() => ({}));
     showDialogError(deleteSelectedDialog, err.detail || 'Deletion failed.');
     window.archiveController.announce('The selected trips could not be deleted.');
   });
@@ -1972,9 +1973,10 @@
       }
       window.location.href = '/trips/' + data.trip_id;
     } else {
+      // Read the error before releasing the dialog, so it cannot close first.
+      const err = await resp.json().catch(() => ({}));
       setDialogBusy(mergeDialog, false);
       window.archiveController.finishWrite(false);
-      const err = await resp.json().catch(() => ({}));
       showDialogError(mergeDialog, err.detail || 'Merge failed.');
     }
   });

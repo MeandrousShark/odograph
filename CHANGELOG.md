@@ -23,8 +23,9 @@ describes, rather than running a plain `up -d`.
   selection bar's More menu close when you click elsewhere or press Escape,
   as the header menus already did.
 - Escape no longer closes a trip archive dialog, such as Merge or a bulk
-  edit, while its request is still running, as its Cancel button already
-  could not.
+  edit, while its request is still running, so a failed request's error
+  stays in view. Browsers without support for the dialog `closedby`
+  attribute hold only the first Escape.
 
 ### Security
 
