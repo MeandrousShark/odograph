@@ -22,10 +22,11 @@ describes, rather than running a plain `up -d`.
 - Trip row More menus, on the dashboard and in the archive, and the archive
   selection bar's More menu close when you click elsewhere or press Escape,
   as the header menus already did.
-- Escape no longer closes a trip archive dialog, such as Merge or a bulk
-  edit, while its request is still running, so a failed request's error
-  stays in view. Browsers without support for the dialog `closedby`
-  attribute hold only the first Escape.
+- Escape no longer closes the trip archive's selection dialogs (Merge,
+  Delete selected and the bulk edits) or the narrow-screen Actions sheet
+  while their request is still running, so a failed request's error stays
+  in view. In browsers without support for the dialog `closedby`
+  attribute, pressing Escape again may still close them.
 
 ### Security
 
