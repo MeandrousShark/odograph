@@ -9,6 +9,14 @@ reproduced here.
 
 ## [Unreleased]
 
+### Security
+
+- Upgrade Debian's `libc6` and `libc-bin` to `2.41-12+deb13u6` in the
+  application image for CVE-2026-136270, a privilege escalation through
+  setuid programs. The app container runs as a non-root user with
+  `no-new-privileges`, so setuid programs gain nothing there; the base image
+  and Python version are unchanged.
+
 ## [1.8.0] - 2026-12-08
 
 OIDC sign-in now sends a PKCE challenge with the `S256` method (see
