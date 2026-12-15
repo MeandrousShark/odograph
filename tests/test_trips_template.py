@@ -1318,7 +1318,28 @@ def test_batch_dialog_write_holds_its_confirm_button_and_closes_before_refreshin
     assert "setDialogBusy(dialog, true);" in batch
     assert "setDialogBusy(dialog, false);" in batch
     assert "dialog.dataset.archiveBusy = busy ? 'true' : 'false';" in body
-    assert "document.addEventListener('cancel'" in body
+    # cancel does not bubble, so the busy guard must listen in the capture
+    # phase to see a dialog's Escape.
+    guard = body.split("document.addEventListener('cancel'", 1)[1].split("\n\n", 1)[0]
+    assert guard.rstrip().endswith("}, true);")
+    # Chrome ignores the guard on a second Escape without fresh activation,
+    # so a busy dialog also turns off light dismissal and restores it after.
+    hold = body.split("function holdDialogOpen", 1)[1].split("\n  }\n", 1)[0]
+    assert "dialog.setAttribute('closedby', 'none');" in hold
+    assert "dialog.removeAttribute('closedby');" in hold
+    busy = body.split("function setDialogBusy", 1)[1].split("\n  }\n", 1)[0]
+    assert "holdDialogOpen(dialog, busy);" in busy
+    sheet = body.split("function setCategoryActionBusy", 1)[1].split("\n  }\n", 1)[0]
+    assert "holdDialogOpen(selectionActionsDialog, busy);" in sheet
+    # Merge and delete read a failed response's error before releasing the
+    # dialog, so Escape cannot close it while the body is still arriving.
+    for start, end, dialog in (
+        ("'/trips/merge_selected'", "</script>", "mergeDialog"),
+        ("const deletedIds", "for (const [trigger, category]", "deleteSelectedDialog"),
+    ):
+        handler = body.split(start, 1)[1].split(end, 1)[0]
+        failure = handler.split("const err = await resp.json()", 1)[1]
+        assert f"setDialogBusy({dialog}, false);" in failure.split("showDialogError", 1)[0]
     # Closing is what returns focus to the triggering button, through the
     # dialog's own close handler.
     assert batch.index("else dialog.close();") < batch.index(

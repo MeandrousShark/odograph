@@ -1597,11 +1597,13 @@
     dialog?.close('cancel');
   });
 
+  // A dialog's cancel event does not bubble, so this listens in the capture
+  // phase to keep Escape from closing a dialog while its request runs.
   document.addEventListener('cancel', (e) => {
     if (e.target.matches('dialog') && e.target.dataset.archiveBusy === 'true') {
       e.preventDefault();
     }
-  });
+  }, true);
 
   // Each dialog's content is a <form> (for fieldset/label semantics), so a
   // lone text input (the purpose dialog's free-text field, or the merge
@@ -1645,8 +1647,16 @@
     return !!status;
   }
 
+  // Chrome lets a second Escape close a dialog even when the cancel guard
+  // prevents the first, so a busy dialog also turns off light dismissal.
+  function holdDialogOpen(dialog, busy) {
+    if (busy) dialog.setAttribute('closedby', 'none');
+    else dialog.removeAttribute('closedby');
+  }
+
   function setDialogBusy(dialog, busy) {
     dialog.dataset.archiveBusy = busy ? 'true' : 'false';
+    holdDialogOpen(dialog, busy);
     // A dialog with a progress slot is not marked aria-busy: assistive
     // technology may hold back a live region inside a busy subtree, and a
     // successful merge never clears the busy state before navigating.
@@ -1686,6 +1696,7 @@
     selectionActionControls.dataset.archiveBusy = busy ? 'true' : 'false';
     selectionActionControls.setAttribute('aria-busy', busy ? 'true' : 'false');
     selectionActionsDialog.dataset.archiveBusy = busy ? 'true' : 'false';
+    holdDialogOpen(selectionActionsDialog, busy);
     selectionActionsDialog.setAttribute('aria-busy', busy ? 'true' : 'false');
   }
 
@@ -1807,9 +1818,10 @@
       window.archiveController.finishWrite(true);
       return;
     }
+    // Read the error before releasing the dialog, so it cannot close first.
+    const err = await resp.json().catch(() => ({}));
     setDialogBusy(deleteSelectedDialog, false);
     window.archiveController.finishWrite(false);
-    const err = await resp.json().catch(() => ({}));
     showDialogError(deleteSelectedDialog, err.detail || 'Deletion failed.');
     window.archiveController.announce('The selected trips could not be deleted.');
   });
@@ -1961,9 +1973,10 @@
       }
       window.location.href = '/trips/' + data.trip_id;
     } else {
+      // Read the error before releasing the dialog, so it cannot close first.
+      const err = await resp.json().catch(() => ({}));
       setDialogBusy(mergeDialog, false);
       window.archiveController.finishWrite(false);
-      const err = await resp.json().catch(() => ({}));
       showDialogError(mergeDialog, err.detail || 'Merge failed.');
     }
   });
