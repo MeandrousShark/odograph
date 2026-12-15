@@ -171,8 +171,9 @@
   </nav>
   {% endif %}
   <script nonce="{{ csp_nonce }}">
-    // Keep the account and More disclosures mutually exclusive while retaining
-    // native summary toggling and restoring focus when Escape closes one.
+    // Keep opted-in disclosures (header menus, export and row menus) mutually
+    // exclusive, close them on an outside click, and restore focus when
+    // Escape closes one. Open dialogs keep their own click and Escape handling.
     (function () {
       var selector = "[data-header-disclosure]";
       function summaryFor(disclosure) {
@@ -195,12 +196,18 @@
       }, true);
       document.addEventListener("click", function (event) {
         if (event.target.closest(selector)) return;
+        // A click inside a dialog (or on its backdrop) dismisses only menus
+        // inside that dialog, never the menu that opened it.
+        var dialog = event.target.closest("dialog");
         document.querySelectorAll(selector).forEach(function (disclosure) {
+          if (dialog && !dialog.contains(disclosure)) return;
           close(disclosure, false);
         });
       });
       document.addEventListener("keydown", function (event) {
         if (event.key !== "Escape") return;
+        // An open dialog owns Escape; leave it to close natively.
+        if (document.querySelector("dialog[open]")) return;
         var openDisclosure = document.querySelector(selector + "[open]");
         if (!openDisclosure) return;
         event.preventDefault();

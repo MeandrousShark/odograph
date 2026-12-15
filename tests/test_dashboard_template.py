@@ -762,6 +762,16 @@ def test_dashboard_and_archive_rows_share_the_classify_pair_macro():
         assert 'class="trip-quick-actions"' not in source
 
 
+def test_dashboard_row_menu_opts_into_outside_click_and_escape_dismissal():
+    trip = _trip(42, datetime(2026, 7, 13, 9, tzinfo=TZ),
+                 datetime(2026, 7, 13, 10, tzinfo=TZ), category="business")
+    body = _render(_dashboard(
+        trip_count=1,
+        day_groups=[DayGroup(day=date(2026, 7, 13), is_today=False, is_yesterday=False, trips=[trip])],
+    ))
+    assert '<details class="dashboard-row-more" data-header-disclosure="trip-row">' in body
+
+
 def test_dashboard_row_more_menu_offers_clear_category_for_a_committed_trip():
     trip = _trip(42, datetime(2026, 7, 13, 9, tzinfo=TZ),
                  datetime(2026, 7, 13, 10, tzinfo=TZ), category="business")
@@ -834,7 +844,8 @@ def test_dashboard_row_overlay_link_css_lifts_controls_above_it():
     actions_rule = css.split(".dashboard-row-actions {", 1)[1].split("}", 1)[0]
     assert "position: relative; z-index: 1;" in actions_rule
     assert "opacity: .35" in actions_rule
-    assert ".dashboard-row-actions:has(.dashboard-row-more[open]) { z-index: 2; }" in css
+    assert ".dashboard-row-actions:focus-within { z-index: 2; }" in css
+    assert ".dashboard-row-actions:has(.dashboard-row-more[open]) { z-index: 3; }" in css
     panel_rule = css.split(".dashboard-row-more-panel {", 1)[1].split("}", 1)[0]
     assert "z-index: 20" in panel_rule
     assert ".dashboard-row-link:focus-visible { outline-offset: -3px;" in css

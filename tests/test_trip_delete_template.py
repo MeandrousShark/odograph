@@ -89,7 +89,7 @@ def test_trip_rows_offer_in_place_delete_for_detected_and_manual_trips():
     for body in (detected, manual):
         # The trigger only becomes reachable once the overflow menu itself
         # is open, same as every other overflow action.
-        collapsed, expanded = body.split('<details class="trip-archive-row-more">', 1)
+        collapsed, expanded = body.split('<details class="trip-archive-row-more" data-header-disclosure="trip-row">', 1)
         details_body = expanded.split("</details>", 1)[0]
         assert "data-trip-delete-open" not in collapsed
         assert "data-trip-delete-open" in details_body
