@@ -209,7 +209,7 @@ def test_preflight_runs_full_policy_and_native_local_image_matrix():
     quality_steps = steps_by_name(quality)
 
     assert quality["services"]["postgres"]["image"] == (
-        "ghcr.io/meandrousshark/odograph-postgis@sha256:9117697694ad698762a0a228e6520a5b130b24c8df96ea2c8bd220b15c104eca"
+        "ghcr.io/meandrousshark/odograph-postgis@sha256:bafbda381cf056d87ca05b90f1d8f338f2a12aaef0f7409d49b35d07f0d32ea8"
     )
     assert quality_steps["Install pinned Gitleaks"]["env"]["GITLEAKS_VERSION"] == "8.30.1"
     assert "python -m pytest -q" in quality_steps["Run full locked test suite"]["run"]
@@ -244,7 +244,7 @@ def test_preflight_runs_full_policy_and_native_local_image_matrix():
     assert is_pinned(postgis_scan["uses"], "aquasecurity/trivy-action")
     assert postgis_scan["env"]["TRIVY_PLATFORM"] == "${{ matrix.platform }}"
     assert postgis_scan["with"] == {
-        "image-ref": "ghcr.io/meandrousshark/odograph-postgis@sha256:9117697694ad698762a0a228e6520a5b130b24c8df96ea2c8bd220b15c104eca",
+        "image-ref": "ghcr.io/meandrousshark/odograph-postgis@sha256:bafbda381cf056d87ca05b90f1d8f338f2a12aaef0f7409d49b35d07f0d32ea8",
         "format": "table",
         "output": "evidence/trivy-${{ matrix.architecture }}-postgis.txt",
         "exit-code": "1",
@@ -257,7 +257,7 @@ def test_preflight_runs_full_policy_and_native_local_image_matrix():
     smoke = steps["Smoke-test native application image"]
     assert smoke["env"]["ARCHITECTURE"] == "${{ matrix.architecture }}"
     assert smoke["env"]["POSTGIS_IMAGE"] == (
-        "ghcr.io/meandrousshark/odograph-postgis@sha256:9117697694ad698762a0a228e6520a5b130b24c8df96ea2c8bd220b15c104eca"
+        "ghcr.io/meandrousshark/odograph-postgis@sha256:bafbda381cf056d87ca05b90f1d8f338f2a12aaef0f7409d49b35d07f0d32ea8"
     )
     assert '"linux/${ARCHITECTURE}"' in smoke["run"]
 

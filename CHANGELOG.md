@@ -9,6 +9,12 @@ reproduced here.
 
 ## [Unreleased]
 
+The database image is rebuilt with unchanged versions for Debian security
+fixes (see Security). After a backup you have validated, stop the database
+and swap the image in place as
+[Database image security rebuilds](docs/upgrading.md#database-image-security-rebuilds)
+describes, rather than running a plain `up -d`.
+
 ### Security
 
 - Upgrade Debian's `libc6` and `libc-bin` to `2.41-12+deb13u6` in the
@@ -16,6 +22,10 @@ reproduced here.
   setuid programs. The app container runs as a non-root user with
   `no-new-privileges`, so setuid programs gain nothing there; the base image
   and Python version are unchanged.
+- The PostGIS database image is rebuilt for Debian's glibc fix for the same
+  CVE (`2.36-9+deb12u15`) and its `util-linux` fix for CVE-2026-53613
+  (`2.38.1-5+deb12u4`), taking Debian's package fixes only. PostgreSQL,
+  PostGIS, GEOS and PROJ are unchanged.
 
 ## [1.8.0] - 2026-12-08
 
