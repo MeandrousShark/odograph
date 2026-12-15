@@ -141,7 +141,7 @@ jobs:
       TEST_DATABASE_URL: postgresql://mileage:testpw@127.0.0.1:5432/mileage
     services:
       postgres:
-        image: ghcr.io/meandrousshark/odograph-postgis@sha256:9117697694ad698762a0a228e6520a5b130b24c8df96ea2c8bd220b15c104eca
+        image: ghcr.io/meandrousshark/odograph-postgis@sha256:bafbda381cf056d87ca05b90f1d8f338f2a12aaef0f7409d49b35d07f0d32ea8
         env:
           POSTGRES_DB: mileage
           POSTGRES_USER: mileage
@@ -332,7 +332,7 @@ jobs:
         env:
           TRIVY_PLATFORM: ${{ matrix.platform }}
         with:
-          image-ref: ghcr.io/meandrousshark/odograph-postgis@sha256:9117697694ad698762a0a228e6520a5b130b24c8df96ea2c8bd220b15c104eca
+          image-ref: ghcr.io/meandrousshark/odograph-postgis@sha256:bafbda381cf056d87ca05b90f1d8f338f2a12aaef0f7409d49b35d07f0d32ea8
           format: table
           output: evidence/trivy-${{ matrix.architecture }}-postgis.txt
           exit-code: "1"
@@ -357,7 +357,7 @@ jobs:
       - name: Smoke-test native application image
         env:
           ARCHITECTURE: ${{ matrix.architecture }}
-          POSTGIS_IMAGE: ghcr.io/meandrousshark/odograph-postgis@sha256:9117697694ad698762a0a228e6520a5b130b24c8df96ea2c8bd220b15c104eca
+          POSTGIS_IMAGE: ghcr.io/meandrousshark/odograph-postgis@sha256:bafbda381cf056d87ca05b90f1d8f338f2a12aaef0f7409d49b35d07f0d32ea8
           REVISION: ${{ needs.prepare.outputs.revision }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
@@ -524,7 +524,7 @@ jobs:
           ARCHITECTURE: ${{ matrix.architecture }}
           DIGEST: ${{ needs.resolve-published.outputs[matrix.digest-output] }}
           IMAGE: ${{ needs.prepare.outputs.image }}
-          POSTGIS_IMAGE: ghcr.io/meandrousshark/odograph-postgis@sha256:9117697694ad698762a0a228e6520a5b130b24c8df96ea2c8bd220b15c104eca
+          POSTGIS_IMAGE: ghcr.io/meandrousshark/odograph-postgis@sha256:bafbda381cf056d87ca05b90f1d8f338f2a12aaef0f7409d49b35d07f0d32ea8
           REVISION: ${{ needs.prepare.outputs.revision }}
           SOURCE: https://github.com/${{ github.repository }}
           VERSION: ${{ needs.prepare.outputs.version }}

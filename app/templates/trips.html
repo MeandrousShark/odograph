@@ -1142,7 +1142,7 @@
             aria-haspopup="dialog" aria-controls="vehicle-dialog">Vehicle</button>
     <button type="button" id="exclusion-dialog-open" class="control control-secondary" disabled
             aria-haspopup="dialog" aria-controls="exclusion-dialog">Exclusion</button>
-    <details class="selection-more">
+    <details class="selection-more" data-header-disclosure="selection-more">
       <summary>More</summary>
       <div class="selection-more-menu">
         <button type="button" id="category-clear" class="control control-secondary" disabled>Clear category</button>
@@ -1453,9 +1453,11 @@
 
   // Escape's browser-native effect is closing an open <dialog>; give it a
   // consistent "back out of whatever's active" meaning by also clearing the
-  // current selection (which hides the bar) when no dialog is open.
+  // current selection (which hides the bar) when no dialog or menu is open.
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
+    // base.html's menu handler runs first and claims an Escape that closes a menu.
+    if (e.defaultPrevented) return;
     if (window.archiveController?.isWriteBusy?.()) return;
     if (document.querySelector('dialog[open]')) return;
     if (selection.size >= 1) clearSelection();

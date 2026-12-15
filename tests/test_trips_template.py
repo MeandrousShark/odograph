@@ -139,6 +139,7 @@ def test_selection_action_bar_renders_bar_and_no_combined_form():
     assert 'id="purpose-dialog-open"' in body and ">Purpose</button>" in body
     assert 'id="vehicle-dialog-open"' in body and ">Vehicle</button>" in body
     assert 'class="selection-more"' in body and "<summary>More</summary>" in body
+    assert '<details class="selection-more" data-header-disclosure="selection-more">' in body
     assert 'id="merge-dialog-open"' in body and ">Merge selected...</button>" in body
     assert 'id="delete-selected-open"' in body and ">Delete selected</button>" in body
     assert 'id="selection-clear"' in body and ">Clear selection</button>" in body
@@ -442,6 +443,9 @@ def test_selection_has_no_mode_bar_follows_selection_size_and_escape_clears():
     # own guard rather than by the shared listener registration.
     escape_handler = body.split("if (e.key !== 'Escape') return;", 1)[1].split("});", 1)[0]
     assert "if (selection.size >= 1) clearSelection();" in escape_handler
+    # An Escape that base.html's menu handler already used to close a menu
+    # must not also clear the selection.
+    assert escape_handler.index("if (e.defaultPrevented) return;") < escape_handler.index("clearSelection()")
 
     assert "function reconcileSelection()" in body
     # An id whose row is not rendered is no longer dropped on sight: a batch

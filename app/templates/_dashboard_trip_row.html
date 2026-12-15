@@ -76,7 +76,7 @@
             hx-get="{{ edit_url }}" hx-target="#trip-{{ trip.id }}" hx-swap="outerHTML">
       {{ icon('pencil') }}
     </button>
-    <details class="dashboard-row-more">
+    <details class="dashboard-row-more" data-header-disclosure="trip-row">
       {# `autofocus` only on an acknowledgement response: the action that
          had focus is gone from the swapped row, so htmx moves focus here. #}
       <summary class="dashboard-row-more-trigger" title="More trip actions" aria-label="More trip actions"{% if focus_row_actions | default(false) %} autofocus{% endif %}>

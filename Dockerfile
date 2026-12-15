@@ -22,12 +22,13 @@ FROM docker.io/library/python:3.13-slim@sha256:70729b46c69b4f1e97c4822c1af3df53a
 # (liblzma5 for its pending Debian security update; apt and libapt-pkg7.0 for
 # CVE-2026-109518; zlib1g for CVE-2026-85091 and CVE-2026-76844; the OpenSSL
 # packages for CVE-2026-107494 and CVE-2026-124709; libzstd1 for
-# CVE-2026-124851). Upgrade only the affected packages; remove this layer when
-# the base includes their fixes.
+# CVE-2026-124851; libc6 and libc-bin for CVE-2026-136270). Upgrade only the
+# affected packages; remove this layer when the base includes their fixes.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends --only-upgrade \
         liblzma5 apt libapt-pkg7.0 zlib1g \
         libssl3t64 openssl openssl-provider-legacy libzstd1 \
+        libc6 libc-bin \
     && rm -rf /var/lib/apt/lists/*
 
 # VERSION/GIT_REVISION default to dev values so unlabeled local builds still

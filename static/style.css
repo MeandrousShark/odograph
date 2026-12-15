@@ -963,6 +963,12 @@ input.notes:hover, input.notes:focus { border-color: var(--border-strong); }
   align-items: center; gap: var(--space-1); opacity: .35;
   transition: opacity .18s ease;
 }
+/* The cluster is its own stacking context (opacity plus z-index), so the
+   open menu panel is only as high as the cluster. Lift a focused cluster
+   above the following rows, and an open one higher still, so a later row
+   that takes focus cannot tie it and paint over the panel. */
+.trip-archive-row-actions:focus-within { z-index: 2; }
+.trip-archive-row-actions:has(.trip-archive-row-more[open]) { z-index: 3; }
 .trip-archive-row:hover .trip-archive-row-actions,
 .trip-archive-row-actions:focus-within { opacity: 1; }
 .trip-archive-row-icon-button, .trip-archive-row-more-trigger {
@@ -1158,10 +1164,11 @@ input.notes:hover, input.notes:focus { border-color: var(--border-strong); }
   transition: opacity .18s ease;
 }
 /* The cluster is its own stacking context (opacity plus z-index), so the
-   open menu panel is only as high as the cluster. Lift an open cluster above
-   the following rows' clusters so the panel is not painted over by them. */
-.dashboard-row-actions:focus-within,
-.dashboard-row-actions:has(.dashboard-row-more[open]) { z-index: 2; }
+   open menu panel is only as high as the cluster. Lift a focused cluster
+   above the following rows, and an open one higher still, so a later row
+   that takes focus cannot tie it and paint over the panel. */
+.dashboard-row-actions:focus-within { z-index: 2; }
+.dashboard-row-actions:has(.dashboard-row-more[open]) { z-index: 3; }
 .dashboard-trip-row:hover .dashboard-row-actions,
 .dashboard-row-actions:focus-within { opacity: 1; }
 .dashboard-row-icon-button, .dashboard-row-more-trigger {
