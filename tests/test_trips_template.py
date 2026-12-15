@@ -1322,6 +1322,15 @@ def test_batch_dialog_write_holds_its_confirm_button_and_closes_before_refreshin
     # phase to see a dialog's Escape.
     guard = body.split("document.addEventListener('cancel'", 1)[1].split("\n\n", 1)[0]
     assert guard.rstrip().endswith("}, true);")
+    # Chrome ignores the guard on a second Escape without fresh activation,
+    # so a busy dialog also turns off light dismissal and restores it after.
+    hold = body.split("function holdDialogOpen", 1)[1].split("\n  }\n", 1)[0]
+    assert "dialog.setAttribute('closedby', 'none');" in hold
+    assert "dialog.removeAttribute('closedby');" in hold
+    busy = body.split("function setDialogBusy", 1)[1].split("\n  }\n", 1)[0]
+    assert "holdDialogOpen(dialog, busy);" in busy
+    sheet = body.split("function setCategoryActionBusy", 1)[1].split("\n  }\n", 1)[0]
+    assert "holdDialogOpen(selectionActionsDialog, busy);" in sheet
     # Closing is what returns focus to the triggering button, through the
     # dialog's own close handler.
     assert batch.index("else dialog.close();") < batch.index(

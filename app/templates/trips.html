@@ -1647,8 +1647,16 @@
     return !!status;
   }
 
+  // Chrome lets a second Escape close a dialog even when the cancel guard
+  // prevents the first, so a busy dialog also turns off light dismissal.
+  function holdDialogOpen(dialog, busy) {
+    if (busy) dialog.setAttribute('closedby', 'none');
+    else dialog.removeAttribute('closedby');
+  }
+
   function setDialogBusy(dialog, busy) {
     dialog.dataset.archiveBusy = busy ? 'true' : 'false';
+    holdDialogOpen(dialog, busy);
     // A dialog with a progress slot is not marked aria-busy: assistive
     // technology may hold back a live region inside a busy subtree, and a
     // successful merge never clears the busy state before navigating.
@@ -1688,6 +1696,7 @@
     selectionActionControls.dataset.archiveBusy = busy ? 'true' : 'false';
     selectionActionControls.setAttribute('aria-busy', busy ? 'true' : 'false');
     selectionActionsDialog.dataset.archiveBusy = busy ? 'true' : 'false';
+    holdDialogOpen(selectionActionsDialog, busy);
     selectionActionsDialog.setAttribute('aria-busy', busy ? 'true' : 'false');
   }
 
