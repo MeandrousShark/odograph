@@ -157,7 +157,9 @@ vehicle or category. What the heatmap reveals is in the
 
 **Places** name trip endpoints: a trip end within a place's radius (meters)
 is at that place. A radius is 1 m to 5 km, and place and vehicle names are
-up to 100 characters. With a geocoder, address search fills the coordinates.
+up to 100 characters; an existing value outside these limits, such as one
+from an import, still saves while it is unchanged. With a geocoder, address
+search fills the coordinates.
 
 **Auto-tag rules** set Business or Personal from a trip's two ends. Each side
 matches a place kind (Home, Work, Other), a specific place, or any end, in

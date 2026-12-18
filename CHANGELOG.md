@@ -24,8 +24,8 @@ reproduced here.
   stay as they are and still save while unchanged; imports are not limited.
 - A place's radius shows on Settings as stored, instead of rounded to whole
   meters, so saving the row no longer rewrites it.
-- Review's undo notice says what it took back: the category a Next set, or
-  the trip's return to the queue after a Skip.
+- Review's undo notice says what it reversed: after a Next, the category
+  is reset; after a Skip, the trip is back in the queue.
 
 ### Fixed
 
