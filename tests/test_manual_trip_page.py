@@ -139,3 +139,20 @@ def test_archive_manual_open_redirects_without_prefill_query():
     ))
     assert response.status_code == 302
     assert response.headers["location"] == "/trips/manual#manual-trip"
+
+
+def test_manual_form_has_an_empty_next_day_note_beside_the_end_time():
+    body = _render_manual(prefill={"date": "2026-07-14", "start_time": "09:00", "notes": ""})
+    field = body.split('<div class="next-day-field">', 1)[1].split("</div>", 1)[0]
+
+    # The note shares the label's line but stays out of the label, so it is
+    # never part of the field's name.
+    assert '<label for="manual-end-time">End</label>' in field
+    assert (
+        '<span class="next-day-note" data-next-day-note role="status" aria-live="polite"></span>'
+        in field
+    )
+    assert '<input type="time" id="manual-end-time" name="end_time" required>' in field
+    assert 'data-time-now-field="end_time"' in field
+    # The shell loads the script that keeps the note current.
+    assert '<script src="/static/next_day_note.js"></script>' in body

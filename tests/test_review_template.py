@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -573,10 +574,13 @@ def test_done_state_renders_start_over_link_with_filters():
     assert "disabled>Undo Last</button>" in body
 
 
-def test_undo_notice_is_visible_and_announced():
+def test_undo_notice_is_visible_and_left_to_the_page_announcer():
     body = _render(trip=_trip("manual"), undo_notice="Previous action undone. Trip restored.")
-    assert 'role="status"' in body
-    assert "Previous action undone. Trip restored." in body
+    # The page's persistent announcer speaks it (tests/js); a live role here
+    # would announce it a second time.
+    assert '<p class="status-message review-undo-notice">Previous action undone. Trip restored.</p>' in body
+    assert 'role="status"' not in body
+    assert "aria-live" not in body
 
 
 def test_unassigned_review_trip_visually_selects_active_default_vehicle():
@@ -673,3 +677,105 @@ def test_empty_state_offers_only_back_to_trip_list():
     assert '<a class="control control-secondary" href="/trips">Back to trip list</a>' in body
     assert "Undo Last" not in body
     assert "Start over" not in body
+
+
+def test_detected_card_without_coordinates_has_no_map_and_keeps_the_no_map_layout():
+    # A detected trip brought in without coordinates has nothing to draw.
+    for missing in (
+        {"start_lat": None, "start_lon": None, "end_lat": None, "end_lon": None},
+        {"end_lon": None},
+    ):
+        body = _render(trip=_trip("detected", **missing))
+        assert 'id="review-map"' not in body
+        assert "data-start-lat" not in body
+        assert 'class="review-trip-overview review-trip-overview-no-map"' in body
+
+    with_coordinates = _render(trip=_trip("detected"))
+    assert 'id="review-map"' in with_coordinates
+    assert "review-trip-overview-no-map" not in with_coordinates
+
+
+class _ControlIndex(HTMLParser):
+    """Collects label targets and the controls on a rendered page."""
+
+    def __init__(self):
+        super().__init__()
+        self.label_targets: list[str] = []
+        self.ids: list[str] = []
+        self.controls: dict[str, dict] = {}
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if "id" in attributes:
+            self.ids.append(attributes["id"])
+        if tag == "label" and attributes.get("for"):
+            self.label_targets.append(attributes["for"])
+        if tag in ("input", "select", "textarea") and attributes.get("id"):
+            self.controls[attributes["id"]] = {"tag": tag, **attributes}
+
+
+def _index(body: str) -> _ControlIndex:
+    index = _ControlIndex()
+    index.feed(body)
+    return index
+
+
+def _labeled_control(index: _ControlIndex, name: str) -> dict:
+    labeled = [
+        index.controls[target] for target in index.label_targets
+        if target in index.controls and index.controls[target].get("name") == name
+    ]
+    assert len(labeled) == 1, f"expected one labeled {name} control, found {labeled}"
+    return labeled[0]
+
+
+def test_review_card_vehicle_purpose_notes_and_exclusion_are_labeled():
+    body = _render_page(
+        trip=_trip("detected"), remaining=1,
+        vehicles=[{"id": 3, "name": "Truck", "is_default": True}],
+    )
+    index = _index(body)
+
+    assert _labeled_control(index, "vehicle_id")["tag"] == "select"
+    assert _labeled_control(index, "purpose")["tag"] == "input"
+    assert _labeled_control(index, "notes")["tag"] == "input"
+    assert _labeled_control(index, "exclusion")["tag"] == "select"
+    duplicates = [item for item, count in Counter(index.ids).items() if count > 1]
+    assert duplicates == []
+
+
+def test_trip_detail_vehicle_purpose_notes_and_exclusion_are_labeled():
+    body = _render_trip_detail(
+        _row_trip(), vehicles=[{"id": 3, "name": "Truck", "is_default": True}],
+        exclusion_labels={"not_my_vehicle": "Not one of my vehicles"},
+    )
+    index = _index(body)
+
+    assert _labeled_control(index, "vehicle_id")["hx-post"] == "/trips/42/vehicle"
+    assert _labeled_control(index, "purpose")["hx-post"] == "/trips/42/purpose"
+    assert _labeled_control(index, "notes")["hx-post"] == "/trips/42/notes"
+    assert _labeled_control(index, "exclusion")["hx-post"] == "/trips/42/exclusion"
+    duplicates = [item for item, count in Counter(index.ids).items() if count > 1]
+    assert duplicates == []
+
+
+def test_trip_detail_autosaving_fields_each_hold_one_polite_saved_mark():
+    body = _render_trip_detail(_row_trip())
+    fields = body.split('<div class="trip-detail-fields">', 1)[1].split(
+        '<section id="trip-label-editor', 1
+    )[0]
+
+    assert fields.count("data-autosave-field") == 5
+    assert fields.count(
+        '<span class="saved-mark" data-saved-mark role="status" aria-live="polite"></span>'
+    ) == 5
+    assert '<script src="/static/autosave_mark.js"></script>' in body
+    # Each mark sits right after its field's label, on the label's line.
+    mark = '<span class="saved-mark" data-saved-mark role="status" aria-live="polite"></span>'
+    heads = re.findall(r'<span class="trip-detail-field-head">(.*?)\n\s*</span>\n', fields, re.S)
+    assert len(heads) == 5
+    for name, head in zip(("Category", "Vehicle", "Exclusion", "Purpose", "Notes"), heads):
+        assert f'>{name}</span>' in head
+        assert head.strip().endswith(mark)
+    # The category group keeps its own name.
+    assert "<legend>Category</legend>" in fields

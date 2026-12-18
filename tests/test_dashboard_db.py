@@ -353,6 +353,18 @@ def test_malformed_anchor_falls_back_to_current_week():
     _scenario(run)
 
 
+@pytest.mark.parametrize("week", ["0001-01-01", "0001-01-07", "9999-12-27", "9999-12-31"])
+def test_extreme_week_falls_back_to_current_week(week):
+    async def run(pool):
+        now = datetime.now(UTC)
+        current_monday = week_bounds(now.date(), UTC).monday
+
+        dashboard = await _call_dashboard(pool, week=week)
+        assert dashboard.nav.week_start == current_monday
+
+    _scenario(run)
+
+
 def test_dst_transition_week_returns_its_trips():
     async def run(pool):
         bounds = week_bounds(date(2026, 3, 8), LA)  # spring-forward week

@@ -30,12 +30,32 @@ from app.ui._common import (
 
 log = logging.getLogger(__name__)
 
+PLACE_NAME_MAX_LENGTH = 100
+PLACE_RADIUS_MIN_M = 1.0
+PLACE_RADIUS_MAX_M = 5000.0
+_RADIUS_DETAIL = "Radius must be between 1 m and 5 km"
+_NAME_DETAIL = f"Name must be {PLACE_NAME_MAX_LENGTH} characters or fewer"
+
+
+def _radius_unchanged(submitted: float, stored_text: str | None) -> bool:
+    """Whether the submitted radius is the one the form was rendered with.
+    The settings row shows the stored radius as its shortest text that reads
+    back as the same `real`, so an unedited row posts exactly that text."""
+    return stored_text is not None and submitted == float(stored_text)
+
+
+def _check_radius(radius_m: float) -> None:
+    if not PLACE_RADIUS_MIN_M <= radius_m <= PLACE_RADIUS_MAX_M:
+        raise HTTPException(status_code=400, detail=_RADIUS_DETAIL)
+
 
 async def _fetch_places_rows(conn) -> list[dict]:
     cur = conn.cursor(row_factory=dict_row)
     await cur.execute(
         "SELECT id, name, kind::text AS kind, "
-        " ST_Y(geom::geometry) AS lat, ST_X(geom::geometry) AS lon, radius_m "
+        " ST_Y(geom::geometry) AS lat, ST_X(geom::geometry) AS lon, radius_m, "
+        # The shortest text that reads back as the same `real`, for the form.
+        " radius_m::text AS radius_text "
         "FROM places WHERE account_id = %s ORDER BY name", (account_id(conn),)
     )
     return await cur.fetchall()
@@ -237,11 +257,14 @@ def register(router: APIRouter) -> None:
             name = name.strip()
             if not name:
                 raise HTTPException(status_code=400, detail="Name required")
+            if len(name) > PLACE_NAME_MAX_LENGTH:
+                raise HTTPException(status_code=400, detail=_NAME_DETAIL)
             if kind not in PLACE_KINDS:
                 raise HTTPException(status_code=400, detail="Unknown kind")
             parsed_radius = parse_finite_number(radius_m)
-            if parsed_radius is None or parsed_radius <= 0:
-                raise HTTPException(status_code=400, detail="Radius must be positive")
+            if parsed_radius is None:
+                raise HTTPException(status_code=400, detail=_RADIUS_DETAIL)
+            _check_radius(parsed_radius)
             radius_m = parsed_radius
             # The geography cast below silently coerces an out-of-range
             # coordinate rather than rejecting it, so the range must be enforced
@@ -283,8 +306,8 @@ def register(router: APIRouter) -> None:
             if kind not in PLACE_KINDS:
                 raise HTTPException(status_code=400, detail="Unknown kind")
             parsed_radius = parse_finite_number(radius_m)
-            if parsed_radius is None or parsed_radius <= 0:
-                raise HTTPException(status_code=400, detail="Radius must be positive")
+            if parsed_radius is None:
+                raise HTTPException(status_code=400, detail=_RADIUS_DETAIL)
             radius_m = parsed_radius
             # The geography cast below silently coerces an out-of-range
             # coordinate rather than rejecting it, so the range must be enforced
@@ -297,6 +320,19 @@ def register(router: APIRouter) -> None:
             async with request.state.account_pool.connection() as conn:
                 # Detector lock precedes writes and the reprocess they trigger.
                 await lock_detector(conn)
+                # The form posts the whole row, so a name or radius that is
+                # over a limit but unchanged (saved before the limit, or
+                # imported) must still save when another field is edited.
+                cur = await conn.execute(
+                    "SELECT name, radius_m::text FROM places WHERE id = %s AND account_id = %s FOR UPDATE",
+                    (place_id, account_id(conn)),
+                )
+                stored = await cur.fetchone()
+                stored_name, stored_radius_text = stored if stored else (None, None)
+                if len(name) > PLACE_NAME_MAX_LENGTH and name != (stored_name or "").strip():
+                    raise HTTPException(status_code=400, detail=_NAME_DETAIL)
+                if not _radius_unchanged(radius_m, stored_radius_text):
+                    _check_radius(radius_m)
                 try:
                     await conn.execute(
                         "UPDATE places SET name = %s, kind = %s, "

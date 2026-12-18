@@ -16,6 +16,8 @@ from fastapi import HTTPException
 
 from app.account_context import account_id
 
+VEHICLE_NAME_MAX_LENGTH = 100
+
 
 async def list_vehicles(conn, include_inactive: bool = False) -> list[dict]:
     """Active vehicles by default -- the picker for *new* trip assignment

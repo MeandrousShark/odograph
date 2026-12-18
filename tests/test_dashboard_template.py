@@ -281,6 +281,31 @@ def test_next_week_enabled_on_a_past_week():
     assert 'href="/?week=2026-06-22"' in navigation
 
 
+def test_first_week_of_1900_hides_the_previous_week_link():
+    body = _render(_dashboard(nav=_nav(
+        week_start=date(1900, 1, 1), week_end=date(1900, 1, 7), is_current_week=False,
+        prev=date(1899, 12, 25), nxt=date(1900, 1, 8),
+    )))
+    navigation = body.split('<nav class="week-nav"', 1)[1].split('</nav>', 1)[0]
+    assert "1899" not in navigation
+    assert 'aria-label="Previous week unavailable"' in navigation
+    assert 'aria-label="Previous week"' not in navigation
+    assert 'href="/?week=1900-01-08"' in navigation
+
+
+def test_last_week_of_9998_hides_the_next_week_link():
+    body = _render(_dashboard(nav=_nav(
+        week_start=date(9998, 12, 28), week_end=date(9999, 1, 3), is_current_week=False,
+        prev=date(9998, 12, 21), nxt=date(9999, 1, 4),
+    )))
+    navigation = body.split('<nav class="week-nav"', 1)[1].split('</nav>', 1)[0]
+    assert "9999-01-04" not in navigation
+    assert 'aria-label="Next week unavailable"' in navigation
+    assert 'aria-label="Next week"' not in navigation
+    assert 'href="/?week=9998-12-21"' in navigation
+    assert 'href="/">Current week</a>' in navigation
+
+
 def test_previous_week_and_current_week_links_always_present():
     body = _render(_dashboard())
     assert 'href="/?week=2026-07-06"' in body

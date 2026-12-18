@@ -1,7 +1,7 @@
 """Tests for the weekly dashboard's pure presentation model."""
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -80,6 +80,60 @@ def test_parse_week_anchor_nonsense_date_falls_back_to_today():
     now = datetime(2026, 7, 15, 12, 0, tzinfo=UTC)
     # 2026-02-30 doesn't exist -- date.fromisoformat rejects it.
     assert parse_week_anchor("2026-02-30", LA, now) == now.astimezone(LA).date()
+
+
+def _days(start: date, end: date) -> list[str]:
+    return [(start + timedelta(days=n)).isoformat() for n in range((end - start).days + 1)]
+
+
+@pytest.mark.parametrize("week", _days(date(1, 1, 1), date(1, 1, 7)) + _days(date(9999, 12, 27), date(9999, 12, 31)))
+def test_parse_week_anchor_extreme_weeks_fall_back_to_today_and_render(week):
+    # These weeks cannot compute their previous or next week, so each one
+    # renders the current week instead.
+    now = datetime(2026, 7, 15, 12, 0, tzinfo=UTC)
+    anchor = parse_week_anchor(week, LA, now)
+    assert anchor == date(2026, 7, 15)
+    dashboard = build_week_dashboard([], Decimal("0.00"), {}, anchor, LA, now, 1000.0)
+    assert dashboard.nav.week_start == date(2026, 7, 13)
+    assert dashboard.nav.is_current_week is True
+
+
+@pytest.mark.parametrize("week", ["1899-12-31", "0001-01-08", "9999-01-01"])
+def test_parse_week_anchor_year_outside_api_range_falls_back_to_today(week):
+    now = datetime(2026, 7, 15, 12, 0, tzinfo=UTC)
+    assert parse_week_anchor(week, LA, now) == date(2026, 7, 15)
+
+
+@pytest.mark.parametrize("week", ["1900-01-01", "9998-12-31"])
+def test_parse_week_anchor_keeps_both_ends_of_api_range(week):
+    now = datetime(2026, 7, 15, 12, 0, tzinfo=UTC)
+    assert parse_week_anchor(week, LA, now) == date.fromisoformat(week)
+
+
+def test_first_week_of_1900_has_no_previous_week():
+    now = datetime(2026, 7, 15, 12, 0, tzinfo=UTC)
+    anchor = parse_week_anchor("1900-01-03", LA, now)
+    nav = build_week_dashboard([], Decimal("0.00"), {}, anchor, LA, now, 1000.0).nav
+    assert nav.week_start == date(1900, 1, 1)
+    assert nav.has_prev_week is False
+    assert nav.has_next_week is True
+
+
+def test_last_week_of_9998_has_no_next_week():
+    now = datetime(2026, 7, 15, 12, 0, tzinfo=UTC)
+    anchor = parse_week_anchor("9998-12-31", LA, now)
+    nav = build_week_dashboard([], Decimal("0.00"), {}, anchor, LA, now, 1000.0).nav
+    assert nav.week_start == date(9998, 12, 28)
+    assert nav.week_end == date(9999, 1, 3)
+    assert nav.has_next_week is False
+    assert nav.has_prev_week is True
+
+
+def test_week_before_the_last_week_of_9998_still_has_a_next_week():
+    now = datetime(2026, 7, 15, 12, 0, tzinfo=UTC)
+    nav = build_week_dashboard([], Decimal("0.00"), {}, date(9998, 12, 21), LA, now, 1000.0).nav
+    assert nav.has_next_week is True
+
 
 
 @pytest.mark.parametrize("weekday_date", [

@@ -28,6 +28,13 @@ from app.ui._common import (
 from app.ui.trips import _apply_human_tag, _delete_trip_in, _trip_position
 
 
+# Review's undo notice, by the kind of action undone.
+_UNDO_NOTICES = {
+    "tag": "Next undone. The category was reset to unclassified.",
+    "skip": "Skip undone. The trip is back in the review queue.",
+}
+
+
 def _review_url(
     from_str: str, to_str: str, vehicle_str: str, q_str: str = "", place_str: str = "",
 ) -> str:
@@ -341,7 +348,7 @@ def register(router: APIRouter) -> None:
                 )
                 return await _render_review_card(
                     request, conn, "_review_card.html", card, from_, to, vehicle, q, place,
-                    undo_notice="Previous action undone. Trip restored.",
+                    undo_notice=_UNDO_NOTICES[kind],
                 )
 
         @router.post("/review/{trip_id}/delete", dependencies=[Depends(require_csrf)])

@@ -7,6 +7,7 @@ import pytest
 
 from app.rates import METERS_PER_MILE
 from app.ui import ManualTripValidationError, parse_manual_trip_input
+from app.ui.manual import manual_trip_ends_next_day
 
 
 TZ = ZoneInfo("America/Los_Angeles")
@@ -75,3 +76,18 @@ def test_manual_input_accepts_fall_back_ambiguous_time():
     assert started.fold == 0
     assert started.hour == 1 and started.minute == 30
     assert ended - started == timedelta(minutes=30)
+
+
+@pytest.mark.parametrize(("start", "end"), [
+    ("09:00", "08:59"), ("09:00", "09:00"), ("09:00", "09:00:00"),
+    ("09:00", "09:00:00.5"), ("09:00:00.5", "09:00:00.25"), ("09:00:00.5", "09:00:00.5"),
+    ("09:00:00.1234567", "09:00:00.1234561"), ("23:30", "00:15"), ("09:00", "09:30"),
+])
+def test_next_day_note_rule_matches_what_the_parser_stores(start, end):
+    started_at, ended_at, _ = parse_manual_trip_input("2026-07-14", start, end, "1", TZ)
+    assert manual_trip_ends_next_day(start, end) == (ended_at.date() > started_at.date())
+
+
+@pytest.mark.parametrize(("start", "end"), [("", "09:00"), ("09:00", ""), ("9:00", "08:00"), ("09:00", "24:00")])
+def test_next_day_note_rule_is_false_for_times_the_parser_refuses(start, end):
+    assert manual_trip_ends_next_day(start, end) is False
