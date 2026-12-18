@@ -337,6 +337,12 @@
   var reviewMapRo = null;
   var reviewMapRaf = null;
 
+  // A missing or blank attribute must not read as 0, which Number('') would.
+  function reviewMapCoordinate(value) {
+    if (value === undefined || value === null || String(value).trim() === '') return NaN;
+    return Number(value);
+  }
+
   function teardownReviewMap() {
     if (reviewMapRaf !== null) {
       cancelAnimationFrame(reviewMapRaf);
@@ -400,8 +406,11 @@
     teardownReviewMap();
     if (!mapEl) return;
 
-    var start = [Number(mapEl.dataset.startLat), Number(mapEl.dataset.startLon)];
-    var end = [Number(mapEl.dataset.endLat), Number(mapEl.dataset.endLon)];
+    var start = [reviewMapCoordinate(mapEl.dataset.startLat), reviewMapCoordinate(mapEl.dataset.startLon)];
+    var end = [reviewMapCoordinate(mapEl.dataset.endLat), reviewMapCoordinate(mapEl.dataset.endLon)];
+    // Leaflet throws on a non-finite coordinate, which would stop the rest of
+    // this page's script, so such a card simply gets no map.
+    if (!start.concat(end).every(isFinite)) return;
     var path = mapEl.dataset.path ? JSON.parse(mapEl.dataset.path) : null;
     var pathSnapped = mapEl.dataset.pathSnapped ? JSON.parse(mapEl.dataset.pathSnapped) : null;
 
@@ -489,16 +498,18 @@
     region.textContent = (source.textContent || '').replace(/\s+/g, ' ').trim();
   }
 
-  initReviewMap();
-  // A swapped-in card brings its own radios, so the committed value is
-  // re-derived from it rather than carried across the swap.
-  syncReviewCategorySelection();
-  updateReviewNextButton();
+  // Listeners register before the first map is built, so a map that fails
+  // to build can never leave later cards without them.
   document.body.addEventListener('htmx:afterSettle', initReviewMap);
   document.body.addEventListener('htmx:afterSettle', announceReviewCard);
   document.body.addEventListener('htmx:afterSettle', updateReviewUndoButton);
   document.body.addEventListener('htmx:afterSettle', syncReviewCategorySelection);
   document.body.addEventListener('htmx:afterSettle', updateReviewNextButton);
+  // A swapped-in card brings its own radios, so the committed value is
+  // re-derived from it rather than carried across the swap.
+  syncReviewCategorySelection();
+  updateReviewNextButton();
+  initReviewMap();
 </script>
 
 {% endblock %}

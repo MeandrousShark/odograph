@@ -13,7 +13,10 @@
     const part = (t) => parts.find((p) => p.type === t).value;
     const hour = part("hour") === "24" ? "00" : part("hour");
     const field = document.querySelector(`[name="${fieldName}"]`);
-    if (field) field.value = `${hour}:${part("minute")}`;
+    if (!field) return;
+    field.value = `${hour}:${part("minute")}`;
+    // Lets listeners that follow the time, such as the next-day note, update.
+    field.dispatchEvent(new Event("input", { bubbles: true }));
   }
   document.addEventListener('click', function (event) {
     const btn = event.target.closest('[data-time-now-field]');

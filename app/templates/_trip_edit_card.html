@@ -1,5 +1,6 @@
 {% from "_purpose_field.html" import purpose_field %}
 {% from "_field_error.html" import field_error %}
+{% from "_next_day_note.html" import next_day_note %}
 {% from "_category_segmented.html" import category_segmented %}
 {% from "_icons.html" import icon with context %}
 {# `trip-archive-item` carries no CSS: it's the bare marker trips.html's
@@ -54,6 +55,7 @@
       <label>End time
         <input type="time" name="end_time" value="{{ values.end_time }}" required
                {% if errors.end_time %}aria-invalid="true" aria-describedby="edit-end-{{ trip.id }}-error"{% endif %}>
+        {{ next_day_note(values.start_time, values.end_time) }}
         {{ field_error(errors, 'end_time', 'edit-end', trip.id) }}
       </label>
       <label>Distance (mi)

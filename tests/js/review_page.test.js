@@ -37,7 +37,67 @@ function makeAttributeStore() {
   };
 }
 
-function makeBrowser() {
+// Just enough of Leaflet to build a map. Like the real library, a
+// non-finite coordinate throws when it becomes a LatLng.
+function makeLeaflet() {
+  const maps = [];
+  const latLng = (point) => {
+    if (!point.every(Number.isFinite)) throw new Error(`Invalid LatLng object: (${point})`);
+    return point;
+  };
+  const bounds = { pad() { return this; }, isValid() { return true; } };
+  const layer = () => ({
+    addTo(map) {
+      map.layers.push(this);
+      return this;
+    },
+    getBounds() {
+      return bounds;
+    },
+  });
+  return {
+    maps,
+    Browser: { mobile: false },
+    map(element) {
+      const map = {
+        element,
+        layers: [],
+        removed: false,
+        fitBounds() {},
+        invalidateSize() {},
+        remove() { this.removed = true; },
+      };
+      maps.push(map);
+      return map;
+    },
+    latLngBounds(points) {
+      points.forEach(latLng);
+      return bounds;
+    },
+    tileLayer() { return layer(); },
+    geoJSON() { return layer(); },
+    polyline(points) {
+      points.forEach(latLng);
+      return layer();
+    },
+    marker(point) {
+      latLng(point);
+      return layer();
+    },
+  };
+}
+
+// A #review-map element as _review_card.html renders it.
+function mapElement(startLat, startLon, endLat, endLon) {
+  return {
+    id: "review-map",
+    offsetWidth: 0,
+    offsetHeight: 0,
+    dataset: { startLat, startLon, endLat, endLon },
+  };
+}
+
+function makeBrowser({ initialMap = null } = {}) {
   const listeners = new Map();
   const bodyListeners = new Map();
   const requests = [];
@@ -153,10 +213,11 @@ function makeBrowser() {
     get textContent() { return this.text; },
     set textContent(value) { this.writes += 1; this.text = value; },
   };
-  const makeCard = (parts) => ({
+  const makeCard = (parts, map = null) => ({
     id: "review-card",
     parts,
     querySelector(selector) {
+      if (selector === "#review-map") return map;
       return selector in this.parts ? { textContent: this.parts[selector] } : null;
     },
   });
@@ -179,6 +240,7 @@ function makeBrowser() {
       if (id === "review-undo") return undo;
       if (id === "review-announcer") return announcer;
       if (id === "review-card") return pageCard;
+      if (id === "review-map") return initialMap;
       return null;
     },
     querySelector(selector) {
@@ -254,10 +316,15 @@ function makeBrowser() {
     },
   };
 
+  const L = makeLeaflet();
   context = {
     console,
     document,
     htmx,
+    L,
+    getComputedStyle() {
+      return { getPropertyValue: () => "" };
+    },
     window: null,
     ReviewState,
     Promise,
@@ -306,16 +373,17 @@ function makeBrowser() {
   // htmx:afterSettle for a card replacement passes the new card; an autosave
   // passes the existing one (`same: true`). Only the pieces the announcer
   // reads are modeled.
-  const settle = (parts, { same = false, elt } = {}) => {
+  const settle = (parts, { same = false, elt, map = null } = {}) => {
     let card;
     if (same) card = pageCard;
-    else card = pageCard = makeCard(parts);
+    else card = pageCard = makeCard(parts, map);
     const event = { target: body, detail: { elt: elt || card } };
     for (const callback of bodyListeners.get("htmx:afterSettle") || []) callback(event);
   };
 
   return {
     context,
+    maps: L.maps,
     announcer,
     settle,
     dispatch,
@@ -588,5 +656,44 @@ test("a replacement card with no count or done message leaves the announcer alon
   browser.settle({ ".review-remaining": "2 remaining" });
   browser.settle({});
   assert.strictEqual(browser.announcer.writes, 1);
+  assert.strictEqual(browser.announcer.textContent, "2 remaining");
+});
+
+test("a first card without coordinates leaves later cards their maps and listeners", () => {
+  // An imported detected trip has no coordinates, which once reached the
+  // map as the text "None" and stopped the page script.
+  const browser = makeBrowser({ initialMap: mapElement("None", "None", "None", "None") });
+  assert.strictEqual(browser.maps.length, 0);
+
+  const second = mapElement("40.0", "-74.0", "40.1", "-74.1");
+  browser.settle({ ".review-remaining": "4 remaining" }, { map: second });
+
+  assert.strictEqual(browser.maps.length, 1);
+  assert.strictEqual(browser.maps[0].element, second);
+  // Listeners registered after the map setup still ran for this settle.
+  assert.strictEqual(browser.announcer.textContent, "4 remaining");
+  assert.strictEqual(browser.undo.disabled, true);
+});
+
+test("a card whose coordinates are not finite gets no map", () => {
+  const browser = makeBrowser({ initialMap: mapElement("40.0", "-74.0", "40.1", "-74.1") });
+  assert.strictEqual(browser.maps.length, 1);
+
+  for (const coordinates of [
+    ["", "-74.0", "40.1", "-74.1"],
+    ["40.0", "Infinity", "40.1", "-74.1"],
+    ["40.0", "-74.0", "NaN", "-74.1"],
+    ["40.0", "-74.0", "40.1", undefined],
+  ]) {
+    browser.settle({ ".review-remaining": "3 remaining" }, { map: mapElement(...coordinates) });
+  }
+
+  // The previous card's map is torn down and no new one is built.
+  assert.strictEqual(browser.maps.length, 1);
+  assert.strictEqual(browser.maps[0].removed, true);
+  assert.strictEqual(browser.context.reviewMap, null);
+
+  browser.settle({ ".review-remaining": "2 remaining" }, { map: mapElement("41", "-75", "41.2", "-75.2") });
+  assert.strictEqual(browser.maps.length, 2);
   assert.strictEqual(browser.announcer.textContent, "2 remaining");
 });

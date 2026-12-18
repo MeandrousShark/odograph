@@ -5,11 +5,16 @@
 {% from "_category_segmented.html" import category_segmented %}
 <div id="review-card" class="review-card">
 {% if state == 'card' %}
+  {# An imported detected trip can have no coordinates; it keeps the no-map
+     layout instead of a map that cannot be drawn. #}
+  {% set show_review_map = trip.source == 'detected'
+     and trip.start_lat is not none and trip.start_lon is not none
+     and trip.end_lat is not none and trip.end_lon is not none %}
   <p class="review-remaining">
     <strong>{{ remaining }}</strong> remaining
   </p>
 
-  <section class="review-trip-overview{% if trip.source != 'detected' %} review-trip-overview-no-map{% endif %}"
+  <section class="review-trip-overview{% if not show_review_map %} review-trip-overview-no-map{% endif %}"
            aria-labelledby="review-trip-heading">
     <div class="review-trip-summary">
       <h3 id="review-trip-heading" class="review-trip-date">
@@ -39,7 +44,7 @@
       </p>
     </div>
 
-    {% if trip.source == 'detected' %}
+    {% if show_review_map %}
     {# Geometry rides in on data attributes, not an inline script: a fragment
        swapped in by htmx keeps the document's original CSP nonce, so a
        per-fragment <script> would be blocked as a nonce mismatch. review.html's
@@ -68,8 +73,8 @@
     <input type="hidden" name="place" value="{{ filter_place }}">
     <div class="review-detail-fields">
       <div class="review-detail-field review-vehicle-field">
-        <span class="field-label">Vehicle</span>
-        {{ vehicle_select(trip, vehicles, default_if_unassigned=true) }}
+        <label for="review-vehicle"><span class="field-label">Vehicle</span></label>
+        {{ vehicle_select(trip, vehicles, default_if_unassigned=true, select_id='review-vehicle') }}
       </div>
       <div class="review-detail-field review-exclusion-field">
         <label for="review-exclusion">Exclusion</label>
@@ -82,15 +87,15 @@
         </select>
       </div>
       <div class="review-detail-field review-purpose-field">
-        <span class="field-label">Purpose</span>
+        <label for="review-purpose"><span class="field-label">Purpose</span></label>
       {{ purpose_field(
-        recent_purposes | default([], true), trip.purpose, input_class='notes',
+        recent_purposes | default([], true), trip.purpose, input_id='review-purpose', input_class='notes',
         hx_post='/trips/' ~ trip.id ~ '/purpose', hx_swap='none'
       ) }}
       </div>
       <div class="review-detail-field review-notes-field">
-        <span class="field-label">Notes</span>
-        {{ notes_field(trip) }}
+        <label for="review-notes"><span class="field-label">Notes</span></label>
+        {{ notes_field(trip, input_id='review-notes') }}
       </div>
     </div>
     <!-- Keep one set of category and action controls in the advancing form

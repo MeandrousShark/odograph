@@ -444,6 +444,11 @@ header nav a::after,
   height: 3px; border-radius: 999px; background: transparent;
 }
 header nav a[aria-current="page"] { color: var(--accent-primary); font-weight: 600; }
+.nav-badge {
+  display: inline-grid; min-width: 1.1rem; height: 1.1rem; margin-left: var(--space-1); padding: 0 .25rem;
+  align-items: center; justify-content: center; border-radius: 999px;
+  color: var(--accent-on-primary); background: var(--accent-primary); font-size: .65rem; font-weight: 600; line-height: 1;
+}
 header nav a[aria-current="page"]::after,
 .header-control[aria-current="page"]::after { background: var(--accent-primary); }
 .header-account { display: flex; min-width: 0; gap: var(--space-2); align-items: center; font-size: .85rem; }
@@ -1504,6 +1509,7 @@ details.add-manual .route-mode-option { flex-direction: row; align-items: center
 .theme-picker label:hover { color: var(--accent-hover); }
 .theme-picker input[type="radio"] { accent-color: var(--accent-primary); }
 .time-now-field { display: flex; gap: .25rem; align-items: center; }
+.next-day-note { color: var(--fg-muted); font-size: .75rem; }
 .now-btn { border: 1px solid var(--control-border); background: var(--control-bg); color: var(--control-fg);
            border-radius: 4px; padding: .1rem .4rem; cursor: pointer; font-size: .7rem; }
 .expense-editor-row > td { padding: 0; }
@@ -1931,7 +1937,9 @@ a { color: var(--accent-primary); text-underline-offset: 3px; }
 /* Trip detail's editable fields. Category, Vehicle, and Exclusion share the
    first responsive row. Purpose and Notes stay full-width below it. */
 .trip-detail-fields { display: flex; flex-direction: column; gap: var(--space-3); margin: 1rem 0; }
-.trip-detail-field { display: flex; flex-direction: column; gap: .15rem; min-width: 0; }
+.trip-detail-field { position: relative; display: flex; flex-direction: column; gap: .15rem; min-width: 0; }
+/* Sits on the field's label line, so showing it never moves the layout. */
+.saved-mark { position: absolute; top: 0; right: 0; color: var(--success); font-size: .75rem; line-height: 1.2; }
 .trip-detail-fields > .trip-detail-field .purpose-field,
 .trip-detail-fields > .trip-detail-field .purpose-field input { width: 100%; }
 .trip-detail-row { display: flex; gap: var(--space-3); flex-wrap: wrap; align-items: flex-end; }

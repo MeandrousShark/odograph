@@ -1,0 +1,8 @@
+{# Shown beside an end time at or before the start, which saves as ending
+   the next day. static/next_day_note.js keeps it current while editing; the
+   server renders the first state. Times compare as HH:MM:SS. #}
+{% macro next_day_note(start_time, end_time) -%}
+{% set start = ((start_time or '') ~ ':00')[:8] %}
+{% set end = ((end_time or '') ~ ':00')[:8] %}
+<span class="next-day-note" data-next-day-note role="status" aria-live="polite">{% if start_time and end_time and end <= start %}ends the next day{% endif %}</span>
+{%- endmacro %}

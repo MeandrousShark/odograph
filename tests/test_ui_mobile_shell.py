@@ -223,6 +223,22 @@ def test_review_badge_uses_only_the_global_count():
     assert "mobile-nav-badge" not in _mobile_nav(_render("/review"))
 
 
+def _desktop_nav(body: str) -> str:
+    return body.split('<nav aria-label="Primary navigation">', 1)[1].split("</nav>", 1)[0]
+
+
+def test_desktop_review_link_shows_the_count_with_an_accessible_name():
+    nav = _desktop_nav(_render("/trips", review_count=4))
+    link = nav.split('<a href="/review"', 1)[1].split("</a>", 1)[0]
+    assert 'aria-label="Review, 4 remaining"' in link
+    assert '<span class="nav-badge" aria-hidden="true">4</span>' in link
+    for review_count in (0, None, ...):
+        nav = _desktop_nav(_render("/trips", review_count=review_count))
+        assert "nav-badge" not in nav
+        assert 'aria-label="Review,' not in nav
+    assert re.search(r"\.nav-badge \{", CSS)
+
+
 def test_positive_global_review_count_renders_on_every_authenticated_destination():
     for path in (
         "/", "/trips", "/trips/42", "/review", "/report/2026",
