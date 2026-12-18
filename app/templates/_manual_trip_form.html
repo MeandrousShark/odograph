@@ -16,13 +16,16 @@
       <button type="button" class="now-btn" data-time-now-field="start_time">now</button>
     </span>
   </label>
-  <label>End
+  <div class="next-day-field">
+    <span class="next-day-field-head">
+      <label for="manual-end-time">End</label>
+      {{ next_day_note('', '') }}
+    </span>
     <span class="time-now-field">
-      <input type="time" name="end_time" required>
+      <input type="time" id="manual-end-time" name="end_time" required>
       <button type="button" class="now-btn" data-time-now-field="end_time">now</button>
     </span>
-    {{ next_day_note('', '') }}
-  </label>
+  </div>
 
   <div class="route-picker">
     <fieldset class="route-mode-fieldset">

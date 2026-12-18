@@ -145,5 +145,5 @@
     </div>
   </div>
 {% endif %}
-{% if undo_notice %}<p class="status-message" role="status">{{ undo_notice }}</p>{% endif %}
+{% if undo_notice %}{# Announced through the page's persistent #review-announcer, not here. #}<p class="status-message review-undo-notice">{{ undo_notice }}</p>{% endif %}
 </div>

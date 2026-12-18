@@ -54,6 +54,7 @@ from app.odometer import coverage_line
 from app.odometer_reminder import OdometerReminderWorker
 from app.password_reset import AttemptLimiter, RecoveryQueue, SecurityMailAdmission
 from app.places_desc import describe_compact_endpoint, describe_endpoint
+from app.ui.manual import manual_trip_ends_next_day
 from app import process_retention
 from app.report import caveat_lines, format_rate_periods, quarter_bounds, range_label
 from app.retention import RetentionWorker
@@ -261,6 +262,7 @@ def make_templates(config: Config) -> Jinja2Templates:
         DEMO_MODE_NOTICE if getattr(config, "demo_mode", False) else ""
     )
     templates.env.globals["describe_endpoint"] = describe_endpoint
+    templates.env.globals["manual_trip_ends_next_day"] = manual_trip_ends_next_day
     templates.env.globals["describe_compact_endpoint"] = describe_compact_endpoint
     templates.env.globals["format_rate_periods"] = format_rate_periods
     templates.env.globals["caveat_lines"] = caveat_lines

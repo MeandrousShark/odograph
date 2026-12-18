@@ -574,10 +574,13 @@ def test_done_state_renders_start_over_link_with_filters():
     assert "disabled>Undo Last</button>" in body
 
 
-def test_undo_notice_is_visible_and_announced():
+def test_undo_notice_is_visible_and_left_to_the_page_announcer():
     body = _render(trip=_trip("manual"), undo_notice="Previous action undone. Trip restored.")
-    assert 'role="status"' in body
-    assert "Previous action undone. Trip restored." in body
+    # The page's persistent announcer speaks it (tests/js); a live role here
+    # would announce it a second time.
+    assert '<p class="status-message review-undo-notice">Previous action undone. Trip restored.</p>' in body
+    assert 'role="status"' not in body
+    assert "aria-live" not in body
 
 
 def test_unassigned_review_trip_visually_selects_active_default_vehicle():
@@ -767,3 +770,12 @@ def test_trip_detail_autosaving_fields_each_hold_one_polite_saved_mark():
         '<span class="saved-mark" data-saved-mark role="status" aria-live="polite"></span>'
     ) == 5
     assert '<script src="/static/autosave_mark.js"></script>' in body
+    # Each mark sits right after its field's label, on the label's line.
+    mark = '<span class="saved-mark" data-saved-mark role="status" aria-live="polite"></span>'
+    heads = re.findall(r'<span class="trip-detail-field-head">(.*?)\n\s*</span>\n', fields, re.S)
+    assert len(heads) == 5
+    for name, head in zip(("Category", "Vehicle", "Exclusion", "Purpose", "Notes"), heads):
+        assert f'>{name}</span>' in head
+        assert head.strip().endswith(mark)
+    # The category group keeps its own name.
+    assert "<legend>Category</legend>" in fields

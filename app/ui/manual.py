@@ -53,6 +53,21 @@ def _local_time_is_real(naive: datetime, tz: ZoneInfo) -> bool:
     return aware.astimezone(timezone.utc).astimezone(tz).replace(tzinfo=None) == naive
 
 
+def manual_trip_ends_next_day(start_time: str, end_time: str) -> bool:
+    """Whether `parse_manual_trip_input` moves this end time to the next day.
+
+    Both times are read the way the parser reads them, so the form's
+    next-day note agrees with what a save stores. Unreadable times give
+    False; the parser reports those as field errors instead.
+    """
+    try:
+        start = datetime.fromisoformat(f"2000-01-01T{start_time}").replace(tzinfo=None)
+        end = datetime.fromisoformat(f"2000-01-01T{end_time}").replace(tzinfo=None)
+    except (TypeError, ValueError):
+        return False
+    return end <= start
+
+
 def parse_manual_trip_input(
     date_value: str,
     start_time: str,

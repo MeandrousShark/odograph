@@ -10,19 +10,26 @@
   "use strict";
 
   const NOTE_TEXT = "ends the next day";
-  const TIME = /^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?$/;
+  // The forms a time input's value can take: HH:MM, HH:MM:SS or
+  // HH:MM:SS with a fraction. The server reads the fraction to the
+  // microsecond, so this compares at the same precision; anything else is
+  // left without a note.
+  const TIME = /^(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?$/;
 
-  const timeSeconds = (value) => {
-    const match = TIME.exec(String(value === null || value === undefined ? "" : value).trim());
+  const timeMicroseconds = (value) => {
+    const match = TIME.exec(String(value === null || value === undefined ? "" : value));
     if (!match) return null;
-    return Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3] || 0);
+    const [hours, minutes, seconds] = [match[1], match[2], match[3] || "0"].map(Number);
+    if (hours > 23 || minutes > 59 || seconds > 59) return null;
+    const fraction = Number((match[4] || "").slice(0, 6).padEnd(6, "0"));
+    return ((hours * 60 + minutes) * 60 + seconds) * 1e6 + fraction;
   };
 
   // Mirrors the server's rule: an end at or before the start is the next day.
   const endsNextDay = (start, end) => {
-    const startSeconds = timeSeconds(start);
-    const endSeconds = timeSeconds(end);
-    return startSeconds !== null && endSeconds !== null && endSeconds <= startSeconds;
+    const startTime = timeMicroseconds(start);
+    const endTime = timeMicroseconds(end);
+    return startTime !== null && endTime !== null && endTime <= startTime;
   };
 
   const updateNote = (form) => {

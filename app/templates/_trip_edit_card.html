@@ -52,12 +52,15 @@
                {% if errors.start_time %}aria-invalid="true" aria-describedby="edit-start-{{ trip.id }}-error"{% endif %}>
         {{ field_error(errors, 'start_time', 'edit-start', trip.id) }}
       </label>
-      <label>End time
-        <input type="time" name="end_time" value="{{ values.end_time }}" required
+      <div class="next-day-field">
+        <span class="next-day-field-head">
+          <label for="edit-end-time-{{ trip.id }}">End time</label>
+          {{ next_day_note(values.start_time, values.end_time) }}
+        </span>
+        <input type="time" id="edit-end-time-{{ trip.id }}" name="end_time" value="{{ values.end_time }}" required
                {% if errors.end_time %}aria-invalid="true" aria-describedby="edit-end-{{ trip.id }}-error"{% endif %}>
-        {{ next_day_note(values.start_time, values.end_time) }}
         {{ field_error(errors, 'end_time', 'edit-end', trip.id) }}
-      </label>
+      </div>
       <label>Distance (mi)
         <input type="number" name="distance" value="{{ values.distance }}" step="0.1" min="0.1" required
                {% if errors.distance %}aria-invalid="true" aria-describedby="edit-distance-{{ trip.id }}-error"{% endif %}>

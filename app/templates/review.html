@@ -495,7 +495,13 @@
     lastAnnouncedCard = card;
     var source = card.querySelector('.review-remaining') || card.querySelector('.review-state-message');
     if (!source) return;
-    region.textContent = (source.textContent || '').replace(/\s+/g, ' ').trim();
+    // A notice swapped in with the card is not reliably announced on its
+    // own, so an undo notice leads this one announcement.
+    var notice = card.querySelector('.review-undo-notice');
+    var text = [notice, source].map(function (node) {
+      return node ? (node.textContent || '').replace(/\s+/g, ' ').trim() : '';
+    }).filter(Boolean).join(' ');
+    region.textContent = text;
   }
 
   // Listeners register before the first map is built, so a map that fails

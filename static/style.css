@@ -444,10 +444,12 @@ header nav a::after,
   height: 3px; border-radius: 999px; background: transparent;
 }
 header nav a[aria-current="page"] { color: var(--accent-primary); font-weight: 600; }
+/* The Review count sits over the top of the link's corner, out of flow, so
+   the seven links fit on one line with or without it. */
 .nav-badge {
-  display: inline-grid; min-width: 1.1rem; height: 1.1rem; margin-left: var(--space-1); padding: 0 .25rem;
-  align-items: center; justify-content: center; border-radius: 999px;
-  color: var(--accent-on-primary); background: var(--accent-primary); font-size: .65rem; font-weight: 600; line-height: 1;
+  position: absolute; top: 0; left: calc(100% - .45rem); display: grid; min-width: 1rem; height: 1rem; white-space: nowrap;
+  align-items: center; justify-content: center; padding: 0 .2rem; border-radius: 999px;
+  color: var(--accent-on-primary); background: var(--accent-primary); font-size: .6rem; font-weight: 600; line-height: 1;
 }
 header nav a[aria-current="page"]::after,
 .header-control[aria-current="page"]::after { background: var(--accent-primary); }
@@ -1509,7 +1511,15 @@ details.add-manual .route-mode-option { flex-direction: row; align-items: center
 .theme-picker label:hover { color: var(--accent-hover); }
 .theme-picker input[type="radio"] { accent-color: var(--accent-primary); }
 .time-now-field { display: flex; gap: .25rem; align-items: center; }
-.next-day-note { color: var(--fg-muted); font-size: .75rem; }
+/* The end time's field: its label and next-day note share one line, so
+   showing or hiding the note never moves a field. Spacing matches the
+   label-wrapped fields beside it. */
+.next-day-field { display: flex; min-width: 0; flex-direction: column; font-size: .8rem; }
+.manual-trip-form .next-day-field { gap: .15rem; }
+.trip-edit-grid .next-day-field { gap: var(--space-1); }
+.next-day-field-head { display: flex; min-width: 0; align-items: baseline; gap: var(--space-2); }
+.next-day-note { color: var(--fg-muted); font-size: .75rem; white-space: nowrap; }
+.manual-trip-form .next-day-field-head label { width: auto; }
 .now-btn { border: 1px solid var(--control-border); background: var(--control-bg); color: var(--control-fg);
            border-radius: 4px; padding: .1rem .4rem; cursor: pointer; font-size: .7rem; }
 .expense-editor-row > td { padding: 0; }
@@ -1937,9 +1947,15 @@ a { color: var(--accent-primary); text-underline-offset: 3px; }
 /* Trip detail's editable fields. Category, Vehicle, and Exclusion share the
    first responsive row. Purpose and Notes stay full-width below it. */
 .trip-detail-fields { display: flex; flex-direction: column; gap: var(--space-3); margin: 1rem 0; }
-.trip-detail-field { position: relative; display: flex; flex-direction: column; gap: .15rem; min-width: 0; }
-/* Sits on the field's label line, so showing it never moves the layout. */
-.saved-mark { position: absolute; top: 0; right: 0; color: var(--success); font-size: .75rem; line-height: 1.2; }
+.trip-detail-field { display: flex; flex-direction: column; gap: .15rem; min-width: 0; }
+/* The saved mark sits right after the field's label, on the same line, so
+   showing it never moves the layout. */
+.trip-detail-field-head { display: flex; min-width: 0; align-items: baseline; gap: var(--space-2); }
+.saved-mark { color: var(--success); font-size: .75rem; white-space: nowrap; }
+.trip-detail-category-field .category-segmented legend {
+  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
+  overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+}
 .trip-detail-fields > .trip-detail-field .purpose-field,
 .trip-detail-fields > .trip-detail-field .purpose-field input { width: 100%; }
 .trip-detail-row { display: flex; gap: var(--space-3); flex-wrap: wrap; align-items: flex-end; }
@@ -2265,15 +2281,21 @@ a { color: var(--accent-primary); text-underline-offset: 3px; }
 .week-nav-link { min-height: var(--control-height); display: inline-flex; align-items: center; }
 .week-nav-chevron { width: var(--control-height); min-width: var(--control-height); }
 .week-nav-chevron .icon { width: 1rem; height: 1rem; }
-/* Shared by the dashboard's "Next week" control and the year nav's
+/* Shared by the dashboard's week chevrons and the year nav's
    "next year" control -- both disable in place (rather than hiding) so the
    row doesn't reflow as the reader pages forward, so both need the same
    dimmed, non-interactive treatment. Scoped to these two controls, not a
    bare [aria-disabled="true"] selector, so the rule doesn't reach every
    future aria-disabled element application-wide (a form control, say,
    where cursor: default would be wrong). */
-.week-nav-next[aria-disabled="true"], .year-nav-next[aria-disabled="true"] {
+.week-nav-chevron[aria-disabled="true"], .year-nav-next[aria-disabled="true"] {
   opacity: .5; cursor: default;
+}
+/* A disabled chevron is a span, not a link, so it keeps its resting look. */
+.week-nav-chevron[aria-disabled="true"]:hover,
+.week-nav-chevron[aria-disabled="true"]:active {
+  color: var(--control-fg); background: var(--control-fill);
+  border-color: color-mix(in srgb, var(--border) 45%, transparent);
 }
 .metric-unavailable { font-size: 1rem; color: var(--fg-muted); }
 .dashboard-total {
@@ -2524,7 +2546,8 @@ a { color: var(--accent-primary); text-underline-offset: 3px; }
     align-items: stretch; flex-direction: column;
   }
   .filter-bar .field, .filter-bar .date-range, .filter-bar .date-range label,
-  details.add-manual label, .trip-tool-panel label, .manual-trip-form label { width: 100%; }
+  details.add-manual label, .trip-tool-panel label, .manual-trip-form label,
+  .manual-trip-form .next-day-field { width: 100%; }
   /* 1.75rem is a 28px target, well under the 44px this app uses for every
      other control. A pointer can hit it; a fingertip cannot. Widen the
      control, push the input's text clear of it, and recentre the chevron

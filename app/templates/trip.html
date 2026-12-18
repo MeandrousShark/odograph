@@ -102,45 +102,58 @@
 
   <div class="trip-detail-fields">
     <div class="trip-detail-row">
-      <div class="trip-detail-field" data-autosave-field>
+      <div class="trip-detail-field trip-detail-category-field" data-autosave-field>
+        {# The fieldset's own legend still names the group; this visible copy
+           leaves room for the saved mark beside it. #}
+        <span class="trip-detail-field-head">
+          <span class="field-label" aria-hidden="true">Category</span>
+          <span class="saved-mark" data-saved-mark role="status" aria-live="polite"></span>
+        </span>
         {{ category_segmented(
           trip.category, 'trip-category-' ~ trip.id,
           hx_post='/trips/' ~ trip.id ~ '/tag', hx_swap='none'
         ) }}
-        <span class="saved-mark" data-saved-mark role="status" aria-live="polite"></span>
       </div>
       <div class="trip-detail-field" data-autosave-field>
-        <label for="trip-vehicle"><span class="field-label">Vehicle</span></label>
+        <span class="trip-detail-field-head">
+          <label for="trip-vehicle"><span class="field-label">Vehicle</span></label>
+          <span class="saved-mark" data-saved-mark role="status" aria-live="polite"></span>
+        </span>
         <!-- hx-swap="none": /trips/{id}/vehicle returns a standalone card,
              which this detail page does not need to insert. The <select>
              already reflects the chosen vehicle via native browser behavior, so
              there's nothing this page needs to re-render from the response body. -->
         {{ vehicle_select(trip, vehicles, select_id='trip-vehicle') }}
-        <span class="saved-mark" data-saved-mark role="status" aria-live="polite"></span>
       </div>
       <div class="trip-detail-field" data-autosave-field>
-        <label for="trip-exclusion"><span class="field-label">Exclusion</span></label>
+        <span class="trip-detail-field-head">
+          <label for="trip-exclusion"><span class="field-label">Exclusion</span></label>
+          <span class="saved-mark" data-saved-mark role="status" aria-live="polite"></span>
+        </span>
         <select id="trip-exclusion" name="exclusion" hx-post="/trips/{{ trip.id }}/exclusion" hx-swap="none">
           <option value="" {{ 'selected' if not trip.exclusion }}>Normal trip</option>
           {% for value, label in exclusion_labels.items() %}
           <option value="{{ value }}" {{ 'selected' if trip.exclusion == value }}>{{ label }}</option>
           {% endfor %}
         </select>
-        <span class="saved-mark" data-saved-mark role="status" aria-live="polite"></span>
       </div>
     </div>
     <div class="trip-detail-field" data-autosave-field>
-      <label for="trip-purpose"><span class="field-label">Purpose</span></label>
+      <span class="trip-detail-field-head">
+        <label for="trip-purpose"><span class="field-label">Purpose</span></label>
+        <span class="saved-mark" data-saved-mark role="status" aria-live="polite"></span>
+      </span>
       {{ purpose_field(
         recent_purposes | default([], true), trip.purpose, input_id='trip-purpose', input_class='notes',
         hx_post='/trips/' ~ trip.id ~ '/purpose', hx_swap='none'
       ) }}
-      <span class="saved-mark" data-saved-mark role="status" aria-live="polite"></span>
     </div>
     <div class="trip-detail-field" data-autosave-field>
-      <label for="trip-notes"><span class="field-label">Notes</span></label>
+      <span class="trip-detail-field-head">
+        <label for="trip-notes"><span class="field-label">Notes</span></label>
+        <span class="saved-mark" data-saved-mark role="status" aria-live="polite"></span>
+      </span>
       {{ notes_field(trip, input_id='trip-notes') }}
-      <span class="saved-mark" data-saved-mark role="status" aria-live="polite"></span>
     </div>
   </div>
 

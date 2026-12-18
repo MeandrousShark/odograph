@@ -94,7 +94,8 @@ def test_undoing_next_says_the_category_was_reset(monkeypatch):
     notice = response.context["undo_notice"]
     assert "category was reset" in notice
     assert "back in the review queue" not in notice
-    assert notice in response.body.decode()
+    # The page script reads this class to announce the notice.
+    assert f'<p class="status-message review-undo-notice">{notice}</p>' in response.body.decode()
 
 
 def test_undoing_skip_says_the_trip_returned_to_the_queue(monkeypatch):

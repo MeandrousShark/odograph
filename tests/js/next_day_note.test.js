@@ -127,6 +127,16 @@ test("an end at or before the start ends the next day", () => {
   assert.strictEqual(endsNextDay("", "08:00"), false);
   assert.strictEqual(endsNextDay("09:00", ""), false);
   assert.strictEqual(endsNextDay(null, undefined), false);
+  // Fractions count to the microsecond, as the server parses them.
+  assert.strictEqual(endsNextDay("09:00", "09:00:00.5"), false);
+  assert.strictEqual(endsNextDay("09:00:00.5", "09:00:00.25"), true);
+  assert.strictEqual(endsNextDay("09:00:00.500", "09:00:00.5"), true);
+  assert.strictEqual(endsNextDay("09:00:00.1234567", "09:00:00.1234561"), true);
+  assert.strictEqual(endsNextDay("09:00:00.123456", "09:00:00.123457"), false);
+  // Values the server refuses get no note.
+  assert.strictEqual(endsNextDay("9:00", "08:00"), false);
+  assert.strictEqual(endsNextDay("09:00", "24:00"), false);
+  assert.strictEqual(endsNextDay("09:60", "08:00"), false);
 });
 
 test("the edit card's note follows edits to either time and clearing", () => {

@@ -697,3 +697,20 @@ test("a card whose coordinates are not finite gets no map", () => {
   assert.strictEqual(browser.maps.length, 2);
   assert.strictEqual(browser.announcer.textContent, "2 remaining");
 });
+
+test("an undo notice is announced ahead of the card's count", () => {
+  const browser = makeBrowser();
+  browser.settle({
+    ".review-undo-notice": "Skip undone. The trip is back in the review queue.",
+    ".review-remaining": "\n  5 remaining\n",
+  });
+  assert.strictEqual(
+    browser.announcer.textContent,
+    "Skip undone. The trip is back in the review queue. 5 remaining",
+  );
+  assert.strictEqual(browser.announcer.writes, 1);
+
+  // The next card has no notice, so only its count is announced.
+  browser.settle({ ".review-remaining": "4 remaining" });
+  assert.strictEqual(browser.announcer.textContent, "4 remaining");
+});
