@@ -5,6 +5,7 @@ import asyncio
 import os
 
 import pytest
+from psycopg.conninfo import make_conninfo
 from psycopg_pool import AsyncConnectionPool
 
 from app.account_context import control_connection
@@ -91,11 +92,13 @@ def test_a_cancel_during_the_checkout_check_reaches_the_caller(monkeypatch):
 
 def test_replacement_connections_run_with_jit_off():
     async def scenario():
+        # An explicit startup option, which the session setting must override.
+        url = make_conninfo(TEST_DB, options="-c jit=on")
         owner = make_pool(TEST_DB)
         await owner.open(wait=True)
         try:
             await reset_db(owner)
-            async with application_role_pools(TEST_DB) as pools:
+            async with application_role_pools(url) as pools:
                 for pool in (pools.control, pools.runtime):
                     async with pool.connection() as conn:
                         cur = await conn.execute("SELECT pg_backend_pid(), current_setting('jit')")

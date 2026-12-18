@@ -22,6 +22,7 @@ from app.account_context import AccountPrincipal
 from app.capacity import AdmissionManager
 from app.preparation import PreparationOperation
 from app.preparation_resources import PreparationCleanupUnconfirmed
+from app.role_setup import RoleSetupError
 
 pytestmark = pytest.mark.unit
 
@@ -277,6 +278,39 @@ def test_report_account_work_parks_on_an_error_with_no_sqlstate(monkeypatch, par
     with pytest.raises(expected):
         asyncio.run(scenario())
     assert parks == ([REPORT] if parked else [])
+
+
+class _SetupConnection:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+@pytest.mark.parametrize("work", [
+    lambda: account_work.external_account_work(SimpleNamespace(conninfo="x"), 7),
+    lambda: account_work.report_account_work(SimpleNamespace(conninfo="x"), AccountPrincipal(7, True, 1)),
+], ids=["external", "report"])
+def test_a_lost_connection_while_setting_up_the_lease_does_not_park(monkeypatch, parks, work):
+    class Safe:
+        @classmethod
+        async def connect(cls, *args, **kwargs):
+            return _SetupConnection()
+
+    async def lost(conn):
+        raise OperationalError("lost")
+
+    monkeypatch.setattr(account_work, "_SafeConnection", Safe)
+    monkeypatch.setattr(account_work, "disable_session_jit", lost)
+
+    async def scenario():
+        async with work():
+            pytest.fail("the lease body must not run")
+
+    with pytest.raises(RoleSetupError, match="^database connection failed$"):
+        asyncio.run(scenario())
+    assert parks == []
 
 
 # ---- app/preparation.py ----

@@ -9,6 +9,7 @@ import httpx
 
 import pytest
 from psycopg import errors, sql
+from psycopg.conninfo import make_conninfo
 
 from app import application_roles
 from app.account_context import CONTROL_ROLE, RUNTIME_ROLE, AccountPool, AccountPrincipal, account_id
@@ -28,7 +29,7 @@ pytestmark = pytest.mark.skipif(not TEST_DB, reason="requires disposable PostGIS
 RLS_TABLES = OWNED_TABLES + PROTECTED_TABLES
 
 
-async def _scenario(callback, *, live_pools=False):
+async def _scenario(callback, *, live_pools=False, url=TEST_DB):
     owner = make_pool(TEST_DB)
     await owner.open(wait=True)
     try:
@@ -36,10 +37,10 @@ async def _scenario(callback, *, live_pools=False):
         # Fresh role state needs no replay of schema public.
         async with owner.connection() as conn:
             await conn.execute("DROP SCHEMA IF EXISTS odograph_service CASCADE")
-        state = await prepare_application_roles(TEST_DB)
+        state = await prepare_application_roles(url)
         # The live pools validate the contract on every new connection, about
         # a second per case; only the case about them pays for that.
-        role_pools = application_role_pools(TEST_DB) if live_pools else provisioned_role_pools(owner)
+        role_pools = application_role_pools(url) if live_pools else provisioned_role_pools(owner)
         async with role_pools as pools:
             await callback(owner, pools, state)
     finally:
@@ -389,12 +390,15 @@ async def _show_jit(conn):
 
 
 def test_restricted_sessions_run_with_jit_off():
+    # An explicit startup option makes the controls independent of the server default.
+    url = make_conninfo(TEST_DB, options="-c jit=on")
+
     async def check(owner, pools, state):
-        # Controls: a missed site would still report the server default.
-        async with owner.connection() as conn:
+        # Controls: a missed site would still report the startup option.
+        async with await _SafeConnection.connect(url) as conn:
             assert await _show_jit(conn) == "on"
         for role in (CONTROL_ROLE, RUNTIME_ROLE):
-            async with await _SafeConnection.connect(role_conninfo(TEST_DB, state, role)) as conn:
+            async with await _SafeConnection.connect(role_conninfo(url, state, role)) as conn:
                 assert await _show_jit(conn) == "on"
         for pool in (pools.control, pools.runtime):
             async with pool.connection() as conn:
@@ -408,4 +412,4 @@ def test_restricted_sessions_run_with_jit_off():
                 assert await _show_jit(conn) == "off"
             async with _lease_connection(pool) as conn:
                 assert await _show_jit(conn) == "off"
-    asyncio.run(_scenario(check, live_pools=True))
+    asyncio.run(_scenario(check, live_pools=True, url=url))

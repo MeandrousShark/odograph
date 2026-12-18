@@ -250,15 +250,18 @@ def test_managed_pools_run_with_jit_off():
     async def show(conn):
         return (await (await conn.execute('SHOW jit')).fetchone())[0]
 
+    # An explicit startup option makes the controls independent of the server default.
+    url=make_conninfo(TEST_DB,options='-c jit=on')
+
     async def scenario(admin):
         state,_=await state_and_verifiers(admin)
-        async with admin.connection() as conn:
+        async with await roles._SafeConnection.connect(url) as conn:
             assert await show(conn) == 'on'
-        # Controls: a raw restricted connection keeps the server default.
+        # Controls: a missed site would still report the startup option.
         for role in (CONTROL_ROLE,RUNTIME_ROLE):
-            async with await roles._SafeConnection.connect(roles.role_conninfo(TEST_DB,state,role)) as conn:
+            async with await roles._SafeConnection.connect(roles.role_conninfo(url,state,role)) as conn:
                 assert await show(conn) == 'on'
-        async with roles.managed_role_pools(TEST_DB) as pools:
+        async with roles.managed_role_pools(url) as pools:
             for pool in (pools.control,pools.runtime):
                 async with pool.connection() as conn:
                     cur=await conn.execute('SELECT pg_backend_pid()')
