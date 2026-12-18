@@ -3,7 +3,6 @@ from __future__ import annotations
 from app.page import render_page, render_template
 
 import logging
-import struct
 from datetime import date, datetime
 
 import httpx
@@ -38,22 +37,11 @@ _RADIUS_DETAIL = "Radius must be between 1 m and 5 km"
 _NAME_DETAIL = f"Name must be {PLACE_NAME_MAX_LENGTH} characters or fewer"
 
 
-def _as_real(value: float) -> float | None:
-    """`value` as the database's `real` column would hold it, or None when it
-    is too large for one. Lets a submitted radius be compared with the stored
-    one: the column keeps 24 bits, so the double the form text parses to is
-    rarely the value stored."""
-    try:
-        return struct.unpack("f", struct.pack("f", value))[0]
-    except OverflowError:
-        return None
-
-
-def _radius_unchanged(submitted: float, stored: float | None) -> bool:
-    # The driver reads a `real` as the double nearest its text ("0.1"), not
-    # as the 24-bit value, so both sides go through `real` precision.
-    wanted = _as_real(submitted)
-    return stored is not None and wanted is not None and wanted == _as_real(stored)
+def _radius_unchanged(submitted: float, stored_text: str | None) -> bool:
+    """Whether the submitted radius is the one the form was rendered with.
+    The settings row shows the stored radius as its shortest text that reads
+    back as the same `real`, so an unedited row posts exactly that text."""
+    return stored_text is not None and submitted == float(stored_text)
 
 
 def _check_radius(radius_m: float) -> None:
@@ -336,14 +324,14 @@ def register(router: APIRouter) -> None:
                 # over a limit but unchanged (saved before the limit, or
                 # imported) must still save when another field is edited.
                 cur = await conn.execute(
-                    "SELECT name, radius_m FROM places WHERE id = %s AND account_id = %s FOR UPDATE",
+                    "SELECT name, radius_m::text FROM places WHERE id = %s AND account_id = %s FOR UPDATE",
                     (place_id, account_id(conn)),
                 )
                 stored = await cur.fetchone()
-                stored_name, stored_radius = stored if stored else (None, None)
+                stored_name, stored_radius_text = stored if stored else (None, None)
                 if len(name) > PLACE_NAME_MAX_LENGTH and name != (stored_name or "").strip():
                     raise HTTPException(status_code=400, detail=_NAME_DETAIL)
-                if not _radius_unchanged(radius_m, stored_radius):
+                if not _radius_unchanged(radius_m, stored_radius_text):
                     _check_radius(radius_m)
                 try:
                     await conn.execute(

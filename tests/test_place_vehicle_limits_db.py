@@ -194,6 +194,19 @@ def test_legacy_radius_changed_to_another_out_of_range_value_is_refused():
     _scenario(run)
 
 
+@pytest.mark.parametrize("stored, wanted", [(5000.0, "5000.0001"), (1.0, "0.99999999")])
+def test_radius_just_past_a_limit_is_refused_even_when_it_rounds_to_the_stored_value(stored, wanted):
+    async def run(pool, client):
+        place_id = await _add_place(pool, "Depot", stored)
+
+        refused = await client.post(f"/places/{place_id}/update", data=_place_form(radius=wanted))
+        assert refused.status_code == 400
+        assert "Radius must be between 1 m and 5 km" in refused.json()["detail"]
+        assert (await _place(pool, place_id))[2] == stored
+
+    _scenario(run)
+
+
 def test_settings_row_shows_the_stored_radius_as_it_is():
     async def run(pool, client):
         place_id = await _add_place(pool, "Depot", 150.5)
