@@ -114,8 +114,9 @@ back. Portable exports and imports leave acknowledgements out.
 ### Add a manual trip
 
 **Add manual trip** is on the Dashboard and Trips. Times use your timezone,
-and an end time at or before the start time is an overnight trip. The route
-mode decides where the distance comes from:
+and an end time at or before the start time is an overnight trip; the form
+says when a trip ends the next day. The route mode decides where the distance
+comes from:
 
 - **No route:** enter the distance, and optional start and end location
   names. These are labels for this trip only, not Places.
@@ -155,7 +156,8 @@ vehicle or category. What the heatmap reveals is in the
 ## Settings
 
 **Places** name trip endpoints: a trip end within a place's radius (meters)
-is at that place. With a geocoder, address search fills the coordinates.
+is at that place. A radius is 1 m to 5 km, and place and vehicle names are
+up to 100 characters. With a geocoder, address search fills the coordinates.
 
 **Auto-tag rules** set Business or Personal from a trip's two ends. Each side
 matches a place kind (Home, Work, Other), a specific place, or any end, in

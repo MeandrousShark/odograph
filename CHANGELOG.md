@@ -9,10 +9,36 @@ reproduced here.
 
 ## [Unreleased]
 
+### Added
+
+- The desktop navigation shows the Review count, as the mobile navigation
+  does.
+- The manual trip form and the trip edit card say when a trip ends the
+  next day.
+- Trip detail fields show a brief Saved mark after they save.
+
+### Changed
+
+- Place and vehicle names are limited to 100 characters, and a place radius
+  to 1 m through 5 km. Existing longer names and radii outside that range
+  stay as they are and still save while unchanged; imports are not limited.
+- A place's radius shows on Settings as stored, instead of rounded to whole
+  meters, so saving the row no longer rewrites it.
+- Review's undo notice says what it took back: the category a Next set, or
+  the trip's return to the queue after a Skip.
+
 ### Fixed
 
 - Application database sessions now run with JIT compilation off, which
   avoids multi-second compile time on larger trip archives.
+- A Review card for a detected trip without coordinates, such as an
+  imported one, no longer stops the page's script, which left later cards
+  without a map.
+- The vehicle, purpose and notes fields on Review and trip detail, and the
+  exclusion field on trip detail, have accessible names.
+- A dashboard week near the start of year 1 or the end of year 9999 no
+  longer returns an error: a week outside 1900 through 9998 shows the
+  current week, and the week links stop at that range.
 
 ## [1.8.2] - 2026-12-15
 
