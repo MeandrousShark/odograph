@@ -18,6 +18,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
+from app.api_common import MAX_YEAR, MIN_YEAR
 from app.missing_trip import MissingTripBadge, missing_trip_badge
 from app.rates import CarriedRate, YearRate, carried_rate, deduction
 from app.trip_warnings import trip_warnings
@@ -104,6 +105,16 @@ class WeekNav:
     next_week_start: date
     is_current_week: bool
 
+    @property
+    def has_prev_week(self) -> bool:
+        """Whether the previous week's Monday is in the years the app accepts."""
+        return self.prev_week_start.year >= MIN_YEAR
+
+    @property
+    def has_next_week(self) -> bool:
+        """Whether the next week's Monday is in the years the app accepts."""
+        return self.next_week_start.year <= MAX_YEAR
+
 
 @dataclass(frozen=True)
 class WeekDashboard:
@@ -130,15 +141,19 @@ def parse_week_anchor(week_str: str, tz: ZoneInfo, now: datetime) -> date:
     as `parse_date_range` (app/ui/_common.py): a bookmarked or hand-edited
     `?week=` is never worth a 400, and there's no meaningful "invalid week"
     state for a dashboard to render, so absent/malformed/nonsense values
-    all fall back to today. The caller still normalizes whatever this
-    returns (including a valid-but-arbitrary weekday) through
-    `week_bounds`.
+    all fall back to today, as does a date outside the years the API
+    accepts (a week at either end of the calendar cannot compute its
+    neighbors). The caller still normalizes whatever this returns
+    (including a valid-but-arbitrary weekday) through `week_bounds`.
     """
     if week_str:
         try:
-            return date.fromisoformat(week_str)
+            anchor = date.fromisoformat(week_str)
         except ValueError:
             pass
+        else:
+            if MIN_YEAR <= anchor.year <= MAX_YEAR:
+                return anchor
     return now.astimezone(tz).date()
 
 
