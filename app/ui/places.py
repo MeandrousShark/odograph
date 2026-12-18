@@ -3,6 +3,7 @@ from __future__ import annotations
 from app.page import render_page, render_template
 
 import logging
+import struct
 from datetime import date, datetime
 
 import httpx
@@ -30,12 +31,43 @@ from app.ui._common import (
 
 log = logging.getLogger(__name__)
 
+PLACE_NAME_MAX_LENGTH = 100
+PLACE_RADIUS_MIN_M = 1.0
+PLACE_RADIUS_MAX_M = 5000.0
+_RADIUS_DETAIL = "Radius must be between 1 m and 5 km"
+_NAME_DETAIL = f"Name must be {PLACE_NAME_MAX_LENGTH} characters or fewer"
+
+
+def _as_real(value: float) -> float | None:
+    """`value` as the database's `real` column would hold it, or None when it
+    is too large for one. Lets a submitted radius be compared with the stored
+    one: the column keeps 24 bits, so the double the form text parses to is
+    rarely the value stored."""
+    try:
+        return struct.unpack("f", struct.pack("f", value))[0]
+    except OverflowError:
+        return None
+
+
+def _radius_unchanged(submitted: float, stored: float | None) -> bool:
+    # The driver reads a `real` as the double nearest its text ("0.1"), not
+    # as the 24-bit value, so both sides go through `real` precision.
+    wanted = _as_real(submitted)
+    return stored is not None and wanted is not None and wanted == _as_real(stored)
+
+
+def _check_radius(radius_m: float) -> None:
+    if not PLACE_RADIUS_MIN_M <= radius_m <= PLACE_RADIUS_MAX_M:
+        raise HTTPException(status_code=400, detail=_RADIUS_DETAIL)
+
 
 async def _fetch_places_rows(conn) -> list[dict]:
     cur = conn.cursor(row_factory=dict_row)
     await cur.execute(
         "SELECT id, name, kind::text AS kind, "
-        " ST_Y(geom::geometry) AS lat, ST_X(geom::geometry) AS lon, radius_m "
+        " ST_Y(geom::geometry) AS lat, ST_X(geom::geometry) AS lon, radius_m, "
+        # The shortest text that reads back as the same `real`, for the form.
+        " radius_m::text AS radius_text "
         "FROM places WHERE account_id = %s ORDER BY name", (account_id(conn),)
     )
     return await cur.fetchall()
@@ -237,11 +269,14 @@ def register(router: APIRouter) -> None:
             name = name.strip()
             if not name:
                 raise HTTPException(status_code=400, detail="Name required")
+            if len(name) > PLACE_NAME_MAX_LENGTH:
+                raise HTTPException(status_code=400, detail=_NAME_DETAIL)
             if kind not in PLACE_KINDS:
                 raise HTTPException(status_code=400, detail="Unknown kind")
             parsed_radius = parse_finite_number(radius_m)
-            if parsed_radius is None or parsed_radius <= 0:
-                raise HTTPException(status_code=400, detail="Radius must be positive")
+            if parsed_radius is None:
+                raise HTTPException(status_code=400, detail=_RADIUS_DETAIL)
+            _check_radius(parsed_radius)
             radius_m = parsed_radius
             # The geography cast below silently coerces an out-of-range
             # coordinate rather than rejecting it, so the range must be enforced
@@ -283,8 +318,8 @@ def register(router: APIRouter) -> None:
             if kind not in PLACE_KINDS:
                 raise HTTPException(status_code=400, detail="Unknown kind")
             parsed_radius = parse_finite_number(radius_m)
-            if parsed_radius is None or parsed_radius <= 0:
-                raise HTTPException(status_code=400, detail="Radius must be positive")
+            if parsed_radius is None:
+                raise HTTPException(status_code=400, detail=_RADIUS_DETAIL)
             radius_m = parsed_radius
             # The geography cast below silently coerces an out-of-range
             # coordinate rather than rejecting it, so the range must be enforced
@@ -297,6 +332,19 @@ def register(router: APIRouter) -> None:
             async with request.state.account_pool.connection() as conn:
                 # Detector lock precedes writes and the reprocess they trigger.
                 await lock_detector(conn)
+                # The form posts the whole row, so a name or radius that is
+                # over a limit but unchanged (saved before the limit, or
+                # imported) must still save when another field is edited.
+                cur = await conn.execute(
+                    "SELECT name, radius_m FROM places WHERE id = %s AND account_id = %s FOR UPDATE",
+                    (place_id, account_id(conn)),
+                )
+                stored = await cur.fetchone()
+                stored_name, stored_radius = stored if stored else (None, None)
+                if len(name) > PLACE_NAME_MAX_LENGTH and name != (stored_name or "").strip():
+                    raise HTTPException(status_code=400, detail=_NAME_DETAIL)
+                if not _radius_unchanged(radius_m, stored_radius):
+                    _check_radius(radius_m)
                 try:
                     await conn.execute(
                         "UPDATE places SET name = %s, kind = %s, "
