@@ -244,3 +244,34 @@ def test_preauthorized_account_requires_completed_initial_bootstrap():
                 (grant_id,),
             )).fetchone() == (None,)
     asyncio.run(run_scenario(scenario, seed=False))
+
+
+def test_managed_pools_run_with_jit_off():
+    async def show(conn):
+        return (await (await conn.execute('SHOW jit')).fetchone())[0]
+
+    async def scenario(admin):
+        state,_=await state_and_verifiers(admin)
+        async with admin.connection() as conn:
+            assert await show(conn) == 'on'
+        # Controls: a raw restricted connection keeps the server default.
+        for role in (CONTROL_ROLE,RUNTIME_ROLE):
+            async with await roles._SafeConnection.connect(roles.role_conninfo(TEST_DB,state,role)) as conn:
+                assert await show(conn) == 'on'
+        async with roles.managed_role_pools(TEST_DB) as pools:
+            for pool in (pools.control,pools.runtime):
+                async with pool.connection() as conn:
+                    cur=await conn.execute('SELECT pg_backend_pid()')
+                    pid=(await cur.fetchone())[0]
+                    assert await show(conn) == 'off'
+                    await conn.execute('SET jit = on')
+                    await conn.rollback()
+                    assert await show(conn) == 'off'
+                async with admin.connection() as conn:
+                    cur=await conn.execute('SELECT pg_terminate_backend(%s, 5000)',(pid,))
+                    assert (await cur.fetchone())[0] is True
+                async with pool.connection() as conn:
+                    cur=await conn.execute('SELECT pg_backend_pid()')
+                    assert (await cur.fetchone())[0] != pid
+                    assert await show(conn) == 'off'
+    asyncio.run(run_scenario(scenario))

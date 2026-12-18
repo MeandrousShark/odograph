@@ -75,6 +75,11 @@ class _SafeConnection(AsyncConnection):
             raise RoleSetupError("database connection failed") from None
 
 
+async def disable_session_jit(conn) -> None:
+    # JIT compilation of the trip archive query costs seconds and its own work is milliseconds.
+    await conn.execute("SET jit = off")
+
+
 def role_conninfo(database_url: str, state: ManagedRoleState, role: str) -> str:
     """Build a restricted connection internally; never print the result."""
     if role not in (CONTROL_ROLE, RUNTIME_ROLE):
@@ -328,11 +333,16 @@ async def managed_role_pools(database_url: str):
             conninfo=role_conninfo(database_url,state,role)
             async def validate(conn, expected_role=role):
                 await validate_role_connection(conn,state,expected_role)
+            async def configure(conn, validate=validate):
+                # The outer transaction commits the setting, leaving the connection idle.
+                async with conn.transaction():
+                    await disable_session_jit(conn)
+                    await validate(conn)
             # Surface bad credentials immediately, without background retry noise.
             async with await _SafeConnection.connect(conninfo) as conn:
                 await validate(conn)
             pool=AsyncConnectionPool(conninfo,connection_class=_SafeConnection,
-                min_size=1,max_size=6,open=False,configure=validate,check=validate,
+                min_size=1,max_size=6,open=False,configure=configure,check=validate,
                 timeout=5,name=f'p0-{role}')
             pools.append(pool)
             await pool.open(wait=True,timeout=5)

@@ -9,6 +9,11 @@ reproduced here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Application database sessions now run with JIT compilation off, which
+  avoids multi-second compile time on larger trip archives.
+
 ## [1.8.2] - 2026-12-15
 
 The database image is rebuilt with unchanged versions for Debian security

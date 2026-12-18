@@ -21,7 +21,7 @@ from app.account_context import CONTROL_ROLE, MIGRATE_ROLE, RUNTIME_ROLE, check_
 from app.db import ROLE_SETUP_ADVISORY_LOCK_KEY, SchemaTooNewError, check_schema_ceiling
 from app.role_setup import (
     ALL_ROLES, BOOTSTRAP_ROLE, ManagedRoleState, RolePools, RoleSetupError,
-    _SafeConnection, _identities, _policy_expression, role_conninfo,
+    _SafeConnection, _identities, disable_session_jit, _policy_expression, role_conninfo,
 )
 
 CONTRACT_VERSION = "ownership-activated-v1"
@@ -1319,13 +1319,18 @@ async def application_role_pools(database_url: str, *, storage_config=None):
                     _require(await cur.fetchone() == (expected_role, expected_role, state.database_name, None))
                     await check_runtime_privileges(conn)
                     await validate_application_contract(conn, state)
+            async def configure(conn, validate=validate):
+                # The outer transaction commits the setting, leaving the connection idle.
+                async with conn.transaction():
+                    await disable_session_jit(conn)
+                    await validate(conn)
             conninfo = role_conninfo(database_url, state, role)
             async with await _SafeConnection.connect(conninfo) as conn:
                 await validate(conn)
             max_size = CONTROL_POOL_MAX_SIZE if role == CONTROL_ROLE else RUNTIME_POOL_MAX_SIZE
             # The check replaces a connection the server closed while it was idle.
             pool = AsyncConnectionPool(conninfo, connection_class=_SafeConnection, min_size=1,
-                max_size=max_size, open=False, configure=validate,
+                max_size=max_size, open=False, configure=configure,
                 check=AsyncConnectionPool.check_connection, timeout=5, name=f"application-{role}")
             pools.append(pool)
             await pool.open(wait=True, timeout=5)

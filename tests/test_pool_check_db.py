@@ -87,3 +87,29 @@ def test_a_cancel_during_the_checkout_check_reaches_the_caller(monkeypatch):
             await owner.close()
 
     asyncio.run(scenario())
+
+
+def test_replacement_connections_run_with_jit_off():
+    async def scenario():
+        owner = make_pool(TEST_DB)
+        await owner.open(wait=True)
+        try:
+            await reset_db(owner)
+            async with application_role_pools(TEST_DB) as pools:
+                for pool in (pools.control, pools.runtime):
+                    async with pool.connection() as conn:
+                        cur = await conn.execute("SELECT pg_backend_pid(), current_setting('jit')")
+                        pid, jit = await cur.fetchone()
+                    assert jit == "off"
+                    async with owner.connection() as conn:
+                        cur = await conn.execute("SELECT pg_terminate_backend(%s, 5000)", (pid,))
+                        assert (await cur.fetchone())[0] is True
+                    async with pool.connection() as conn:
+                        cur = await conn.execute("SELECT pg_backend_pid(), current_setting('jit')")
+                        replacement, jit = await cur.fetchone()
+                    assert replacement != pid
+                    assert jit == "off"
+        finally:
+            await owner.close()
+
+    asyncio.run(scenario())

@@ -6,7 +6,7 @@ from psycopg import InterfaceError, OperationalError
 
 from app.account_context import AccountPrincipal
 from app.process_retention import retain_process
-from app.role_setup import _SafeConnection
+from app.role_setup import _SafeConnection, disable_session_jit
 
 log = logging.getLogger(__name__)
 
@@ -24,6 +24,7 @@ async def _lease_connection(pool):
         owner._lifetime.lease_connection = True
     try:
         async with await _SafeConnection.connect(pool.conninfo, connect_timeout=5, autocommit=True) as conn:
+            await disable_session_jit(conn)
             yield conn
     finally:
         if owner is not None:

@@ -11,15 +11,16 @@ import pytest
 from psycopg import errors, sql
 
 from app import application_roles
-from app.account_context import AccountPool, AccountPrincipal, account_id
+from app.account_context import CONTROL_ROLE, RUNTIME_ROLE, AccountPool, AccountPrincipal, account_id
 from app.accounts import create_admin
 from app.application_roles import (
     CONTROL_TABLES, OWNED_TABLES, PROTECTED_TABLES, REFERENCE_TABLES, TABLES, application_role_pools,
     prepare_application_roles, validate_application_contract,
 )
+from app.account_work import _lease_connection
 from app.capacity import AdmissionManager
 from app.db import make_pool
-from app.role_setup import RoleSetupError
+from app.role_setup import RoleSetupError, _SafeConnection, role_conninfo
 from conftest import provisioned_role_pools, reset_db
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
@@ -381,3 +382,30 @@ def test_startup_refuses_a_security_contract_version_mismatch():
                     await conn.execute(restore)
             await prepare_application_roles(TEST_DB)
     asyncio.run(_scenario(check))
+
+
+async def _show_jit(conn):
+    return (await (await conn.execute("SHOW jit")).fetchone())[0]
+
+
+def test_restricted_sessions_run_with_jit_off():
+    async def check(owner, pools, state):
+        # Controls: a missed site would still report the server default.
+        async with owner.connection() as conn:
+            assert await _show_jit(conn) == "on"
+        for role in (CONTROL_ROLE, RUNTIME_ROLE):
+            async with await _SafeConnection.connect(role_conninfo(TEST_DB, state, role)) as conn:
+                assert await _show_jit(conn) == "on"
+        for pool in (pools.control, pools.runtime):
+            async with pool.connection() as conn:
+                assert await _show_jit(conn) == "off"
+                # A rolled-back change does not undo the committed setting.
+                await conn.execute("SET jit = on")
+                assert await _show_jit(conn) == "on"
+                await conn.rollback()
+                assert await _show_jit(conn) == "off"
+            async with pool.connection() as conn:
+                assert await _show_jit(conn) == "off"
+            async with _lease_connection(pool) as conn:
+                assert await _show_jit(conn) == "off"
+    asyncio.run(_scenario(check, live_pools=True))
