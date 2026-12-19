@@ -9,6 +9,13 @@ reproduced here.
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-19
+
+From 1.8.2, upgrade with a plain `up -d` after a backup you have
+validated. The new limits on place and vehicle names and place radii
+apply when you change a value (see Changed); existing names and radii, and
+imports, are not changed.
+
 ### Added
 
 - The desktop navigation shows the Review count, as the mobile navigation
@@ -39,6 +46,31 @@ reproduced here.
 - A dashboard week near the start of year 1 or the end of year 9999 no
   longer returns an error: a week outside 1900 through 9998 shows the
   current week, and the week links stop at that range.
+
+### Migrations
+
+- This release adds no migration; the schema stays at 51. The database
+  image is unchanged from 1.8.2's.
+
+### Supported upgrade path
+
+- Every 1.x release upgrades directly. 1.8.2 upgrades with a plain
+  `up -d`. An earlier 1.x release also swaps its database image in place
+  through
+  [Database image security rebuilds](docs/upgrading.md#database-image-security-rebuilds),
+  as 1.8.2's notes describe, and reads the notes of each release in
+  between. A 0.x installation first upgrades to `v1.0.0`.
+- Prior-release artifact upgrade gate: release preflight ran the Docker
+  Compose upgrade drill from `v1.8.2` in standard mode, from `v1.8.0`,
+  `v1.7.0`, `v1.6.0`, `v1.5.1`, `v1.5.0`, `v1.4.2`, `v1.4.1`, `v1.4.0`,
+  `v1.3.1`, `v1.3.0`, `v1.2.0`, `v1.1.0` and `v1.0.0` in database image
+  swap mode, and the image-only drill from `v1.0.0`, before this release
+  was tagged.
+
+### Breaking changes
+
+- None. There is no migration and no configuration change. Place and
+  vehicle edits that exceed the new limits are refused (see Changed).
 
 ## [1.8.2] - 2026-12-15
 
