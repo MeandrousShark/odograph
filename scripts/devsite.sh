@@ -45,7 +45,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-DB_IMAGE="${DEVSITE_DB_IMAGE:-ghcr.io/meandrousshark/odograph-postgis@sha256:bafbda381cf056d87ca05b90f1d8f338f2a12aaef0f7409d49b35d07f0d32ea8}"
+DB_IMAGE="${DEVSITE_DB_IMAGE:-ghcr.io/meandrousshark/odograph-postgis@sha256:a2be5d7e1bdb96843fb70fde58301ab72845d7cf3e708887e5352c96e5d14c1d}"
 DB_NAME="mileage_devsite"
 DB_USER="mileage"
 DB_CONTAINER="odograph-devsite-db"
