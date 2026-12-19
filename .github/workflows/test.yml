@@ -87,7 +87,7 @@ jobs:
       ODOGRAPH_SHARD_DIGEST: ${{ needs.plan.outputs.digest }}
     services:
       postgres:
-        image: ghcr.io/meandrousshark/odograph-postgis@sha256:bafbda381cf056d87ca05b90f1d8f338f2a12aaef0f7409d49b35d07f0d32ea8
+        image: ghcr.io/meandrousshark/odograph-postgis@sha256:a2be5d7e1bdb96843fb70fde58301ab72845d7cf3e708887e5352c96e5d14c1d
         env:
           POSTGRES_DB: mileage
           POSTGRES_USER: mileage

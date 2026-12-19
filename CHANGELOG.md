@@ -11,10 +11,15 @@ reproduced here.
 
 ## [1.9.0] - 2026-12-19
 
-From 1.8.2, upgrade with a plain `up -d` after a backup you have
-validated. The new limits on place and vehicle names and place radii
-apply when you change a value (see Changed); existing names and radii, and
-imports, are not changed.
+The database image is rebuilt with unchanged versions for security fixes
+(see Security). After a backup you have validated, stop the database and
+swap the image in place as
+[Database image security rebuilds](docs/upgrading.md#database-image-security-rebuilds)
+describes, rather than running a plain `up -d`.
+
+The new limits on place and vehicle names and place radii apply when you
+change a value (see Changed); existing names and radii, and imports, are
+not changed.
 
 ### Added
 
@@ -47,30 +52,44 @@ imports, are not changed.
   longer returns an error: a week outside 1900 through 9998 shows the
   current week, and the week links stop at that range.
 
+### Security
+
+- Upgrade Debian's `login.defs` and `passwd` to `1:4.17.5-0+deb13u1` in the
+  application image for CVE-2026-150246, a local privilege escalation in
+  shadow-utils. The app container runs as a non-root user with
+  `no-new-privileges`; the base image and Python version are unchanged.
+- The PostGIS database image is rebuilt for Debian's shadow-utils fix for
+  the same CVE (`login` and `passwd` `1:4.13.1+dfsg1-0+deb12u1`), taking
+  Debian's package fixes only, and its gosu is built with Go 1.27.5 for
+  CVE-2026-97044, CVE-2026-97047 to CVE-2026-97050 and CVE-2026-97053 in
+  the Go standard library. PostgreSQL, PostGIS, GEOS and PROJ are
+  unchanged.
+
 ### Migrations
 
 - This release adds no migration; the schema stays at 51. The database
-  image is unchanged from 1.8.2's.
+  image is 1.8.2's rebuilt with unchanged versions.
 
 ### Supported upgrade path
 
-- Every 1.x release upgrades directly. 1.8.2 upgrades with a plain
-  `up -d`. An earlier 1.x release also swaps its database image in place
-  through
-  [Database image security rebuilds](docs/upgrading.md#database-image-security-rebuilds),
-  as 1.8.2's notes describe, and reads the notes of each release in
-  between. A 0.x installation first upgrades to `v1.0.0`.
+- Every 1.x release upgrades directly. Each one's database image has the
+  same versions as this release's, so each upgrades in place through
+  [Database image security rebuilds](docs/upgrading.md#database-image-security-rebuilds)
+  and reads the notes of each release in between. A 0.x installation first
+  upgrades to `v1.0.0`.
 - Prior-release artifact upgrade gate: release preflight ran the Docker
-  Compose upgrade drill from `v1.8.2` in standard mode, from `v1.8.0`,
-  `v1.7.0`, `v1.6.0`, `v1.5.1`, `v1.5.0`, `v1.4.2`, `v1.4.1`, `v1.4.0`,
-  `v1.3.1`, `v1.3.0`, `v1.2.0`, `v1.1.0` and `v1.0.0` in database image
-  swap mode, and the image-only drill from `v1.0.0`, before this release
-  was tagged.
+  Compose upgrade drill from `v1.8.2`, `v1.8.0`, `v1.7.0`, `v1.6.0`,
+  `v1.5.1`, `v1.5.0`, `v1.4.2`, `v1.4.1`, `v1.4.0`, `v1.3.1`, `v1.3.0`,
+  `v1.2.0`, `v1.1.0` and `v1.0.0` in database image swap mode, and the
+  image-only drill from `v1.0.0`, before this release was tagged.
 
 ### Breaking changes
 
-- None. There is no migration and no configuration change. Place and
-  vehicle edits that exceed the new limits are refused (see Changed).
+- None. There is no migration and no configuration change. The database
+  image was rebuilt with unchanged versions; stop the database and swap it
+  in place as the upgrading guide describes rather than running a plain
+  `up -d`. Place and vehicle edits that exceed the new limits are refused
+  (see Changed).
 
 ## [1.8.2] - 2026-12-15
 
