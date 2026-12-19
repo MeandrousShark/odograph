@@ -1,0 +1,7 @@
+{# Shown beside an end time at or before the start, which saves as ending
+   the next day. It sits outside the field's label so it never becomes part
+   of the field's name. static/next_day_note.js keeps it current while
+   editing; the server renders the first state with the parser's rule. #}
+{% macro next_day_note(start_time, end_time) -%}
+<span class="next-day-note" data-next-day-note role="status" aria-live="polite">{% if manual_trip_ends_next_day(start_time, end_time) %}ends the next day{% endif %}</span>
+{%- endmacro %}

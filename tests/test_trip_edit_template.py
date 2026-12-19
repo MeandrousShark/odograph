@@ -250,3 +250,50 @@ def test_edit_card_summary_escapes_place_names():
 
     assert "Bob&#39;s &lt;Garage&gt;" in identity
     assert "<Garage>" not in identity
+
+
+def _render_manual_times(start_time: str, end_time: str) -> str:
+    values = {
+        "category": "business", "exclusion": "", "purpose": "", "notes": "",
+        "vehicle_id": "", "date": "2026-07-14", "start_time": start_time,
+        "end_time": end_time, "distance": "8.4", "start_label": "", "end_label": "",
+    }
+    return make_templates(SimpleNamespace(display_tz=TZ, app_version="test")).env.get_template(
+        "_trip_edit_card.html"
+    ).render(
+        trip=_trip(source="manual", start_lat=None, start_lon=None, end_lat=None, end_lon=None),
+        values=values, errors={}, recent_purposes=[], vehicles=[],
+    )
+
+
+def _end_field(body: str) -> str:
+    return body.split('<div class="next-day-field">', 1)[1].split("</div>", 1)[0]
+
+
+def _next_day_note(body: str) -> str:
+    return _end_field(body).split('<span class="next-day-note"', 1)[1].split("</span>", 1)[0]
+
+
+def test_manual_edit_notes_an_end_at_or_before_the_start_beside_the_end_time():
+    for start_time, end_time in (
+        ("23:30", "01:00"), ("09:00", "09:00"), ("09:00:30", "09:00"),
+        ("09:00:00.5", "09:00:00.25"),
+    ):
+        note = _next_day_note(_render_manual_times(start_time, end_time))
+        assert ' data-next-day-note role="status" aria-live="polite">ends the next day' in note
+
+    for start_time, end_time in (
+        ("09:00", "09:30"), ("09:00", "09:00:01"), ("09:00", "09:00:00.5"),
+        ("", "09:00"), ("09:00", ""),
+    ):
+        note = _next_day_note(_render_manual_times(start_time, end_time))
+        assert note.endswith('aria-live="polite">')
+
+
+def test_next_day_note_stays_outside_the_end_time_label():
+    field = _end_field(_render_manual_times("23:30", "01:00"))
+    label = field.split('<label for="edit-end-time-42">', 1)[1].split("</label>", 1)[0]
+
+    assert label == "End time"
+    assert '<input type="time" id="edit-end-time-42" name="end_time" value="01:00"' in field
+    assert field.index("</label>") < field.index("data-next-day-note") < field.index('name="end_time"')

@@ -18,6 +18,7 @@ from app.rates import METERS_PER_MILE, YearRate, carried_rate
 from app.trip_queries import DISPLAY_DISTANCE_SQL
 from app.validation import NTFY_TOPIC_HINT, is_valid_ntfy_topic, parse_finite_number
 from app.vehicles import (
+    VEHICLE_NAME_MAX_LENGTH,
     create_vehicle,
     deactivate_vehicle,
     get_auto_assign_default_vehicle,
@@ -29,6 +30,8 @@ from app.vehicles import (
 
 from app.ui._common import _redirect_back
 from app.ui.places import _fetch_boundary_overrides_rows, _fetch_places_rows, _fetch_rules_rows
+
+_VEHICLE_NAME_DETAIL = f"Name must be {VEHICLE_NAME_MAX_LENGTH} characters or fewer"
 
 
 async def _fetch_rates_rows(conn) -> list[dict]:
@@ -332,6 +335,8 @@ def register(router: APIRouter) -> None:
             name = name.strip()
             if not name:
                 raise HTTPException(status_code=400, detail="Name required")
+            if len(name) > VEHICLE_NAME_MAX_LENGTH:
+                raise HTTPException(status_code=400, detail=_VEHICLE_NAME_DETAIL)
             async with request.state.account_pool.connection() as conn:
                 await create_vehicle(
                     conn, name, make.strip() or None, model.strip() or None,
@@ -353,6 +358,16 @@ def register(router: APIRouter) -> None:
             if not name:
                 raise HTTPException(status_code=400, detail="Name required")
             async with request.state.account_pool.connection() as conn:
+                # The row posts its whole name, so one over the limit but
+                # unchanged (saved before the limit, or imported) still saves.
+                if len(name) > VEHICLE_NAME_MAX_LENGTH:
+                    cur = await conn.execute(
+                        "SELECT name FROM vehicles WHERE id = %s AND account_id = %s FOR UPDATE",
+                        (vehicle_id, account_id(conn)),
+                    )
+                    stored = await cur.fetchone()
+                    if stored is None or name != stored[0].strip():
+                        raise HTTPException(status_code=400, detail=_VEHICLE_NAME_DETAIL)
                 await update_vehicle(
                     conn, vehicle_id, name, make.strip() or None,
                     model.strip() or None, plate.strip() or None,

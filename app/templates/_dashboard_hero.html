@@ -5,14 +5,21 @@
       <div class="dashboard-week-row">
         <h2 id="dashboard-hero-title" class="dashboard-heading"><a href="/" title="Go to current week">{{ format_week_range(dashboard.nav.week_start, dashboard.nav.week_end) }}</a></h2>
         <nav class="week-nav" aria-label="Week navigation">
+          {% if dashboard.nav.has_prev_week %}
           <a class="week-nav-link week-nav-chevron icon-button" href="/?week={{ dashboard.nav.prev_week_start.isoformat() }}"
              aria-label="Previous week" title="Previous week">{{ icon("caret-left") }}</a>
-          {% if dashboard.nav.is_current_week %}
+          {% else %}
+          <span class="week-nav-link week-nav-chevron icon-button" aria-disabled="true"
+                aria-label="Previous week unavailable" title="Previous week unavailable">{{ icon("caret-left") }}</span>
+          {% endif %}
+          {% if dashboard.nav.is_current_week or not dashboard.nav.has_next_week %}
           <span class="week-nav-link week-nav-chevron week-nav-next icon-button" aria-disabled="true"
                 aria-label="Next week unavailable" title="Next week unavailable">{{ icon("caret-right") }}</span>
           {% else %}
           <a class="week-nav-link week-nav-chevron week-nav-next icon-button" href="/?week={{ dashboard.nav.next_week_start.isoformat() }}"
              aria-label="Next week" title="Next week">{{ icon("caret-right") }}</a>
+          {% endif %}
+          {% if not dashboard.nav.is_current_week %}
           <a class="week-nav-link control control-secondary" href="/">Current week</a>
           {% endif %}
           {# The current week opens today's month; a past week opens its
