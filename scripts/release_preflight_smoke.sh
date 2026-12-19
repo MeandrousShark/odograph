@@ -13,7 +13,7 @@ VERSION="$2"
 REVISION="$3"
 EVIDENCE="$4"
 DB_PLATFORM="${5:-linux/$(docker version --format '{{.Server.Arch}}')}"
-DB_IMAGE="${POSTGIS_IMAGE:-ghcr.io/meandrousshark/odograph-postgis@sha256:bafbda381cf056d87ca05b90f1d8f338f2a12aaef0f7409d49b35d07f0d32ea8}"
+DB_IMAGE="${POSTGIS_IMAGE:-ghcr.io/meandrousshark/odograph-postgis@sha256:a2be5d7e1bdb96843fb70fde58301ab72845d7cf3e708887e5352c96e5d14c1d}"
 
 stamp="${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}-${RUNNER_ARCH:-unknown}-$$"
 stamp="$(printf '%s' "$stamp" | tr '[:upper:]' '[:lower:]')"

@@ -9,6 +9,12 @@ reproduced here.
 
 ## [Unreleased]
 
+The database image is rebuilt with unchanged versions for security fixes
+(see Security). After a backup you have validated, stop the database and
+swap the image in place as
+[Database image security rebuilds](docs/upgrading.md#database-image-security-rebuilds)
+describes, rather than running a plain `up -d`.
+
 ### Added
 
 - The desktop navigation shows the Review count, as the mobile navigation
@@ -46,6 +52,12 @@ reproduced here.
   application image for CVE-2026-150246, a local privilege escalation in
   shadow-utils. The app container runs as a non-root user with
   `no-new-privileges`; the base image and Python version are unchanged.
+- The PostGIS database image is rebuilt for Debian's shadow-utils fix for
+  the same CVE (`login` and `passwd` `1:4.13.1+dfsg1-0+deb12u1`), taking
+  Debian's package fixes only, and its gosu is built with Go 1.27.5 for
+  CVE-2026-97044, CVE-2026-97047 to CVE-2026-97050 and CVE-2026-97053 in
+  the Go standard library. PostgreSQL, PostGIS, GEOS and PROJ are
+  unchanged.
 
 ## [1.8.2] - 2026-12-15
 
