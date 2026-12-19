@@ -40,6 +40,13 @@ reproduced here.
   longer returns an error: a week outside 1900 through 9998 shows the
   current week, and the week links stop at that range.
 
+### Security
+
+- Upgrade Debian's `login.defs` and `passwd` to `1:4.17.5-0+deb13u1` in the
+  application image for CVE-2026-150246, a local privilege escalation in
+  shadow-utils. The app container runs as a non-root user with
+  `no-new-privileges`; the base image and Python version are unchanged.
+
 ## [1.8.2] - 2026-12-15
 
 The database image is rebuilt with unchanged versions for Debian security
