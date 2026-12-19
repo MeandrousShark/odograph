@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 ARG POSTGIS_BASE=docker.io/nickblah/postgis:16-bookworm-postgis-3.6.4@sha256:de90689b3a56831db2b4d520a65b8acee01581d14060749a17b50026c8e37d70
-ARG GOSU_BUILDER=docker.io/library/golang:1.27.3-bookworm@sha256:972b4110ba0f47539a975c31e52c64765e1ff19f2d74469ae4a595c6676e80a5
+ARG GOSU_BUILDER=docker.io/library/golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e
 ARG GOSU_REPOSITORY=https://github.com/tianon/gosu.git
 ARG GOSU_COMMIT=6456aaa0f3c854d199d0f037f068eb97515b7513
 

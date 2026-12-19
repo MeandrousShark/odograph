@@ -55,8 +55,8 @@ def test_dockerfile_pins_base_toolchain_and_verifies_gosu_source():
         "sha256:de90689b3a56831db2b4d520a65b8acee01581d14060749a17b50026c8e37d70"
     ) in source
     assert (
-        "docker.io/library/golang:1.27.3-bookworm@"
-        "sha256:972b4110ba0f47539a975c31e52c64765e1ff19f2d74469ae4a595c6676e80a5"
+        "docker.io/library/golang:1.27.5-bookworm@"
+        "sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e"
     ) in source
     assert "GOSU_COMMIT=6456aaa0f3c854d199d0f037f068eb97515b7513" in source
     assert "git fetch --depth 1 origin \"$GOSU_COMMIT\"" in source
