@@ -9,6 +9,8 @@ reproduced here.
 
 ## [Unreleased]
 
+## [1.9.1] - 2026-12-23
+
 This release corrects the built-in 2026 mileage rate. The IRS raised the
 business rate from 72.5 to 76 cents per mile on July 1, 2026, and Odograph used
 72.5 cents for the whole year.
@@ -25,7 +27,8 @@ business rate from 72.5 to 76 cents per mile on July 1, 2026, and Odograph used
   **Settings**, which now links to the IRS page. Until then a year uses the
   latest earlier rate and says so.
 
-Going back to an earlier release needs the backup taken before the upgrade.
+Take a backup you have validated before upgrading. Going back to an earlier
+release needs that backup, and loses anything recorded after it.
 
 ### Changed
 
@@ -36,6 +39,33 @@ Going back to an earlier release needs the backup taken before the upgrade.
 
 - The built-in 2026 rate includes the July 1 change, for new accounts and for
   accounts still on the original rate.
+
+### Migrations
+
+- `052_correct_2026_mileage_rate.sql` (`rewrite`) moves the schema from 51 to
+  52. It changes at most one mileage rate row per account and the built-in 2026
+  rate, so the first startup is not noticeably longer. The database image is
+  1.9.0's, unchanged.
+
+### Supported upgrade path
+
+- Every 1.x release upgrades directly. From 1.9.0, a plain `up -d` is enough,
+  since the database image is unchanged. Earlier 1.x releases swap the database
+  image in place through
+  [Database image security rebuilds](docs/upgrading.md#database-image-security-rebuilds),
+  and read the notes of each release in between. A 0.x installation first
+  upgrades to `v1.0.0`.
+- Prior-release artifact upgrade gate: release preflight ran the Docker
+  Compose upgrade drill from `v1.9.0` in standard mode, from `v1.8.2`,
+  `v1.8.0`, `v1.7.0`, `v1.6.0`, `v1.5.1`, `v1.5.0`, `v1.4.2`, `v1.4.1`,
+  `v1.4.0`, `v1.3.1`, `v1.3.0`, `v1.2.0`, `v1.1.0` and `v1.0.0` in database
+  image swap mode, and the image-only drill from `v1.0.0`, before this release
+  was tagged.
+
+### Breaking changes
+
+- None. There is no configuration change. Migration 052 changes saved 2026
+  rates that are still a flat 0.7250, as described above.
 
 ## [1.9.0] - 2026-12-19
 
