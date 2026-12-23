@@ -312,3 +312,14 @@ def test_base_dialog_handler_opens_and_cancels_generic_dialogs():
     css = (ROOT / "static/style.css").read_text()
     assert ".danger {" not in css
     assert ".settings-table-actions .app-dialog { text-align: left; }" in css
+
+
+def test_mileage_rates_link_to_the_irs_and_leave_updates_to_the_user():
+    section = re.search(
+        r'<section class="[^"]*settings-rates".*?</section>', _render(), re.DOTALL).group(0)
+    text = " ".join(re.sub(r"<[^>]+>", "", section).split())
+    assert 'href="https://www.irs.gov/tax-professionals/standard-mileage-rates"' in section
+    assert (
+        "Odograph does not update rates: check them against the IRS standard mileage rates "
+        "each year, including for a mid-year change."
+    ) in text
