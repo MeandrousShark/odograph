@@ -33,7 +33,7 @@ from app.db import MIGRATIONS_DIR, make_pool, run_migrations
 from app.role_setup import RoleSetupError
 from app.account_context import CONTROL_ROLE, RUNTIME_ROLE
 from app.role_setup import BOOTSTRAP_ROLE
-from conftest import drop_and_recreate_schema
+from conftest import LATEST_SCHEMA_VERSION, drop_and_recreate_schema
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
 pytestmark = [pytest.mark.skipif(not TEST_DB, reason="requires disposable PostGIS"),
@@ -554,7 +554,7 @@ def test_warning_ack_upgrade_keeps_contract_without_reprovisioning(monkeypatch, 
             await prepare_application_roles(TEST_DB)
             async with pool.connection() as conn:
                 assert await (await conn.execute(
-                    "SELECT MAX(version) FROM schema_migrations")).fetchone() == (51,)
+                    "SELECT MAX(version) FROM schema_migrations")).fetchone() == (LATEST_SCHEMA_VERSION,)
                 # Later migrations add nullable trip columns; every earlier value is unchanged.
                 assert json.loads((await (await conn.execute(
                     "SELECT row_to_json(t)::text FROM trips t WHERE id=%s", (trip_id,))).fetchone())[0]) == {
@@ -745,7 +745,7 @@ def test_api_grant_list_upgrade_keeps_contract_without_reprovisioning(monkeypatc
                         await conn.execute("SELECT * FROM public.api_grant_list(42)")
             async with pool.connection() as conn:
                 assert await (await conn.execute(
-                    "SELECT MAX(version) FROM schema_migrations")).fetchone() == (51,)
+                    "SELECT MAX(version) FROM schema_migrations")).fetchone() == (LATEST_SCHEMA_VERSION,)
                 assert await (await conn.execute("SELECT public.storage_usage_consistent()")).fetchone() == (True,)
         finally:
             monkeypatch.setattr(db_module, "MIGRATIONS_DIR", MIGRATIONS_DIR)

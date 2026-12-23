@@ -9,6 +9,34 @@ reproduced here.
 
 ## [Unreleased]
 
+This release corrects the built-in 2026 mileage rate. The IRS raised the
+business rate from 72.5 to 76 cents per mile on July 1, 2026, and Odograph used
+72.5 cents for the whole year.
+
+- Migration 052 (`rewrite`) adds the July change to every account whose 2026
+  rate is still a flat 0.7250. It goes by the value, so it also changes a flat
+  0.7250 saved on purpose. To go back, clear **split from** for 2026 in
+  **Settings > Mileage rates** and save. Any other 2026 rate is kept.
+- Deductions for July to December 2026 can go up. Export 2026 workbooks again,
+  and recheck figures copied from earlier exports or emails.
+- Importing a data export that holds a flat 2026 rate brings that rate back.
+  Check the 2026 rate after importing one made before this release.
+- Odograph will not ship rates for later years. Add each year's rate in
+  **Settings**, which now links to the IRS page. Until then a year uses the
+  latest earlier rate and says so.
+
+Going back to an earlier release needs the backup taken before the upgrade.
+
+### Changed
+
+- Settings links to the IRS standard mileage rates and says that Odograph does
+  not update rates.
+
+### Fixed
+
+- The built-in 2026 rate includes the July 1 change, for new accounts and for
+  accounts still on the original rate.
+
 ## [1.9.0] - 2026-12-19
 
 The database image is rebuilt with unchanged versions for security fixes

@@ -29,7 +29,7 @@ async def _bad_override_scenario(monkeypatch, bad_value):
         pool = await reset_account_db(raw_pool)
         async with pool.connection() as conn:
             rates = await load_rates(conn)
-        # 2026 is seeded at 0.7250 by migrations/002_mileage_rates.sql; the
+        # 2026 is seeded at 0.7250, then 0.7600 from July; the
         # bad override must not overwrite it.
         assert rates[2026].rate_per_mi == pytest.approx(0.7250)
     finally:
@@ -49,6 +49,6 @@ async def _valid_override_scenario(monkeypatch):
         async with pool.connection() as conn:
             rates = await load_rates(conn)
         assert rates[2026].rate_per_mi == pytest.approx(0.7250)
-        assert rates[2026].rate_h2_per_mi is None
+        assert rates[2026].rate_h2_per_mi == pytest.approx(0.7600)
     finally:
         await raw_pool.close()

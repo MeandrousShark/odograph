@@ -253,7 +253,12 @@ The Trips **Export** menu writes the same trip columns as CSV or XLSX.
 ### US deduction limits
 
 Deduction figures use the IRS standard mileage rates saved in **Settings**.
-They are estimates for US filers, not tax advice. A year with no saved rate
+They are estimates for US filers, not tax advice. A new account starts with
+the 2025 and 2026 rates. Odograph does not update rates after that: add each new
+year yourself, and check the
+[IRS standard mileage rates](https://www.irs.gov/tax-professionals/standard-mileage-rates)
+for mid-year changes. Importing a data export replaces your
+rates with the ones in it, so check them afterwards. A year with no saved rate
 is priced with the most recent earlier year's rate (its later rate, if that
 year changed mid-year). The dashboard, Trips, Stats, Settings, the report and
 workbook, and the monthly summary and filing reminder emails name the year

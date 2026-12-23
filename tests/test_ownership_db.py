@@ -71,7 +71,7 @@ async def _fresh_bootstrap():
         assert await _fetch(pool, "SELECT account_id,name,is_default FROM vehicles") == [(owner, "My Car", True)]
         assert await _fetch(pool, "SELECT account_id,display_tz,email_to,email_monthly_summary,ntfy_topic,auto_assign_default_vehicle FROM account_settings") == [(owner, "Europe/London", "", False, "", False)]
         assert await _fetch(pool, "SELECT count(*) FROM tag_rules WHERE account_id=%s", (owner,)) == [(2,)]
-        assert await _fetch(pool, "SELECT count(*) FROM mileage_rates WHERE account_id=%s", (owner,)) == [(2,)]
+        assert await _fetch(pool, "SELECT year,rate_per_mi,rate_h2_per_mi,h2_start_month FROM mileage_rates WHERE account_id=%s ORDER BY year", (owner,)) == [(2025, Decimal("0.7000"), None, None), (2026, Decimal("0.7250"), Decimal("0.7600"), 7)]
         with pytest.raises(errors.UniqueViolation):
             async with pool.connection() as conn:
                 await create_admin(conn, "second@example.test", "hash")
@@ -170,7 +170,7 @@ async def _migrated_account(monkeypatch):
         assert await _fetch(pool, "SELECT account_id,label FROM tracking_devices ORDER BY label") == [(42,"phone"),(42,"raw-only")]
         assert await _fetch(pool, "SELECT count(*) FROM detector_state WHERE account_id=42 AND last_run_at='2025-01-01Z' AND detector_version=2") == [(2,)]
         assert await _fetch(pool, "SELECT account_id,tracking_device_id IS NULL FROM raw_messages ORDER BY id") == [(42,False),(42,True)]
-        assert await _fetch(pool, "SELECT rate_per_mi FROM mileage_rates WHERE account_id=42 AND year=2026") == [(Decimal("0.725123"),)]
+        assert await _fetch(pool, "SELECT rate_per_mi,rate_h2_per_mi,h2_start_month FROM mileage_rates WHERE account_id=42 AND year=2026") == [(Decimal("0.725123"), None, None)]
         assert await _fetch(pool, "SELECT account_id,auto_assign_default_vehicle,display_tz,email_to,ntfy_topic FROM account_settings") == [(42,True,"America/New_York","legacy@example.test","old-topic")]
         credential = (await _fetch(pool, "SELECT public_id,basic_username,secret_hash,account_id,kind FROM ingest_credentials"))[0]
         assert credential[0] != credential[1]
@@ -189,6 +189,25 @@ async def _migrated_account(monkeypatch):
 
 def test_non_one_owner_history_checkpoint_preferences_and_adapter_import_once(monkeypatch):
     asyncio.run(_migrated_account(monkeypatch))
+
+
+@pytest.mark.parametrize("override", [None, "0.7250"], ids=["seed", "environment"])
+def test_schema_25_upgrade_corrects_a_flat_2026_rate(monkeypatch, override):
+    if override is not None:
+        monkeypatch.setenv("MILEAGE_RATE_2026", override)
+
+    async def run():
+        async with _legacy_database() as pool:
+            async with pool.connection() as conn:
+                await conn.execute(
+                    "INSERT INTO accounts(id,email,password_hash) VALUES(42,'legacy@example.test','hash')")
+            await run_migrations(pool, _legacy_config())
+            assert await _fetch(
+                pool, "SELECT year,rate_per_mi,rate_h2_per_mi,h2_start_month FROM mileage_rates "
+                "WHERE account_id=42 ORDER BY year",
+            ) == [(2025, Decimal("0.7000"), None, None), (2026, Decimal("0.7250"), Decimal("0.7600"), 7)]
+
+    asyncio.run(run())
 
 
 async def _bootstrap_rollback():

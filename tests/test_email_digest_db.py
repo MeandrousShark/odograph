@@ -313,6 +313,31 @@ def test_monthly_summary_and_filing_reminder_note_a_carried_rate():
     asyncio.run(_with_pool(_carried_rate_digest_scenario))
 
 
+async def _seeded_rate_digest_scenario(pool):
+    calls: list[EmailMessage] = []
+    async with pool.connection() as conn:
+        truck_id = await _create_vehicle(conn, "Truck")
+        for month in (6, 7):
+            await _insert_trip(
+                conn, datetime(2026, month, 15, 18, tzinfo=TZ), "business", 100 * 1609.344, truck_id,
+            )
+        await _insert_trip(
+            conn, datetime(2027, 6, 15, 18, tzinfo=TZ), "business", 100 * 1609.344, truck_id,
+        )
+    worker = _worker(pool, _mailer(calls), filing=True)
+    await worker.run_once(FILING_NOW)
+    await worker.run_once(FILING_NOW.replace(year=FILING_NOW.year + 1))
+
+    settled, carried = (message.get_content() for message in calls)
+    assert "Deduction: $148.50" in settled and "mileage rate is saved" not in settled
+    assert "Deduction: $76.00" in carried
+    assert "2027 figures use the 2026 rate of $0.7600/mi until you add one." in carried
+
+
+def test_filing_reminder_uses_the_seeded_july_change_and_carries_it_into_2027():
+    asyncio.run(_with_pool(_seeded_rate_digest_scenario))
+
+
 async def _own_rate_digest_scenario(pool):
     calls: list[EmailMessage] = []
     async with pool.connection() as conn:
