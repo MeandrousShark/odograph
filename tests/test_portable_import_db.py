@@ -15,6 +15,7 @@ import json
 import os
 import re
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from types import SimpleNamespace
 
 import httpx
@@ -623,6 +624,46 @@ def test_bogus_trip_exclusion_value_rejected_with_clear_issue():
 
         async with pool.connection() as conn:
             assert (await (await conn.execute("SELECT count(*) FROM trips")).fetchone())[0] == 0
+
+    _scenario(run)
+
+
+def _v1_9_0_bundle_with_a_flat_2026_rate() -> dict:
+    return {**_minimal_bundle(51), "mileage_rates": [
+        {"year": 2026, "rate_per_mi": 0.725, "rate_h2_per_mi": None, "h2_start_month": None},
+    ]}
+
+
+async def _stored_rates(pool) -> list[tuple]:
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            "SELECT year, rate_per_mi, rate_h2_per_mi, h2_start_month FROM mileage_rates ORDER BY year")
+        return await cur.fetchall()
+
+
+def test_a_flat_2026_rate_in_an_older_bundle_is_imported_as_written():
+    async def run(pool):
+        assert (2026, Decimal("0.7250"), Decimal("0.7600"), 7) in await _stored_rates(pool)
+        transport = httpx.ASGITransport(app=_bare_app(pool))
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            response = await _import(client, await _csrf(client), _v1_9_0_bundle_with_a_flat_2026_rate())
+        assert response.status_code == 200, response.text
+        assert await _stored_rates(pool) == [(2026, Decimal("0.725"), None, None)]
+
+    _scenario(run)
+
+
+def test_an_edited_2026_rate_still_refuses_an_import():
+    async def run(pool):
+        async with pool.connection() as conn:
+            await conn.execute("UPDATE mileage_rates SET rate_h2_per_mi = 0.7700 WHERE year = 2026")
+        before = await _stored_rates(pool)
+        transport = httpx.ASGITransport(app=_bare_app(pool))
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            response = await _import(client, await _csrf(client), _v1_9_0_bundle_with_a_flat_2026_rate())
+        assert response.status_code == 409
+        assert "mileage_rates" in response.json()["conflicts"]
+        assert await _stored_rates(pool) == before
 
     _scenario(run)
 

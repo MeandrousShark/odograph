@@ -92,7 +92,7 @@ async def _range_page_scenario():
         assert response.status_code == 200
         body = response.body.decode()
         assert "2026 Q2" in body
-        # 50 mi total business (20 + 30) at 2026's seeded $0.7250/mi rate.
+        # 50 mi total business (20 + 30) at 2026's seeded January to June rate, $0.7250/mi.
         assert "50.0 mi" in body
         assert "$36.25" in body
 
@@ -124,6 +124,42 @@ async def _range_page_scenario():
 
 def test_range_report_page_200_matches_pure_fold_totals():
     asyncio.run(_range_page_scenario())
+
+
+async def _seeded_july_change_scenario(tz_name, june, july):
+    raw_pool = make_pool(TEST_DB)
+    await raw_pool.open(wait=True)
+    try:
+        pool = await reset_account_db(raw_pool)
+        async with pool.connection() as conn:
+            await conn.execute("UPDATE account_settings SET display_tz = %s", (tz_name,))
+            truck_id = await _create_vehicle(conn, "Truck")
+            await _insert_trip(conn, truck_id, june, 100 * 1609.344)
+            await _insert_trip(conn, truck_id, july, 200 * 1609.344)
+        config = _request(pool).state.config
+        config.display_tz = ZoneInfo(tz_name)
+        for path, deduction in (
+            ("/report/range?from=2026-04-01&to=2026-06-30", "$72.50"),
+            ("/report/range?from=2026-07-01&to=2026-09-30", "$152.00"),
+            ("/report/2026", "$224.50"),
+        ):
+            response = await report_response(pool, path, config)
+            assert response.status_code == 200
+            assert deduction in response.body.decode(), path
+    finally:
+        await raw_pool.close()
+
+
+@pytest.mark.parametrize("tz_name, june, july", [
+    # Local June 30 is already July 1 in UTC.
+    ("America/Los_Angeles", datetime(2026, 7, 1, 5, tzinfo=timezone.utc),
+     datetime(2026, 7, 1, 8, tzinfo=timezone.utc)),
+    # Local July 1 is still June 30 in UTC.
+    ("Asia/Tokyo", datetime(2026, 6, 30, 12, tzinfo=timezone.utc),
+     datetime(2026, 6, 30, 16, tzinfo=timezone.utc)),
+], ids=["behind-utc", "ahead-of-utc"])
+def test_seeded_2026_rate_changes_on_july_1_local_time(tz_name, june, july):
+    asyncio.run(_seeded_july_change_scenario(tz_name, june, july))
 
 
 async def _range_page_invalid_params_scenario():

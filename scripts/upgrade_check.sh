@@ -763,6 +763,51 @@ assert_data_manifests_equal() {
     assert_manifests_equal "$a_data" "$b_data" "$desc"
 }
 
+# Migration 052 gives a flat 0.7250 rate for 2026 its July change. Writes the
+# two manifests to compare after an upgrade: when it crosses 052, each such base
+# row becomes the expected corrected row, without updated_at on either side. A
+# row the candidate did not correct, and every other row, still has to match.
+expect_2026_rate_correction() {
+    local base="$1" candidate="$2" version="$3" base_out="$4" candidate_out="$5"
+    if [ "$BASE_SCHEMA_VERSION" -ge 52 ] || [ "$version" -lt 52 ]; then
+        cp "$base" "$base_out"
+        cp "$candidate" "$candidate_out"
+        return 0
+    fi
+    python3 - "$base" "$candidate" "$base_out" "$candidate_out" <<'PYEOF'
+import json
+import sys
+from decimal import Decimal
+
+def rate_rows(lines):
+    section = None
+    for index, line in enumerate(lines):
+        if line.startswith("== ") and line.endswith(" =="):
+            section = line[3:-3]
+        elif section == "exact_mileage_rates" and line.strip():
+            yield index, json.loads(line, parse_float=Decimal)
+
+base_path, candidate_path, base_out, candidate_out = sys.argv[1:]
+with open(base_path) as manifest:
+    base = manifest.read().splitlines()
+with open(candidate_path) as manifest:
+    candidate = manifest.read().splitlines()
+# Rows pair by position; an added or lost row is left for the comparison.
+for (i, old), (j, new) in zip(list(rate_rows(base)), list(rate_rows(candidate))):
+    if (old["year"] != 2026 or old["rate_per_mi"] != Decimal("0.7250")
+            or old["rate_h2_per_mi"] is not None):
+        continue
+    old.update(rate_h2_per_mi=Decimal("0.7600"), h2_start_month=7)
+    for lines, index, row in ((base, i, old), (candidate, j, new)):
+        row.pop("updated_at")
+        # repr keeps each value's type and exact digits.
+        lines[index] = repr(sorted(row.items()))
+for path, lines in ((base_out, base), (candidate_out, candidate)):
+    with open(path, "w") as manifest:
+        manifest.write("\n".join(lines) + "\n")
+PYEOF
+}
+
 # A DETECTOR_VERSION change makes the candidate reprocess every device. That
 # stamps each detected trip with the new detector_version and updated_at, and
 # recreates every stay with a new id. Only those fields are removed, from both
@@ -1550,12 +1595,18 @@ step7_upgrade() {
 
     if [ "$BASE_DETECTOR_VERSION" = "$CANDIDATE_DETECTOR_VERSION" ]; then
         capture_manifest "$CAND_DIR" "$SCRATCH/manifest-after-upgrade.txt"
-        assert_data_manifests_equal "$SCRATCH/manifest-after-ingest.txt" "$SCRATCH/manifest-after-upgrade.txt" \
+        expect_2026_rate_correction "$SCRATCH/manifest-after-ingest.txt" "$SCRATCH/manifest-after-upgrade.txt" "$v" \
+            "$SCRATCH/manifest-expected.txt" "$SCRATCH/manifest-upgraded.txt" \
+            || step_fail "step 7a: could not derive the expected 2026 rate"
+        assert_data_manifests_equal "$SCRATCH/manifest-expected.txt" "$SCRATCH/manifest-upgraded.txt" \
             "step 7a: candidate healthy, schema_version=$v matches migration count, data unchanged"
     else
         verify_detector_reprocess "$v"
         capture_manifest "$CAND_DIR" "$SCRATCH/manifest-after-upgrade.txt"
-        assert_reprocessed_data_manifests_equal "$SCRATCH/manifest-after-ingest.txt" "$SCRATCH/manifest-after-upgrade.txt" \
+        expect_2026_rate_correction "$SCRATCH/manifest-after-ingest.txt" "$SCRATCH/manifest-after-upgrade.txt" "$v" \
+            "$SCRATCH/manifest-expected.txt" "$SCRATCH/manifest-upgraded.txt" \
+            || step_fail "step 7a: could not derive the expected 2026 rate"
+        assert_reprocessed_data_manifests_equal "$SCRATCH/manifest-expected.txt" "$SCRATCH/manifest-upgraded.txt" \
             "step 7a: candidate healthy, schema_version=$v matches migration count, data unchanged apart from the reprocess-owned fields (detected trip detector_version and updated_at, stay ids)"
     fi
     verify_defaulted_additions "$CAND_DIR" "$v"

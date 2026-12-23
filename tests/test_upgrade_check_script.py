@@ -2161,6 +2161,126 @@ def test_step2_overlap_margin_timeout_fails_before_the_restart(tmp_path):
     assert "AS detector_settled" not in log.read_text()
 
 
+def _rate_row(year=2026, rate="0.7250", h2="null", month="null", updated="2026-02-01") -> str:
+    return (
+        f'{{"year": {year}, "updated_at": "{updated}T00:00:00+00:00", "rate_per_mi": {rate},'
+        f' "h2_start_month": {month}, "rate_h2_per_mi": {h2}}}'
+    )
+
+
+_RATE_2025 = _rate_row(2025, "0.7000")
+_CORRECTED = _rate_row(h2="0.7600", month="7", updated="2026-12-30")
+
+
+def _compare_rate_rows(
+    tmp_path, base_rows, candidate_rows, *, comparison="assert_data_manifests_equal",
+    base_schema=51, version=52,
+):
+    base, candidate = tmp_path / "base.txt", tmp_path / "candidate.txt"
+    for path, schema, rows in ((base, base_schema, base_rows), (candidate, version, candidate_rows)):
+        path.write_text("\n".join([
+            "== schema_version ==", str(schema), "== exact_trips ==", _MANUAL_TRIP,
+            "== exact_mileage_rates ==", *rows,
+        ]) + "\n")
+    originals = base.read_text(), candidate.read_text()
+    script = _bash_with_functions(
+        tmp_path, "rates.sh",
+        (
+            "step_pass", "step_fail", "assert_manifests_equal", "strip_schema_version_section",
+            "assert_data_manifests_equal", "strip_reprocess_fields",
+            "assert_reprocessed_data_manifests_equal", "expect_2026_rate_correction",
+        ),
+        'SCRATCH="$1"\nBASE_SCHEMA_VERSION="$2"\n'
+        'expect_2026_rate_correction "$SCRATCH/base.txt" "$SCRATCH/candidate.txt" "$3"'
+        ' "$SCRATCH/expected.txt" "$SCRATCH/upgraded.txt"\n'
+        '"$4" "$SCRATCH/expected.txt" "$SCRATCH/upgraded.txt" rates',
+    )
+    result = subprocess.run(
+        [str(script), str(tmp_path), str(base_schema), str(version), comparison],
+        capture_output=True, text=True, timeout=20,
+    )
+    assert (base.read_text(), candidate.read_text()) == originals
+    return result
+
+
+_EDITED = _rate_row(h2="0.7500", month="9")
+
+
+@pytest.mark.parametrize(
+    "comparison", ["assert_data_manifests_equal", "assert_reprocessed_data_manifests_equal"])
+@pytest.mark.parametrize("base_rows,candidate_rows,success", [
+    ([_RATE_2025, _rate_row()], [_RATE_2025, _CORRECTED], True),
+    ([_RATE_2025, _EDITED], [_RATE_2025, _EDITED], True),
+    ([_RATE_2025, _rate_row()], [_RATE_2025, _rate_row()], False),
+    ([_RATE_2025, _rate_row()], [_RATE_2025, _CORRECTED.replace("0.7600", "0.7500")], False),
+    ([_RATE_2025, _rate_row()], [_RATE_2025, _CORRECTED.replace(": 7,", ": 8,")], False),
+    ([_RATE_2025, _rate_row()], [_RATE_2025, _CORRECTED.replace(": 7,", ': "7",')], False),
+    ([_RATE_2025, _rate_row()], [_RATE_2025, _CORRECTED.replace("0.7600", '"0.7600"')], False),
+    ([_RATE_2025, _rate_row()], [_RATE_2025, _CORRECTED.replace("0.7600", "0.76")], False),
+    ([_RATE_2025, _EDITED], [_RATE_2025, _CORRECTED], False),
+    ([_RATE_2025, _EDITED], [_RATE_2025, _EDITED.replace("2026-02-01", "2026-12-30")], False),
+    ([_RATE_2025, _rate_row()], [_RATE_2025.replace("2026-02-01", "2026-12-30"), _CORRECTED], False),
+    ([_RATE_2025, _rate_row()], [_RATE_2025, _CORRECTED, _rate_row(2027)], False),
+    ([_RATE_2025, _rate_row()], [_RATE_2025], False),
+    ([_RATE_2025, _rate_row()], [_CORRECTED], False),
+], ids=[
+    "corrected", "edited-rate-kept", "not-corrected", "wrong-rate", "wrong-month", "text-month",
+    "text-rate", "rate-scale", "edited-rate-changed", "edited-row-touched", "other-year-touched", "row-added", "row-lost", "other-year-lost",
+])
+def test_upgrade_across_052_expects_only_the_2026_rate_correction(
+    tmp_path, comparison, base_rows, candidate_rows, success,
+):
+    result = _compare_rate_rows(tmp_path, base_rows, candidate_rows, comparison=comparison)
+    assert (result.returncode == 0) is success, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "comparison", ["assert_data_manifests_equal", "assert_reprocessed_data_manifests_equal"])
+@pytest.mark.parametrize("base_schema,version", [(51, 51), (52, 52), (52, 53)])
+def test_an_upgrade_that_does_not_cross_052_allows_no_rate_change(
+    tmp_path, comparison, base_schema, version,
+):
+    result = _compare_rate_rows(
+        tmp_path, [_rate_row()], [_CORRECTED], comparison=comparison,
+        base_schema=base_schema, version=version)
+    assert result.returncode != 0
+    assert "manifest mismatch (rates)" in result.stderr
+
+
+@pytest.mark.parametrize("candidate_detector", [2, 3], ids=["same-detector", "reprocess"])
+@pytest.mark.parametrize("candidate_row,success", [(_CORRECTED, True), (_rate_row(), False)])
+def test_step_7a_applies_the_rate_correction_in_both_branches(
+    tmp_path, candidate_detector, candidate_row, success,
+):
+    step = _extract_function(UPGRADE_SCRIPT.read_text(), "step7_upgrade")
+    step_7a, later_steps, _ = step.partition("    verify_defaulted_additions ")
+    assert later_steps
+    header = "== schema_version ==\n{}\n== exact_mileage_rates ==\n{}\n"
+    (tmp_path / "manifest-after-ingest.txt").write_text(header.format(51, _rate_row()))
+    (tmp_path / "candidate-rows.txt").write_text(header.format(52, candidate_row))
+    script = _bash_with_functions(
+        tmp_path, "step7a.sh",
+        (
+            "step_pass", "step_fail", "assert_manifests_equal", "strip_schema_version_section",
+            "assert_data_manifests_equal", "strip_reprocess_fields",
+            "assert_reprocessed_data_manifests_equal", "expect_2026_rate_correction",
+        ),
+        'SCRATCH="$1"; BASE_SCHEMA_VERSION=51; BASE_DETECTOR_VERSION=2; CANDIDATE_DETECTOR_VERSION="$2"\n'
+        'DATABASE_IMAGE_MODE=""; IMAGE_ONLY=0; CANDIDATE_IMAGE=""; CAND_DIR=candidate\n'
+        "compose_base() { :; }; compose_cand() { :; }; wait_for_healthz() { :; }\n"
+        "schema_version() { echo 52; }; migration_count() { echo 52; }\n"
+        "verify_detector_reprocess() { :; }\n"
+        'capture_manifest() { cp "$SCRATCH/candidate-rows.txt" "$2"; }\n'
+        f"{step_7a}}}\nstep7_upgrade",
+    )
+    result = subprocess.run(
+        [str(script), str(tmp_path), str(candidate_detector)],
+        capture_output=True, text=True, timeout=20,
+    )
+    assert (result.returncode == 0) is success, result.stdout + result.stderr
+    assert ("[PASS] step 7a" in result.stdout) is success
+
+
 _DETECTED_TRIP_V2 = (
     '{"id": 1, "path": "0102", "source": "detected", "category": "business",'
     ' "distance_m": 1200.50, "updated_at": "2026-01-01T00:00:00+00:00", "detector_version": 2}'
