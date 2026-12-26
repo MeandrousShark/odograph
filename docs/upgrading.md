@@ -20,20 +20,34 @@ scripts/restore_database.sh --verify-only backups/pre-upgrade.dump
 A [minimal Compose installation](install-compose.md) runs its downloaded
 `./backup_database.sh` and `./restore_database.sh` instead, here and below.
 
-Record the version and digest the running app container uses, before anything
-is pulled. A rollback goes back to this release:
+Record the image the running app container uses, before anything is pulled. A
+rollback goes back to this release:
 
 ```sh
-mkdir -p backups
-docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}} {{index .RepoDigests 0}}' \
-  "$(docker inspect --format '{{.Image}}' "$(docker compose ps -q app)")" | tee backups/pre-upgrade.image
+(
+    set -e
+    mkdir -p backups
+    rm -f backups/pre-upgrade.image
+    app="$(docker compose ps -q app)"
+    image="$(docker inspect --format '{{.Image}}' "$app")"
+    record="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}{{range .RootFS.Layers}} {{.}}{{end}}' "$image")"
+    printf '%s\n' "$record" | grep -Eq '^v[0-9][^ ]*( sha256:[0-9a-f]{64})+$'
+    printf '%s\n' "$record" > backups/pre-upgrade.image
+    cat backups/pre-upgrade.image
+)
 ```
 
-It must print a version and a digest. With Podman, use `podman image inspect`
-and `podman inspect`, and find the container with
-`podman ps -q --filter label=com.docker.compose.project=PROJECT --filter label=com.docker.compose.service=app`,
-where `PROJECT` is `COMPOSE_PROJECT_NAME` from `.env`, or the directory name
-when it is not set.
+It must print a version and the digests of the image's layers; if not, nothing
+was recorded. Layer digests stay the same however the image was pulled, unlike
+its ID and repository digest.
+
+With Podman, use `podman inspect` and `podman image inspect`, and replace the
+`app=` line with this one. It finds the running container that podman-compose
+started from this directory:
+
+```sh
+app="$(podman ps -q --filter label=com.docker.compose.project.working_dir="$(pwd -P)" --filter label=com.docker.compose.service=app)"
+```
 
 Keep the archive until the new release has run for a while. It is the only
 way back (see [Rollback](#rollback)). To try a release against a copy of
@@ -56,8 +70,8 @@ To upgrade, back up and record the running image as
 [above](#before-any-upgrade), then pull and recreate the app:
 
 ```sh
-docker pull ghcr.io/meandrousshark/odograph:v1
-docker compose up -d --force-recreate --no-deps app
+docker pull ghcr.io/meandrousshark/odograph:v1 &&
+  docker compose up -d --force-recreate --no-deps app
 ```
 
 `pull_policy: missing` keeps a plain `up` from upgrading, which is also why
@@ -120,12 +134,12 @@ the tag and checks its signature with
    and follow [Database image changes](#database-image-changes) instead.
 
    ```sh
-   scripts/verify_image.sh
-   docker compose up -d
-   until curl -fsS http://127.0.0.1:8077/healthz; do sleep 5; done
+   scripts/verify_image.sh &&
+     docker compose up -d &&
+     until curl -fsS http://127.0.0.1:8077/healthz; do sleep 5; done
    ```
 
-   Do not continue if `verify_image.sh` fails. Startup applies migrations
+   The app is not started if `verify_image.sh` fails. Startup applies migrations
    before `/healthz` answers; follow `docker compose logs -f app` for a long
    one. Then sign in and check a recent trip.
 
@@ -133,7 +147,9 @@ the tag and checks its signature with
 `missing`, since starting the app could then replace the image it checked. It
 also refuses another default Compose file beside `compose.yaml`, such as
 `docker-compose.yml` or `podman-compose.yaml`, which podman-compose would
-merge: remove it, or export `COMPOSE_FILE` with the files you mean to run.
+merge: remove it, or export `COMPOSE_FILE` with the files you mean to run. A
+hand-edited `compose.yaml` is refused when the script cannot tell for certain
+what it runs, such as one with a second `app` service.
 
 With Podman, use `podman-compose` and
 `CONTAINER_RUNTIME=podman scripts/verify_image.sh`. A minimal installation
@@ -200,6 +216,7 @@ first command that fails, including a failed verification:
     scripts/backup_database.sh --output backups/pre-upgrade.dump
     scripts/restore_database.sh --verify-only backups/pre-upgrade.dump
     docker compose exec -T db psql -U mileage -d mileage -Atc 'SELECT version(), postgis_full_version()' > versions-before.txt
+    test -s versions-before.txt
     docker compose stop db
     git fetch --tags
     git checkout vX.Y.Z
@@ -208,10 +225,15 @@ first command that fails, including a failed verification:
     docker compose up -d db
     until docker compose exec -T db pg_isready -U mileage -d mileage; do sleep 2; done
     db_image="$(sed -n '/^  db:/,/^  [^ ]/s/^    image: *//p' compose.yaml)"
-    test "$(docker inspect --format '{{.Image}}' "$(docker compose ps -q db)")" = \
-      "$(docker image inspect --format '{{.Id}}' "$db_image")"
+    test -n "$db_image"
+    db="$(docker compose ps -q db)"
+    running="$(docker inspect --format '{{.Image}}' "$db")"
+    pinned="$(docker image inspect --format '{{.Id}}' "$db_image")"
+    test -n "$running"
+    test "$running" = "$pinned"
     echo "db runs $db_image"
-    docker compose exec -T db psql -U mileage -d mileage -Atc 'SELECT version(), postgis_full_version()' | diff versions-before.txt -
+    docker compose exec -T db psql -U mileage -d mileage -Atc 'SELECT version(), postgis_full_version()' > versions-after.txt
+    diff versions-before.txt versions-after.txt
     echo "versions match"
 )
 ```
@@ -223,8 +245,8 @@ release and start its database again on the same volume. When both appear,
 start the app with `docker compose up -d`.
 
 With Podman, use `podman-compose`, `podman inspect` and
-`podman image inspect`, and find the database container with
-`podman ps -q --filter label=com.docker.compose.project=PROJECT --filter label=com.docker.compose.service=db`.
+`podman image inspect`, and set `db=` with the `podman ps` line from
+[Before any upgrade](#before-any-upgrade), with `service=db`.
 
 ### Upgrading the PostGIS database image
 
@@ -263,8 +285,8 @@ step 1 stops the app.
 3. Start the new database, restore, then start the app:
 
    ```sh
-   docker compose up -d db
-   scripts/restore_database.sh backups/pre-upgrade.dump &&
+   docker compose up -d db &&
+     scripts/restore_database.sh backups/pre-upgrade.dump &&
      docker compose up -d app &&
      until curl -fsS http://127.0.0.1:8077/healthz; do sleep 5; done
    ```
@@ -307,7 +329,7 @@ backup with the previous release into a fresh Compose project. Everything
 written after that backup is lost. Running an older image against a migrated
 database is not supported, and 1.0 and later refuse to start that way.
 
-`PREVIOUS` below is the version in `backups/pre-upgrade.image`, and `NEWEST` is
+`PREVIOUS` below is the version at the start of `backups/pre-upgrade.image`, and `NEWEST` is
 the newest 1.x release. `backups/pre-upgrade.dump` is the backup from before
 the upgrade, which the minimal guide names `backups/pre-vX.Y.Z.dump`. A
 rollback pins `PREVIOUS`, also on an install that follows `v1`: `v1` already
@@ -315,7 +337,7 @@ points at a newer release, so `--track v1` cannot go back.
 
 With Podman, use `podman-compose` for every `docker compose` below, set
 `CONTAINER_RUNTIME=podman` for `verify_image.sh`, and in step 6 use the Podman
-commands from [Before any upgrade](#before-any-upgrade).
+forms from [Before any upgrade](#before-any-upgrade).
 
 1. Take the verify and restore scripts from the newest release, since your own
    copies, and those of the previous release, may lack later fixes:
@@ -358,17 +380,21 @@ commands from [Before any upgrade](#before-any-upgrade).
      docker compose up -d app
    ```
 
-6. Check that the container runs the image you recorded. This is the same
-   command as before the upgrade, and `diff` must print nothing:
+6. Check that the container runs the image you recorded:
 
    ```sh
-   docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}} {{index .RepoDigests 0}}' \
-     "$(docker inspect --format '{{.Image}}' "$(docker compose ps -q app)")" | diff backups/pre-upgrade.image -
+   (
+       set -e
+       grep -Eq '^v[0-9][^ ]*( sha256:[0-9a-f]{64})+$' backups/pre-upgrade.image
+       app="$(docker compose ps -q app)"
+       image="$(docker inspect --format '{{.Image}}' "$app")"
+       docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}{{range .RootFS.Layers}} {{.}}{{end}}' "$image" > backups/rollback/running.image
+       diff backups/pre-upgrade.image backups/rollback/running.image
+       echo "same image"
+   )
    ```
 
-   If it prints anything, stop the app. The digest that `verify_image.sh`
-   prints can differ from this one: it may name the multi-platform image, and
-   the engine the image for your platform.
+   If it does not print `same image`, stop the app.
 
 To follow `v1` again later, put the override back and upgrade as usual.
 

@@ -136,22 +136,17 @@ INITIAL_ADMIN_SIGNUP=0
 
 ### Start Odograph
 
-Pull the release image and verify its signature. This stops with an error if
-the check fails. It uses `docker` when installed; set
-`CONTAINER_RUNTIME=podman` for Podman:
+Pull the release image, verify its signature, and start the services only if
+the check passes:
 
 ```sh
-scripts/verify_image.sh
+scripts/verify_image.sh && docker compose up -d
+# or: CONTAINER_RUNTIME=podman scripts/verify_image.sh && podman-compose up -d
 ```
 
-With an override file beside `compose.yaml`, it also asks Compose which app
-image it will run, and stops if the override replaces that image or builds
-one. Then start the services:
-
-```sh
-docker compose up -d
-# or: podman-compose up -d
-```
+With an override file beside `compose.yaml`, the script also asks Compose which
+app image it will run, and stops if the override replaces that image or builds
+one.
 
 The app image is the exact release tag pinned by the checked-out release, and
 Compose starts only the verified local image. When `docker compose ps` shows
