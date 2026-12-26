@@ -323,6 +323,43 @@ def test_certificate_identity_regexp_scanner_rejects_loose_patterns(tmp_path):
     assert [error.split(":", 1)[0] for error in errors] == list(loose)
 
 
+def _section(relative: str, heading: str) -> str:
+    text = (ROOT / relative).read_text(encoding="utf-8")
+    level = heading.split(" ", 1)[0]
+    body = text.split(f"\n{heading}\n", 1)[1]
+    return re.split(rf"^#{{1,{len(level)}}} ", body, maxsplit=1, flags=re.MULTILINE)[0]
+
+
+@pytest.mark.parametrize("heading", [
+    "### Database image security rebuilds", "### Upgrading the PostGIS database image",
+])
+def test_database_image_changes_record_the_running_image_before_the_app_stops(heading):
+    before_stop = _section("docs/upgrading.md", heading).split("docker compose stop app", 1)[0]
+    assert "Record the running app image as [above](#before-any-upgrade)" in " ".join(before_stop.split())
+
+
+def test_going_back_never_starts_the_old_volume_while_the_override_follows_v1():
+    """The `v1` tag has moved by then, so the old project would be migrated."""
+    section = _section("docs/upgrading.md", "### Upgrading the PostGIS database image")
+    going_back = " ".join(section.split("\nTo go back, ", 1)[1].split())
+    assert "An install that follows `v1` must not start the old project" in going_back
+    assert "[Rollback](#rollback)" in going_back
+
+    steps = _section("docs/upgrading.md", "## Rollback")
+    unpinned = steps.index("remove its `image` and")
+    verified = steps.index("backups/rollback/verify_image.sh &&")
+    assert unpinned < verified < steps.index("docker compose up -d")
+
+
+def test_disaster_recovery_downloads_the_scripts_that_rollback_runs():
+    first_step = _section("docs/upgrading.md", "## Rollback").split("\n2. ", 1)[0]
+    for script in ("verify_image.sh", "restore_database.sh"):
+        assert f"-o backups/rollback/{script} " in first_step
+    recovery = " ".join(_section("docs/backups.md", "## Disaster recovery").split())
+    assert "do step 1 of [Rollback](upgrading.md#rollback)" in recovery
+    assert "then continue from its step 3" in recovery
+
+
 def test_nginx_example_replaces_x_forwarded_for_with_the_connecting_address():
     """Appending keeps a client-supplied value ahead of the proxy's own."""
     appending = "$proxy_add_x_forwarded_for"

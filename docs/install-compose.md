@@ -104,8 +104,8 @@ any other topology. Then connect a phone with [OwnTracks](owntracks.md) or
 Download from the same release into the directory holding `compose.yaml`,
 `chmod 700 ./*.sh`, and run each as `./NAME.sh` from there where its guide
 says `scripts/NAME.sh`. Skip `scripts/verify_image.sh`, except in a
-[rollback](upgrading.md#rollback): this `compose.yaml` pulls the pinned image
-itself. First set
+[rollback](upgrading.md#rollback) or to [follow `v1`](#upgrading): this
+`compose.yaml` pulls the pinned image itself. First set
 `RAW=https://raw.githubusercontent.com/MeandrousShark/odograph/vX.Y.Z/scripts`.
 
 | Add | Download | Guide |

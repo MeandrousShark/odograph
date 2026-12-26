@@ -218,7 +218,8 @@ first command that fails, including a failed verification:
 It must print `db runs`, since the version check alone cannot tell a swap from
 the old image still running, and end with `versions match`. If it stops
 earlier, do not start the app: stop the database, check out the previous
-release and start its database again on the same volume. When both appear, start the app with `docker compose up -d`.
+release and start its database again on the same volume. When both appear,
+start the app with `docker compose up -d`.
 
 With Podman, use `podman-compose`, `podman inspect` and
 `podman image inspect`, and find the database container with
@@ -230,6 +231,8 @@ A version change needs a fresh database: back up, start the target release
 in a new Compose project and restore into it. The old project and volume
 stay untouched until the new one passes its checks. Never run
 `docker compose down -v`, reuse the old volume or attempt a downgrade.
+Record the running app image as [above](#before-any-upgrade) first, since
+step 1 stops the app.
 
 1. Stop writes and back up under the old project:
 
@@ -266,9 +269,15 @@ stay untouched until the new one passes its checks. Never run
    ```
 
 If OSRM is enabled, provision the new project's `osrmdata` volume before
-enabling its profile. To go back, stop the new project, restore `.env` from
-`.env.pre-upgrade`, check out the previous release and start the old project,
-which still holds the pre-upgrade data.
+enabling its profile.
+
+To go back, an install that pins its release stops the new project, restores
+`.env` from `.env.pre-upgrade`, checks out the previous release, verifies it
+with the same line as in step 2 and starts the old project, which still holds
+the pre-upgrade data. An install that follows `v1` must not start the old
+project: its override would run the newest app there and migrate the old
+volume. It follows [Rollback](#rollback) instead, which removes those override
+lines and verifies the previous release before anything starts.
 
 ## Rename or move the directory
 
@@ -303,6 +312,10 @@ the upgrade, which the minimal guide names `backups/pre-vX.Y.Z.dump`. A
 rollback pins `PREVIOUS`, also on an install that follows `v1`: `v1` already
 points at a newer release, so `--track v1` cannot go back.
 
+With Podman, use `podman-compose` for every `docker compose` below, set
+`CONTAINER_RUNTIME=podman` for `verify_image.sh`, and in step 6 use the Podman
+commands from [Before any upgrade](#before-any-upgrade).
+
 1. Take the verify and restore scripts from the newest release, since your own
    copies, and those of the previous release, may lack later fixes:
 
@@ -327,7 +340,7 @@ points at a newer release, so `--track v1` cannot go back.
    ```
 
    A minimal installation downloads that release's `compose.yaml` instead. It
-   verifies here too, although it skips `verify_image.sh` otherwise:
+   verifies here too, even if it has not used `verify_image.sh` before:
 
    ```sh
    curl -fsSL -o compose.yaml https://github.com/MeandrousShark/odograph/releases/download/PREVIOUS/compose.yaml &&
@@ -335,8 +348,7 @@ points at a newer release, so `--track v1` cannot go back.
    ```
 
    Go on only when it prints `ready to restore`. This needs
-   [cosign](https://docs.sigstore.dev/cosign/system_config/installation/). With
-   Podman, set `CONTAINER_RUNTIME=podman` for the script.
+   [cosign](https://docs.sigstore.dev/cosign/system_config/installation/).
 5. Restore, then start the app:
 
    ```sh

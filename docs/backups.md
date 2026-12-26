@@ -82,13 +82,15 @@ docker compose stop app &&
   docker compose up -d app
 ```
 
-An install that [follows `v1`](upgrading.md#track-v1) runs
-`scripts/verify_image.sh --track v1`, which also moves it to the newest 1.x
-release. A [minimal Compose installation](install-compose.md#add-these-later)
-skips `verify_image.sh`, since its `compose.yaml` pulls the pinned image, and
-runs `./restore_database.sh`. Going back to an earlier release is different for
-both: follow [Rollback](upgrading.md#rollback), where every install pins and
-verifies that release.
+An install that [follows `v1`](upgrading.md#track-v1) adds `--track v1` to
+`verify_image.sh`, which also moves it to the newest 1.x release. A
+[minimal Compose installation](install-compose.md#add-these-later) runs its
+downloaded `./restore_database.sh`, and `./verify_image.sh --track v1` if it
+follows `v1`. Without an override it leaves out the verify line, since its
+`compose.yaml` pulls an image pinned by digest. Going back to an earlier
+release is different for all of them: follow
+[Rollback](upgrading.md#rollback), where every install pins and verifies that
+release.
 
 The script refuses to run while the app is running or its state is unclear,
 and refuses a database that already holds application data. It checks the
@@ -189,8 +191,9 @@ leave the old volume untouched until the new one checks out.
    to a new unused value, such as `odograph-recovery` (replace the line, or
    add one if there is none), then run `unset COMPOSE_PROJECT_NAME`.
    Scheduled backups and every later Compose command use the new project.
-3. Restore into it as in [Restoring](#restoring), or to go back to an earlier
-   release, continue with [Rollback](upgrading.md#rollback) from its step 3.
+3. Restore into it as in [Restoring](#restoring). To go back to an earlier
+   release instead, do step 1 of [Rollback](upgrading.md#rollback), which
+   downloads the scripts it uses, then continue from its step 3.
 4. Check `curl -fsS http://127.0.0.1:8077/healthz`, sign in, look over
    recent trips, and send a test point
    ([Verify your setup](owntracks.md#verify-your-setup)).
