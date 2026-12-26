@@ -1748,6 +1748,7 @@
       window.archiveController.announce('The update could not be saved.');
       return;
     }
+    window.noteReviewWrite?.((name) => resp.headers.get(name));
     if (resp.ok) {
       window.invalidateArchiveHistoryCache?.();
       // Restore the dialog controls before closing. The write guard remains
@@ -1800,6 +1801,7 @@
       window.archiveController.announce('The selected trips could not be deleted.');
       return;
     }
+    window.noteReviewWrite?.((name) => resp.headers.get(name));
     if (resp.ok) {
       const data = await resp.json().catch(() => null);
       if (!data || data.deleted !== deletedIds.length) {

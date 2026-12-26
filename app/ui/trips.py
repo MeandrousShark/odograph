@@ -66,6 +66,7 @@ from app.ui._common import (
     _place_param,
     _trip_filter_sql,
     _url_with_filters,
+    mark_review_count_changed,
     normalize_trip_label,
     parse_date_range,
 )
@@ -979,11 +980,14 @@ def register(router: APIRouter) -> None:
                 )
                 response.headers["HX-Refresh"] = "true"
                 return response
-            return _mark_archive_write(
+            response = _mark_archive_write(
                 await render_template(
                     request, "_trip_archive_row.html", ctx
                 )
             )
+            if category != stored["category"]:
+                mark_review_count_changed(response)
+            return response
 
         @router.post("/trips/{trip_id}/exclusion", dependencies=[Depends(require_csrf)])
         async def set_trip_exclusion(
@@ -1216,12 +1220,12 @@ def register(router: APIRouter) -> None:
                 # bypasses.
                 async with pool.connection() as conn:
                     review_count = await _fetch_review_count(conn)
-                return await render_template(
+                return mark_review_count_changed(await render_template(
                     request,
                     "_dashboard_tag_response.html",
                     {**ctx, **dashboard_context, "review_count": review_count,
                      "dashboard_oob": True},
-                )
+                ))
 
             ctx = await _fetch_trip_card_context(pool, trip_id)
 
@@ -1237,17 +1241,17 @@ def register(router: APIRouter) -> None:
                 # A reclassified trip may no longer belong to a category- or
                 # exclusion-filtered set. The archive coordinator will fetch
                 # the canonical filtered list after this committed write.
-                return _mark_archive_write(Response(status_code=204))
+                return mark_review_count_changed(_mark_archive_write(Response(status_code=204)))
 
             if page_filters is None:
                 # No usable page context (e.g. a non-htmx caller): fall back
                 # to the plain row swap rather than guess at figures this
                 # handler cannot otherwise recompute correctly.
-                return _mark_archive_write(
+                return mark_review_count_changed(_mark_archive_write(
                     await render_template(
                         request, "_trip_archive_row.html", ctx
                     )
-                )
+                ))
 
             tz = request.state.config.display_tz
             async with request.state.account_pool.connection() as conn:
@@ -1263,7 +1267,7 @@ def register(router: APIRouter) -> None:
                 )
                 ytd_year, ytd_deduction = await _fetch_ytd_deduction(conn, tz, rates)
 
-            return _mark_archive_write(
+            return mark_review_count_changed(_mark_archive_write(
                 await render_template(
                     request,
                     "_trip_tag_response.html",
@@ -1274,7 +1278,7 @@ def register(router: APIRouter) -> None:
                         "ytd_carried": carried_rate(rates, ytd_year),
                     },
                 )
-            )
+            ))
 
         @router.post("/trips/{trip_id}/warnings/acknowledge", dependencies=[Depends(require_csrf)])
         async def acknowledge_trip_warnings(
@@ -1410,7 +1414,7 @@ def register_delete(router: APIRouter) -> None:
             if dashboard_week:
                 return Response(status_code=200, headers={"HX-Refresh": "true"})
             if fragment:
-                return _mark_archive_write(Response(status_code=200))
+                return mark_review_count_changed(_mark_archive_write(Response(status_code=200)))
             return Response(status_code=204, headers={"HX-Redirect": "/trips"})
 
 
@@ -1483,7 +1487,8 @@ def register_batch_and_points(router: APIRouter) -> None:
                         detail="One or more selected trips no longer exist",
                     )
             request.state._capacity_mutation_committed = True
-            return JSONResponse({"updated": cur.rowcount})
+            response = JSONResponse({"updated": cur.rowcount})
+            return response if category == "keep" else mark_review_count_changed(response)
 
         @router.post("/trips/batch_delete", dependencies=[Depends(require_csrf)])
         async def batch_delete_trips(
@@ -1510,7 +1515,7 @@ def register_batch_and_points(router: APIRouter) -> None:
                 for trip_id in trip_ids:
                     await _delete_trip_in(conn, trip_id)
             request.state._capacity_mutation_committed = True
-            return JSONResponse({"deleted": len(trip_ids)})
+            return mark_review_count_changed(JSONResponse({"deleted": len(trip_ids)}))
 
         @router.get("/trips/{trip_id}/points")
         async def trip_points(request: Request, trip_id: int, user: dict = Depends(require_user)):

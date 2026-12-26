@@ -195,6 +195,14 @@ def _redirect_back(request: Request, default: str = "/settings") -> Response:
     return Response(status_code=204, headers={"HX-Redirect": request.headers.get("referer") or default})
 
 
+def mark_review_count_changed(response: Response) -> Response:
+    """Mark a committed write that can change how many trips need review, so
+    the page fetches the count for its Review badges. A write that ends in a
+    full page load needs no mark: the load renders the count."""
+    response.headers["X-Review-Count"] = "changed"
+    return response
+
+
 def _poke_snap_worker(request: Request) -> None:
     """Wake snapping only after a direct UI reprocess has committed.
 
