@@ -75,7 +75,8 @@ COMPOSE_ENV_FILES set, it also asks Compose for the app image it will run
 (this needs .env) and refuses when that image is not the verified one or the
 app is built. It always refuses an app pull_policy other than never or
 missing, and, unless COMPOSE_FILE is exported, any other default Compose file
-beside compose.yaml.
+beside compose.yaml. Without an override it also refuses an app service that
+uses a YAML merge key or extends.
 
 Set CONTAINER_RUNTIME to choose the engine; otherwise docker is used when
 present, else podman. Set COMPOSE_CMD to choose the Compose command.
