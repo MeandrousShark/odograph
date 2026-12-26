@@ -86,9 +86,9 @@
     const summary = document.getElementById('place-year-summary');
     const status = document.getElementById('place-summary-status');
     const url = {{ ('/places/' ~ place.id ~ '/summary?year=' ~ year) | tojson }};
-    const refresher = window.PageRefresh.createRefresher(async () => {
+    const refresher = window.PageRefresh.createRefresher(async (begun) => {
       try {
-        summary.innerHTML = await window.PageRefresh.read(url);
+        summary.innerHTML = await window.PageRefresh.read(url, begun);
         status.textContent = '';
       } catch (error) {
         status.textContent = 'The update was saved, but the totals could not be refreshed. Reload the page to see them.';

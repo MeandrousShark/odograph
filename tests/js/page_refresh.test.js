@@ -12,10 +12,33 @@ const ROOT = path.join(__dirname, "..", "..");
 const SOURCE = fs.readFileSync(path.join(ROOT, "static", "page_refresh.js"), "utf8");
 const { createRefresher } = require(path.join(ROOT, "static", "page_refresh.js"));
 
-// Page timers run at once, in order, so this many turns outlast every wait.
-const settle = async () => {
-  for (let turn = 0; turn < 40; turn += 1) await new Promise((resolve) => setImmediate(resolve));
-};
+const turn = () => new Promise((resolve) => setImmediate(resolve));
+
+// Page time, moved by hand.
+function makeClock() {
+  let now = 1000;
+  let timers = [];
+  return {
+    now: () => now,
+    setTimeout: (run, ms) => { timers.push({ at: now + ms, run }); },
+    async advance(ms) {
+      const end = now + ms;
+      await turn();
+      for (;;) {
+        const next = timers.filter((timer) => timer.at <= end).sort((a, b) => a.at - b.at)[0];
+        if (!next) break;
+        timers = timers.filter((timer) => timer !== next);
+        now = Math.max(now, next.at);
+        next.run();
+        await turn();
+      }
+      now = end;
+    },
+  };
+}
+// Longer than the quiet time.
+const QUIET = 500;
+const settle = turn;
 
 function element(tag, classes = []) {
   const attributes = new Map();
@@ -45,6 +68,7 @@ function element(tag, classes = []) {
 // The page: both Review links, the place page's summary and status, and
 // fetches the test answers by hand.
 function makePage({ withPlaceScript = false } = {}) {
+  const clock = makeClock();
   const desktop = element("a");
   const mobile = element("a", ["mobile-nav-item"]);
   const label = element("span");
@@ -67,18 +91,27 @@ function makePage({ withPlaceScript = false } = {}) {
       return [desktop, mobile];
     },
   };
-  const window = {};
+  const window = { location: { origin: "https://test" } };
   const emit = (type, detail) => {
-    const event = { detail, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
-    for (const callback of listeners.get(type) || []) callback(event);
-    return event;
+    for (const callback of listeners.get(type) || []) callback({ detail, target: detail });
   };
   const context = {
     window, document,
-    // The hold limit is the one wait the tests must not let win.
-    setTimeout: (run, ms) => { if (ms !== 2000 || !window.neverExpires) setImmediate(run); },
+    setTimeout: clock.setTimeout,
+    Date: { now: clock.now },
+    AbortController,
+    AbortSignal: { timeout: (ms) => {
+      const controller = new AbortController();
+      clock.setTimeout(() => controller.abort(), ms);
+      return controller.signal;
+    } },
     fetch: (url, options) => new Promise((resolve, reject) => {
-      fetches.push({ url, options, resolve, reject });
+      const request = { url, options, resolve, reject, aborted: false };
+      options.signal.addEventListener("abort", () => {
+        request.aborted = true;
+        reject(new Error("aborted"));
+      });
+      fetches.push(request);
     }),
   };
   vm.createContext(context);
@@ -92,11 +125,22 @@ function makePage({ withPlaceScript = false } = {}) {
   }
   return {
     window, emit, desktop, mobile, summary, status, fetches,
-    // A finished htmx request. A failed one carries no marker headers.
-    answer(headers = {}) {
-      const xhr = { getResponseHeader: (name) => headers[name] ?? null };
-      emit("htmx:afterRequest", { xhr });
-      return settle();
+    clock,
+    // An htmx request, in the order htmx 1.9 reports one.
+    send() {
+      const xhr = { readyState: 1 };
+      emit("htmx:beforeRequest", { xhr });
+      emit("htmx:beforeSend", { xhr });
+      return (headers = {}) => {
+        xhr.readyState = 4;
+        xhr.getResponseHeader = (name) => headers[name] ?? null;
+        emit("htmx:afterRequest", { xhr });
+      };
+    },
+    // A finished one, and the quiet after it. A failed one carries no marker.
+    async answer(headers = {}) {
+      this.send()(headers);
+      await clock.advance(QUIET);
     },
     badges() {
       return [desktop, mobile].map((link) => {
@@ -176,8 +220,8 @@ test("badges appear, change and disappear with their labels", async () => {
   }
   assert.deepStrictEqual(page.mobile.children.map((child) => child.className || child.tag),
     ["svg", "mobile-nav-badge", "span"]);
-  assert.deepStrictEqual(JSON.parse(JSON.stringify(page.fetches[0].options)),
-    { cache: "no-store", headers: { "X-Odograph-Account": "7" } });
+  assert.strictEqual(page.fetches[0].options.cache, "no-store");
+  assert.strictEqual(page.fetches[0].options.headers["X-Odograph-Account"], "7");
 });
 
 test("an unmarked response asks for nothing", async () => {
@@ -203,15 +247,19 @@ test("a fetch response goes through the same one-at-a-time count", async () => {
 test("writes committed out of order leave the last count", async () => {
   const page = makePage();
   let stored = 2;
+  const first = page.send();
+  const second = page.send();
   // The second write sent commits and answers first.
   stored -= 1;
-  await page.answer(MARKED);
-  const early = stored;
+  second(MARKED);
+  await page.clock.advance(QUIET);
+  assert.strictEqual(page.fetches.length, 0);
   stored -= 1;
-  await page.answer(MARKED);
-  await reply(page.fetches[0], { count: early });
-  await reply(page.fetches[1], { count: stored });
-  assert.strictEqual(page.fetches.length, 2);
+  first(MARKED);
+  await page.clock.advance(QUIET);
+  await reply(page.fetches[0], { count: stored });
+  await page.clock.advance(QUIET);
+  assert.strictEqual(page.fetches.length, 1);
   assert.deepStrictEqual(page.badges(), [undefined, undefined]);
 });
 
@@ -232,111 +280,155 @@ test("a failed count keeps the badges and the next marked write still gets its o
     await settle();
     assert.deepStrictEqual(page.badges(), shown(3));
   }
+  // One that arrives during a request that then fails.
   await page.answer(MARKED);
-  await page.answer(MARKED);
+  page.window.noteReviewWrite((name) => MARKED[name] ?? null);
   page.fetches.at(-1).reject(new Error("offline"));
   await settle();
   await reply(page.fetches.at(-1), { count: 2 });
   assert.deepStrictEqual(page.badges(), shown(2));
 });
 
+const COMMITTED = { "X-Archive-Write": "success" };
+const TOTALS = "/places/3/summary?year=2026";
+
 test("the place page's totals follow writes that commit in reverse order", async () => {
   const page = makePage({ withPlaceScript: true });
-  const committed = { "X-Archive-Write": "success" };
-  await page.answer(committed);
-  await page.answer(committed);
-  assert.deepStrictEqual(page.fetches.map((request) => request.url), ["/places/3/summary?year=2026"]);
-  await reply(page.fetches[0], "after the second write");
-  await reply(page.fetches[1], "after both writes");
-  assert.strictEqual(page.fetches.length, 2);
+  const first = page.send();
+  page.send()(COMMITTED);
+  await page.clock.advance(QUIET);
+  first(COMMITTED);
+  await page.clock.advance(QUIET);
+  assert.deepStrictEqual(page.fetches.map((request) => request.url), [TOTALS]);
+  await reply(page.fetches[0], "after both writes");
+  await page.clock.advance(QUIET);
+  assert.strictEqual(page.fetches.length, 1);
   assert.strictEqual(page.summary.innerHTML, "after both writes");
 });
 
-test("a write that fails after one committed reloads nothing and loses nothing", async () => {
+test("a write that fails after one committed still leaves the committed totals", async () => {
   const page = makePage({ withPlaceScript: true });
-  await page.answer({ "X-Archive-Write": "success" });
+  await page.answer(COMMITTED);
   await page.answer();
-  await reply(page.fetches[0], "after the first write");
-  assert.strictEqual(page.fetches.length, 1);
+  assert.deepStrictEqual(page.fetches.map((request) => request.aborted), [true, false]);
+  await reply(page.fetches[1], "after the first write");
   assert.strictEqual(page.summary.innerHTML, "after the first write");
 });
 
 test("totals that cannot be reloaded are kept and said to be old", async () => {
   const page = makePage({ withPlaceScript: true });
-  await page.answer({ "X-Archive-Write": "success" });
-  await page.answer({ "X-Archive-Write": "success" });
+  await page.answer(COMMITTED);
   await reply(page.fetches[0], "<html>sign in", { redirected: true });
   assert.strictEqual(page.summary.innerHTML, "loaded with the page");
   assert.match(page.status.textContent, /^The update was saved, but the totals could not be refreshed\./);
+  await page.answer(COMMITTED);
   await reply(page.fetches[1], "fresh");
   assert.strictEqual(page.summary.innerHTML, "fresh");
   assert.strictEqual(page.status.textContent, "");
 });
 
-test("the totals and the count are read one after the other", async () => {
+test("quick writes read the totals once, after the last", async () => {
   const page = makePage({ withPlaceScript: true });
-  await page.answer({ "X-Archive-Write": "success", ...MARKED });
-  assert.strictEqual(page.fetches.length, 1);
-  await reply(page.fetches[0], page.fetches[0].url === "/review/count" ? { count: 1 } : "fresh");
-  assert.strictEqual(page.fetches.length, 2);
-  await reply(page.fetches[1], page.fetches[1].url === "/review/count" ? { count: 1 } : "fresh");
-  assert.strictEqual(page.summary.innerHTML, "fresh");
-  assert.deepStrictEqual(page.badges(), shown(1));
+  for (let index = 0; index < 5; index += 1) {
+    page.send()(COMMITTED);
+    await page.clock.advance(300);
+  }
+  assert.strictEqual(page.fetches.length, 0);
+  await page.clock.advance(QUIET);
+  assert.deepStrictEqual(page.fetches.map((request) => request.url), [TOTALS]);
 });
 
-test("a read waits for the page's own requests, even one that is never reported ended", async () => {
+test("the count and the totals are read one after the other", async () => {
+  const page = makePage({ withPlaceScript: true });
+  await page.answer({ ...COMMITTED, ...MARKED });
+  assert.deepStrictEqual(page.fetches.map((request) => request.url), ["/review/count"]);
+  await reply(page.fetches[0], { count: 1 });
+  await page.clock.advance(QUIET);
+  assert.deepStrictEqual(page.fetches.map((request) => request.url), ["/review/count", TOTALS]);
+});
+
+test("a read waits for the page's requests and the archive's write", async () => {
+  const page = makePage();
+  let writing = true;
+  page.window.archiveController = { isWriteBusy: () => writing };
+  const finish = page.send();
+  page.window.noteReviewWrite((name) => MARKED[name] ?? null);
+  await page.clock.advance(5000);
+  finish();
+  await page.clock.advance(5000);
+  assert.strictEqual(page.fetches.length, 0);
+  writing = false;
+  await page.clock.advance(350);
+  assert.strictEqual(page.fetches.length, 0);
+  await page.clock.advance(100);
+  assert.strictEqual(page.fetches.length, 1);
+});
+
+test("a request htmx never reports ended does not block reads", async () => {
   const page = makePage();
   const xhr = { readyState: 1 };
   page.emit("htmx:beforeSend", { xhr });
-  await page.answer(MARKED);
-  assert.strictEqual(page.fetches.length, 0);
+  page.window.noteReviewWrite((name) => MARKED[name] ?? null);
+  await page.clock.advance(QUIET);
   xhr.readyState = 4;
-  await settle();
+  await page.clock.advance(QUIET);
   assert.strictEqual(page.fetches.length, 1);
 });
 
-test("a read the server is too busy for is tried again, a few times", async () => {
+test("whatever the reader starts stops a read, which runs again after", async () => {
+  const link = (origin) => ({ closest: () => ({ origin }) });
   const page = makePage();
   await page.answer(MARKED);
-  await reply(page.fetches[0], "busy", { ok: false, status: 503, account: null });
+  const starts = [
+    () => page.send()(),
+    () => page.emit("submit", {}),
+    () => page.emit("click", link("https://test")),
+    () => page.window.PageRefresh.yieldToUser(),
+  ];
+  for (const start of starts) {
+    const count = page.fetches.length;
+    start();
+    assert.strictEqual(page.fetches.at(-1).aborted, true);
+    await page.clock.advance(350);
+    assert.strictEqual(page.fetches.length, count);
+    await page.clock.advance(QUIET);
+    assert.strictEqual(page.fetches.length, count + 1);
+  }
+  page.emit("click", link("https://elsewhere"));
+  page.emit("click", { closest: () => null });
+  assert.strictEqual(page.fetches.at(-1).aborted, false);
+  await reply(page.fetches.at(-1), { count: 4 });
+  assert.deepStrictEqual(page.badges(), shown(4));
+});
+
+test("a read that hangs is given up and the next one runs", async () => {
+  const page = makePage({ withPlaceScript: true });
+  await page.answer({ ...COMMITTED, ...MARKED });
+  await page.clock.advance(15000 + QUIET);
+  assert.deepStrictEqual(page.fetches.map((request) => [request.url, request.aborted]),
+    [["/review/count", true], [TOTALS, false]]);
+  await page.clock.advance(15000);
+  assert.match(page.status.textContent, /could not be refreshed/);
+  await page.answer(MARKED);
+  await reply(page.fetches.at(-1), { count: 2 });
+  assert.deepStrictEqual(page.badges(), shown(2));
+});
+
+test("a refused read is tried again a few times, further apart", async () => {
+  const page = makePage();
+  const refuse = () => reply(page.fetches.at(-1), "busy", { ok: false, status: 503, account: null });
+  await page.answer(MARKED);
+  await refuse();
+  await page.clock.advance(249);
+  assert.strictEqual(page.fetches.length, 1);
+  await page.clock.advance(1);
   await reply(page.fetches[1], { count: 2 });
   assert.deepStrictEqual(page.badges(), shown(2));
   await page.answer(MARKED);
-  for (let index = 2; index < 6; index += 1) {
-    await reply(page.fetches[index], "busy", { ok: false, status: 503, account: null });
+  for (let index = 0; index < 6; index += 1) {
+    await refuse();
+    await page.clock.advance(1000);
   }
   assert.strictEqual(page.fetches.length, 6);
   assert.deepStrictEqual(page.badges(), shown(2));
-});
-
-test("an action pressed during a read is sent after it, one at a time", async () => {
-  const page = makePage();
-  page.window.neverExpires = true;
-  const sent = [];
-  const press = (name, triggeringEvent = {}) => page.emit("htmx:confirm", {
-    triggeringEvent,
-    issueRequest: () => new Promise((resolve) => { sent.push({ name, resolve }); }),
-  }).defaultPrevented;
-  assert.strictEqual(press("before any read"), false);
-  await page.answer(MARKED);
-  assert.strictEqual(press("first"), true);
-  assert.strictEqual(press("second"), true);
-  assert.strictEqual(press("started by a script", null), false);
-  await settle();
-  assert.deepStrictEqual(sent, []);
-  await reply(page.fetches[0], { count: 1 });
-  assert.deepStrictEqual(sent.map((request) => request.name), ["first"]);
-  sent[0].resolve();
-  await settle();
-  assert.deepStrictEqual(sent.map((request) => request.name), ["first", "second"]);
-  assert.strictEqual(press("after the read"), false);
-});
-
-test("a read that never ends holds an action only briefly", async () => {
-  const page = makePage();
-  await page.answer(MARKED);
-  let sent = false;
-  page.emit("htmx:confirm", { triggeringEvent: {}, issueRequest: async () => { sent = true; } });
-  await settle();
-  assert.strictEqual(sent, true);
 });
