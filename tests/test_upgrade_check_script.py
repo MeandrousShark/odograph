@@ -540,8 +540,12 @@ def _run(
         "    case \"$url\" in */auth/token) kind=refresh; refused=400;; esac\n"
         "    tokens=$(printf '%s\\n' \"$args\" | sed -E 's/.*@([^ ]+\\.(header|json)).*/\\1/')\n"
         "    grep -Eq \"issued-at-$(cat \"$FAKE_VERSION_READS\")(\\\"|\\$)\" \"$tokens\" "
-        "|| [ \"${FAKE_AUTH_FAULT:-}\" = \"api-$kind-survives\" ] || status=$refused\n"
-        "    [ \"${FAKE_AUTH_FAULT:-}\" != \"api-$kind-error\" ] || status=503\n"
+        "|| [ \"${FAKE_AUTH_FAULT:-}\" = \"api-$kind-survives\" ] "
+        "|| [ \"${FAKE_AUTH_FAULT:-}\" = \"api-$kind-survives-$(cat \"$FAKE_VERSION_READS\")\" ] || status=$refused\n"
+        "    [ \"${FAKE_AUTH_FAULT:-}\" != \"api-$kind-always-refused\" ] || status=$refused\n"
+        # A refresh error starts after the first restore, past the control.
+        "    if [ \"${FAKE_AUTH_FAULT:-}\" = \"api-$kind-error\" ] "
+        "&& { [ \"$kind\" = access ] || [ \"$(cat \"$FAKE_VERSION_READS\")\" -gt 1 ]; }; then status=503; fi\n"
         "    ;;\n"
         "  */setup)\n"
         "    case \"$args\" in *--data-urlencode*) status=303; printf '%s' \"$password\" > \"$FAKE_ORIGINAL_PASSWORD\";; esac\n"
@@ -1949,7 +1953,7 @@ def test_drill_requires_each_restore_to_end_every_earlier_api_credential(tmp_pat
     assert "step 8: the second restore ended all earlier API credentials" in result.stdout
     requests = [line for line in log.read_text().splitlines() if "/api/v1/" in line]
     me, token = "http|http://127.0.0.1:8077/api/v1/me", "http|http://127.0.0.1:8077/api/v1/auth/token"
-    assert requests == [me, me, token, me, me, token, me, token]
+    assert requests == [me, token, me, token, me, me, token, me, token]
     assert "issued-at-" not in result.stdout + result.stderr + log.read_text()
 
 
@@ -1966,9 +1970,12 @@ def test_drill_skips_api_credentials_for_a_base_without_them(tmp_path):
     [
         ("api-issuance-failed", "step 3: could not issue API credentials before the backup"),
         ("api-access-error", "step 3: the API credentials issued before the backup do not work"),
+        ("api-refresh-always-refused", "step 3: a live API refresh token was not accepted"),
         ("api-access-survives", "step 6: an API access token from before the backup was not refused"),
         ("api-refresh-survives", "step 6: an API refresh token from before the backup was not refused"),
         ("api-refresh-error", "step 6: an API refresh token from before the backup was not refused"),
+        ("api-access-survives-3", "step 8: the api-before-backup access token was not refused"),
+        ("api-refresh-survives-3", "step 8: the api-before-backup refresh token was not refused"),
     ],
 )
 def test_drill_fails_when_a_restore_leaves_an_api_credential_usable(tmp_path, fault, message):

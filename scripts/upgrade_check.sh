@@ -1491,6 +1491,12 @@ step3_manifest_before() {
             || step_fail "step 3: could not issue API credentials before the backup"
         [ "$(api_access_state "$SCRATCH/http/api-before-backup")" = accepted ] \
             || step_fail "step 3: the API credentials issued before the backup do not work"
+        # Shows that the refresh request itself works, so that a later refusal
+        # means something. The check spends the token, hence a separate pair.
+        issue_api_credentials "$SCRATCH/http/api-control" \
+            || step_fail "step 3: could not issue the control API credentials"
+        [ "$(api_refresh_state "$SCRATCH/http/api-control")" = accepted ] \
+            || step_fail "step 3: a live API refresh token was not accepted"
     fi
 }
 
