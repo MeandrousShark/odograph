@@ -1983,11 +1983,12 @@ def test_restore_failed_load_with_a_checked_empty_database_can_be_retried(tmp_pa
         {"FAKE_PG_RESTORE_EXIT": "1", "FAKE_SESSION_STATE": ""},
         {"FAKE_PG_RESTORE_EXIT": "1", "FAKE_CUT_OUTPUT": "load"},
         {"FAKE_CUT_OUTPUT": "load"},
+        {"FAKE_PG_RESTORE_EXIT": "1", "FAKE_TOC_CONTENT": "1; 0 0 BLOB - 16400 mileage"},
         {"FAKE_CLIENT_EXIT": "125"},
     ],
     ids=[
         "holds-data", "no-answer", "session-open", "session-unknown", "no-marker",
-        "success-without-marker", "client-fails-after-success",
+        "success-without-marker", "no-table-to-look-for", "client-fails-after-success",
     ],
 )
 def test_restore_never_claims_an_unchecked_rollback(tmp_path, overrides):

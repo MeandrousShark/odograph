@@ -131,8 +131,29 @@ read_toc() {
     ' <<< "$output"
 }
 
-toc_has_ledger() {
-    awk '$4 == "TABLE" && $5 == "public" && $6 == "schema_migrations" { found = 1 } END { exit !found }' <<< "$toc"
+# Reads the contents once into words such as "schema:tiger ". A failed read must
+# not look like a missing entry, which would skip a check that depends on it.
+read_toc_entries() {
+    toc_entries="$(awk '
+        $4 == "EXTENSION" { printf "extension:%s ", $6 }
+        $4 == "SCHEMA" { printf "schema:%s ", $6 }
+        $4 == "TABLE" && $5 == "public" { printf "table:%s ", $6 }
+        END { print "end" }
+    ' <<< "$toc")" || toc_entries=""
+    case "$toc_entries" in
+        *end) ;;
+        *)
+            echo "error: could not read the archive's table of contents; nothing was changed." >&2
+            exit 1
+            ;;
+    esac
+}
+
+toc_has() {
+    case " $toc_entries" in
+        *" $1 "*) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 # Prints the highest version in the archive's own migration ledger, 0 for an
@@ -168,7 +189,7 @@ read_archive_version() {
 # Sets archive_version, empty when the archive predates the migration ledger.
 load_archive_version() {
     archive_version=""
-    toc_has_ledger || return 0
+    toc_has table:schema_migrations || return 0
     if ! archive_version="$(read_archive_version)"; then
         echo "error: could not read the schema version from $ARCHIVE; nothing was changed. The archive may be damaged." >&2
         exit 1
@@ -187,6 +208,7 @@ if [ "$VERIFY_ONLY" -eq 1 ]; then
     }
     member_count="$(printf '%s\n' "$toc" | wc -l | tr -d '[:space:]')"
     echo "Archive structure OK: $member_count line(s) in the table of contents."
+    read_toc_entries
     load_archive_version
     echo "Archive schema version: ${archive_version:-none, it predates any migration}"
     exit 0
@@ -426,11 +448,12 @@ load_session_ended() {
     return 1
 }
 
-# Says that nothing was restored only when that has been checked.
+# Says that nothing was restored only when that has been checked. The load is one
+# transaction, so a missing table proves the rollback if the archive has tables.
 report_failed_load() {
     # Anything else the Compose frontend printed may explain the failure.
     awk '$1 != "odograph-restore-exit"' "$load_output" >&2 || true
-    if [ -n "$load_result" ] && [ "$load_result" != "0" ] && load_session_ended && [ "$(target_state)" = "empty" ]; then
+    if [ -n "$load_result" ] && [ "$load_result" != "0" ] && [[ " $toc_entries" == *" table:"* ]] && load_session_ended && [ "$(target_state)" = "empty" ]; then
         echo "error: the restore failed and nothing was restored. Fix the problem shown above, then run the same command again." >&2
         return
     fi
@@ -468,23 +491,14 @@ if ! toc="$(read_toc)"; then
     exit 1
 fi
 echo "Archive structure OK."
-
-toc_has_extension() {
-    local extension="$1"
-    awk -v extension="$extension" '$4 == "EXTENSION" && $6 == extension { found = 1 } END { exit !found }' <<< "$toc"
-}
-
-toc_has_schema() {
-    local schema="$1"
-    awk -v schema="$schema" '$4 == "SCHEMA" && $6 == schema { found = 1 } END { exit !found }' <<< "$toc"
-}
+read_toc_entries
 
 bootstrap_sql=""
-if toc_has_extension postgis_tiger_geocoder; then
-    toc_has_schema tiger || bootstrap_sql+=$'CREATE SCHEMA IF NOT EXISTS tiger;\n'
-    toc_has_schema tiger_data || bootstrap_sql+=$'CREATE SCHEMA IF NOT EXISTS tiger_data;\n'
+if toc_has extension:postgis_tiger_geocoder; then
+    toc_has schema:tiger || bootstrap_sql+=$'CREATE SCHEMA IF NOT EXISTS tiger;\n'
+    toc_has schema:tiger_data || bootstrap_sql+=$'CREATE SCHEMA IF NOT EXISTS tiger_data;\n'
 fi
-if toc_has_extension postgis_topology && ! toc_has_schema topology; then
+if toc_has extension:postgis_topology && ! toc_has schema:topology; then
     bootstrap_sql+=$'CREATE SCHEMA IF NOT EXISTS topology;\n'
 fi
 
@@ -512,7 +526,7 @@ if [ -n "$archive_version" ]; then
 fi
 
 owned_archive=0
-if toc_has_schema odograph_service; then
+if toc_has schema:odograph_service; then
     owned_archive=1
     # Use the matching app image as a one-off tool; never start its server or
     # apply migrations while reconstructing the archived security contract.
