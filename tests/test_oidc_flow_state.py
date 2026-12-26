@@ -436,11 +436,10 @@ def _login_route_app(monkeypatch):
     app = FastAPI()
     app.state.config = SimpleNamespace(
         dev_no_auth=False, oidc_issuer="https://idp.example/", initial_admin_signup=False,
-        allowed_email="",
+        allowed_email="", mobile_signin=False,
     )
     app.state.oauth = _real_oauth()
     app.state.control_pool = object()
-    app.state.runtime_pool = object()
     app.add_middleware(SessionMiddleware, secret_key="test-secret", https_only=False)
     app.include_router(auth.make_router())
 
@@ -464,12 +463,12 @@ SIGNED_IN = {
 }
 
 
-def _visit_login_route(app, session):
+def _visit_login_route(app, session, headers=None):
     async def run():
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             await client.post("/test/session", json=session)
-            response = await client.get("/login/oidc")
+            response = await client.get("/login/oidc", headers=headers)
             return response, (await client.get("/test/session")).json()
 
     return asyncio.run(run())
@@ -503,6 +502,28 @@ def test_login_route_sends_a_valid_session_on_without_touching_it(monkeypatch, d
     assert response.status_code == 303
     assert response.headers["location"] == destination
     assert session == SIGNED_IN
+
+
+def test_login_route_ignores_the_page_account_header(monkeypatch):
+    app = _login_route_app(monkeypatch)
+    _stub_account(monkeypatch, ACCOUNT)
+
+    response, session = _visit_login_route(app, SIGNED_IN, {"X-Odograph-Account": "8"})
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/"
+    assert session == SIGNED_IN
+
+
+def test_login_route_adds_nothing_to_a_valid_session(monkeypatch):
+    app = _login_route_app(monkeypatch)
+    _stub_account(monkeypatch, ACCOUNT)
+    bare = {"account_id": 7, "auth_version": 2}
+
+    response, session = _visit_login_route(app, bare)
+
+    assert response.status_code == 303
+    assert session == bare
 
 
 STALE_SESSIONS = [
