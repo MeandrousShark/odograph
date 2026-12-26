@@ -122,10 +122,12 @@ def test_every_row_action_works_with_the_token_the_place_page_rendered():
         assert await _value(state, "SELECT category::text FROM trips WHERE id = %s", kept) == "personal"
         await _assert_page_agrees(state, place)
 
-        await _act(state, place, f"/trips/{kept}/edit", **EDIT)
+        edited = await _act(state, place, f"/trips/{kept}/edit", **EDIT)
+        assert edited.headers["x-archive-write"] == "success"
         assert await _value(state, "SELECT purpose FROM trips WHERE id = %s", kept) == "Visit"
 
-        await _act(state, place, f"/trips/{kept}/warnings/acknowledge")
+        acknowledged = await _act(state, place, f"/trips/{kept}/warnings/acknowledge")
+        assert acknowledged.headers["x-archive-write"] == "success"
 
         await _act(state, place, f"/trips/{gone}/delete", fragment="true")
         assert await _value(state, "SELECT id FROM trips WHERE id = %s", gone) is None
