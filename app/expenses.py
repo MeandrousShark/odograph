@@ -209,47 +209,6 @@ class OdometerSpan:
     interpolated: bool
 
 
-# An anchor is the odometer value at a year boundary, the outermost reading it
-# used, and whether the value was estimated.
-_Anchor = tuple[Decimal, dict, bool]
-
-
-def _start_anchor(
-    year_start: datetime, next_year_start: datetime,
-    before: dict | None, after: dict | None, first_trip: datetime | None,
-) -> _Anchor | None:
-    if before is not None and before["recorded_at"] == year_start:
-        return _decimal(before["odometer_m"]), before, False
-    if before is not None:
-        value = _interpolate(year_start, before, after) if after is not None else None
-        return None if value is None else (value, before, True)
-    if (
-        after is not None
-        and after["recorded_at"] < next_year_start
-        and (first_trip is None or first_trip >= after["recorded_at"])
-    ):
-        return _decimal(after["odometer_m"]), after, True
-    return None
-
-
-def _end_anchor(
-    year_start: datetime, next_year_start: datetime,
-    before: dict | None, after: dict | None, last_trip: datetime | None,
-) -> _Anchor | None:
-    if after is not None and after["recorded_at"] == next_year_start:
-        return _decimal(after["odometer_m"]), after, False
-    if after is not None:
-        value = _interpolate(next_year_start, before, after) if before is not None else None
-        return None if value is None else (value, after, True)
-    if (
-        before is not None
-        and before["recorded_at"] >= year_start
-        and (last_trip is None or last_trip <= before["recorded_at"])
-    ):
-        return _decimal(before["odometer_m"]), before, True
-    return None
-
-
 def odometer_span(
     year_start: datetime,
     next_year_start: datetime,
@@ -268,27 +227,83 @@ def odometer_span(
     and last_trip are the vehicle's earliest and latest counted trip starts
     in the year.
     """
-    start = _start_anchor(year_start, next_year_start, start_before, start_after, first_trip)
-    end = _end_anchor(year_start, next_year_start, end_before, end_after, last_trip)
-    if start is None or end is None:
+    interpolated = False
+    if start_before is not None and start_before["recorded_at"] == year_start:
+        start_m, first_used = _decimal(start_before["odometer_m"]), start_before
+    elif start_before is not None:
+        if start_after is None:
+            return None
+        start_m = _interpolate(year_start, start_before, start_after)
+        if start_m is None:
+            return None
+        first_used, interpolated = start_before, True
+    elif (
+        start_after is not None
+        and start_after["recorded_at"] < next_year_start
+        and (first_trip is None or first_trip >= start_after["recorded_at"])
+    ):
+        start_m, first_used, interpolated = _decimal(start_after["odometer_m"]), start_after, True
+    else:
         return None
-    start_m, first_used, start_estimated = start
-    end_m, last_used, end_estimated = end
+
+    if end_after is not None and end_after["recorded_at"] == next_year_start:
+        end_m, last_used = _decimal(end_after["odometer_m"]), end_after
+    elif end_after is not None:
+        if end_before is None:
+            return None
+        end_m = _interpolate(next_year_start, end_before, end_after)
+        if end_m is None:
+            return None
+        last_used, interpolated = end_after, True
+    elif (
+        end_before is not None
+        and end_before["recorded_at"] >= year_start
+        and (last_trip is None or last_trip <= end_before["recorded_at"])
+    ):
+        end_m, last_used, interpolated = _decimal(end_before["odometer_m"]), end_before, True
+    else:
+        return None
     if first_used is last_used:
         # One reading at both boundaries measures no span.
         return None
-    return OdometerSpan(start_m, end_m, first_used, last_used, start_estimated or end_estimated)
+    return OdometerSpan(start_m, end_m, first_used, last_used, interpolated)
+
+
+def _elapsed(first: datetime, second: datetime) -> timedelta:
+    """Real time between two moments. Unlike converting both to UTC, this
+    cannot overflow at the ends of the calendar."""
+    wall = first.replace(tzinfo=None) - second.replace(tzinfo=None)
+    return abs(wall - (first.utcoffset() - second.utcoffset()))
 
 
 def _missing_anchor_reason(
-    boundary: datetime, before: dict | None, after: dict | None, trips_outside: bool,
-) -> str:
-    """Why a boundary has no odometer value. trips_outside says that trips
-    beyond the only reading are what kept it from standing in."""
-    def away(row: dict) -> timedelta:
-        return abs(_utc(row["recorded_at"]) - _utc(boundary))
+    boundary: datetime, before: dict | None, after: dict | None,
+    stand_in: dict | None, trips_beyond: bool,
+) -> str | None:
+    """Why odometer_span has no value at a boundary, or None when it has one.
 
-    nearest = min((row for row in (before, after) if row is not None), key=away)
+    Follows its rules from the reading times alone, never their values.
+    stand_in is the only reading when it lies inside the year, and
+    trips_beyond says trips on its far side keep it from being used.
+    """
+    rows = [row for row in (before, after) if row is not None]
+    if not rows or any(row["recorded_at"] == boundary for row in rows):
+        return None
+
+    def away(row: dict) -> timedelta:
+        return _elapsed(row["recorded_at"], boundary)
+
+    nearest = min(rows, key=away)
+    if len(rows) == 2:
+        if away(nearest) <= ANCHOR_WINDOW:
+            return None
+        detail = ""
+    elif stand_in is not None:
+        if not trips_beyond:
+            return None
+        detail = f", with trips {'after' if after is None else 'before'} it"
+    else:
+        detail = f", with none {'after' if after is None else 'before'} that date"
     side = "before" if nearest is before else "after"
     # Never rounded up or down: a reading minutes past the anchor window must
     # not read as inside it.
@@ -297,12 +312,6 @@ def _missing_anchor_reason(
         distance = "less than a day"
     else:
         distance = f"{'more than ' if rest else ''}{days} {'day' if days == 1 else 'days'}"
-    if before is not None and after is not None:
-        detail = ""
-    elif trips_outside:
-        detail = f", with trips {'after' if after is None else 'before'} it"
-    else:
-        detail = f", with none {'after' if after is None else 'before'} that date"
     return (
         f"No odometer value for January 1, {boundary.year}: the nearest reading is "
         f"{distance} {side}{detail}."
@@ -325,27 +334,37 @@ def provisional_reason(
 
     span is what odometer_span returned for the same inputs; a span given
     here is one the caller refused. None when the vehicle has no readings.
+    Works for any stored reading, including one that is not a finite number.
     """
     if span is not None:
         if rollback:
             return "An odometer reading is lower than the one before it."
+        if span.start_m.is_nan() or span.end_m.is_nan():
+            return "The odometer readings cannot be compared."
         if span.end_m <= span.start_m:
-            return "The odometer did not increase over the year."
-        return "The odometer distance is smaller than the recorded business miles."
+            return "The readings used for the comparison show no increase."
+        return "The odometer distance used for the comparison is smaller than the recorded business miles."
     if start_before is None and start_after is None:
         return None
-    reasons = []
-    if _start_anchor(year_start, next_year_start, start_before, start_after, first_trip) is None:
-        reasons.append(_missing_anchor_reason(
-            year_start, start_before, start_after,
-            start_before is None and start_after["recorded_at"] < next_year_start,
-        ))
-    if _end_anchor(year_start, next_year_start, end_before, end_after, last_trip) is None:
-        reasons.append(_missing_anchor_reason(
-            next_year_start, end_before, end_after,
-            end_after is None and end_before["recorded_at"] >= year_start,
-        ))
-    return " ".join(reasons) or "One odometer reading serves both ends of the year, so it measures no distance."
+    first = last = None
+    if start_before is None and start_after["recorded_at"] < next_year_start:
+        first = start_after
+    if end_after is None and end_before is not None and end_before["recorded_at"] >= year_start:
+        last = end_before
+    reasons = [
+        _missing_anchor_reason(
+            year_start, start_before, start_after, first,
+            first is not None and first_trip is not None and first_trip < first["recorded_at"],
+        ),
+        _missing_anchor_reason(
+            next_year_start, end_before, end_after, last,
+            last is not None and last_trip is not None and last_trip > last["recorded_at"],
+        ),
+    ]
+    return (
+        " ".join(reason for reason in reasons if reason)
+        or "One odometer reading serves both ends of the year, so it measures no distance."
+    )
 
 
 def build_expense_report(

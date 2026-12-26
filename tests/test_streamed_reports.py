@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from openpyxl import load_workbook
 
-from app.expenses import build_expense_report, comparison_caveat_lines
+from app.expenses import OdometerSpan, build_expense_report, comparison_caveat_lines, provisional_reason
 from app.export import to_report_xlsx, to_range_report_xlsx
 from app.odometer import OdometerReading, vehicle_coverage_for_report
 from app.preparation_resources import SpoolReservation, ResourceBudget
@@ -464,9 +464,9 @@ JAN_26, JAN_27 = 'No odometer value for January 1, 2026: ', 'No odometer value f
     # Refused spans.
     ([((2026, 1, 1), 1000), ((2026, 6, 1), 900), ((2027, 1, 1), 9000)],
      'An odometer reading is lower than the one before it.'),
-    ([((2026, 1, 1), 1000), ((2027, 1, 1), 1000)], 'The odometer did not increase over the year.'),
+    ([((2026, 1, 1), 1000), ((2027, 1, 1), 1000)], 'The readings used for the comparison show no increase.'),
     ([((2026, 1, 1), 1000), ((2027, 1, 1), 1010)],
-     'The odometer distance is smaller than the recorded business miles.'),
+     'The odometer distance used for the comparison is smaller than the recorded business miles.'),
 ])
 def test_provisional_year_says_why_on_the_annual_page_only(tmp_path, points, reason):
     from app.api_expenses import ExpenseComparison as ApiComparison
@@ -520,6 +520,41 @@ def test_reason_for_a_reading_hours_from_the_boundary(tmp_path):
     readings = [_odo(_local(2025, 12, 31, 18), 100)]
     reason = _both(tmp_path, _year_trips(), [], readings).provisional_reason
     assert JAN_26 + 'the nearest reading is less than a day before, with none after that date.' in reason
+
+
+def test_equal_readings_inside_the_year_claim_nothing_about_the_whole_year(tmp_path):
+    readings = [_odo(_local(2026, 3, 1), 5000), _odo(_local(2026, 9, 1), 5000)]
+    line = _both(tmp_path, [_counted(_local(2026, 6, 1), 10)], [], readings)
+    _provisional(line, invalid=True)
+    assert line.provisional_reason == 'The readings used for the comparison show no increase.'
+
+
+@pytest.mark.parametrize('miles', [float('inf'), float('-inf'), float('nan'), 1e305])
+def test_unusable_start_leaves_a_non_finite_end_reading_unread(tmp_path, miles):
+    # A trip before the first reading leaves no start value, so the end is
+    # never estimated and an infinite reading there cannot fail the report.
+    readings = [_odo(_local(2026, 12, 20), miles), _odo(_local(2027, 1, 3), 9000)]
+    if miles != miles:
+        readings.pop()  # The rollback check compares neighbors.
+    line = _both(tmp_path, [_counted(_local(2026, 3, 1), 10)], [], readings)
+    _provisional(line)
+    assert line.provisional_reason == JAN_26 + 'the nearest reading is 353 days after, with trips before it.'
+
+
+@pytest.mark.parametrize('rollback', [True, False])
+@pytest.mark.parametrize('end', ['NaN', 'sNaN', 'Infinity', '-Infinity', '1E+400', '5'])
+@pytest.mark.parametrize('start', ['NaN', 'sNaN', 'Infinity', '-Infinity', '1E+400', '5'])
+def test_reason_for_a_refused_span_never_raises(start, end, rollback):
+    span = OdometerSpan(Decimal(start), Decimal(end), {}, {}, False)
+    assert provisional_reason(span, rollback, _local(2026, 1, 1), _local(2027, 1, 1), *[None] * 6)
+
+
+@pytest.mark.parametrize('stamp', [datetime.min, datetime.max])
+def test_reason_for_a_reading_at_the_end_of_the_calendar_never_raises(stamp):
+    row = {'recorded_at': stamp.replace(tzinfo=TZ), 'odometer_m': 1.0}
+    early = stamp == datetime.min
+    sides = (row, None, row, None) if early else (None, row, None, row)
+    assert JAN_26 in provisional_reason(None, False, _local(2026, 1, 1), _local(2027, 1, 1), *sides, None, None)
 
 
 @pytest.mark.parametrize(('points', 'status'), [
