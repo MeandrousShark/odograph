@@ -24,6 +24,7 @@ upgraded from a release before 1.0; see
 
 | Variable | Default | Effect |
 |---|---|---|
+| `COMPOSE_PROJECT_NAME` | the directory name (generated from it) | Compose project, which names the containers and the database volume. Changing it starts a new, empty database. See [Rename or move the directory](upgrading.md#rename-or-move-the-directory). |
 | `POSTGRES_PASSWORD` | generated, required | Password of the Compose database role `mileage`; Compose builds `DATABASE_URL` from it. Keep it URI-safe. |
 | `DATABASE_URL` | set by `compose.yaml` | Privileged database URL for migrations, role setup and backups. Under Compose, a value in `.env` is overridden. |
 | `DISPLAY_TZ` | `UTC` (`.env.example`: `America/New_York`) | IANA timezone suggested at first-account setup and given to `create-admin`; upgrade import. An invalid name stops startup. |

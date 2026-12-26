@@ -61,8 +61,8 @@ run Compose:
 scripts/restore_database.sh --verify-only backups/mileage-20260719T030000Z.dump
 ```
 
-This checks the archive against its `.sha256` and reads its table of
-contents. It needs the `db` service running and changes no database. Run it
+This checks the archive against its `.sha256`, reads its table of contents and
+prints its schema version. It needs the `db` service running and changes no database. Run it
 after each backup you rely on and before a restore. Only a
 [restore drill](#restore-drill) proves the archive restores.
 
@@ -88,12 +88,20 @@ A [minimal Compose installation](install-compose.md#add-these-later) skips
 
 The script refuses to run while the app is running or its state is unclear,
 and refuses a database that already holds application data. It checks the
-archive's `.sha256` first, which must sit beside it. It needs free temporary
-space for two uncompressed SQL copies of the archive. The data loads in one
-transaction, so a failure leaves the database empty. It then recreates the
-restricted roles and validates the security contract, and prints the
-restored schema version. Starting the app runs any migrations the release
+archive's `.sha256` first, which must sit beside it. It refuses an archive
+newer than the installed release before changing anything; use the release that
+made the backup, or a later one. The data loads in one transaction. It then
+recreates the restricted roles and validates the security contract, and prints
+the restored schema version. Starting the app runs any migrations the release
 adds.
+
+If the load fails, the script checks the database and says which applies:
+
+- **Nothing was restored.** Fix the problem it shows and run the command again.
+- **The result is unclear**, for example after Ctrl+C or a lost connection.
+  Keep the app stopped, run `docker compose restart db`, then run the command
+  again. If it refuses because the database is not empty, restore into a new
+  project as in [Disaster recovery](#disaster-recovery).
 
 If the script reports that data was restored but security validation failed,
 the restore did not succeed. Keep the app stopped and restore into another
@@ -121,7 +129,10 @@ for example in a password manager. Without it:
   its `GEOCODE_NOMINATIM_URL`.
 
 If `.env` is gone, run `scripts/generate_env.sh` and put back each setting
-you used ([Configuration reference](configuration.md)). A minimal install
+you used ([Configuration reference](configuration.md)). The database volume is
+named after the Compose project. If it still exists, find it with
+`docker volume ls`: for `odograph_dbdata`, set `COMPOSE_PROJECT_NAME=odograph`
+in `.env` before starting, or Odograph starts with a new, empty database. A minimal install
 has no such script: write `.env` from `.env.example` as its
 [install block](install-compose.md#install) does. The restored data is
 unaffected.
