@@ -471,6 +471,25 @@ def test_an_archive_from_before_the_service_schema_has_its_versions_advanced(tmp
     assert seen[0][1] != seen[1][1]
 
 
+def test_an_archive_whose_accounts_have_no_version_column_is_restored(tmp_path, server):
+    server.recreate()
+    server.sql(
+        "CREATE TABLE schema_migrations (version int PRIMARY KEY, applied_at timestamptz DEFAULT now());"
+        "INSERT INTO schema_migrations (version) VALUES (1);"
+        "CREATE TABLE accounts (id int PRIMARY KEY, email text NOT NULL);"
+        "INSERT INTO accounts VALUES (1, 'one@example.invalid'), (2, 'two@example.invalid')"
+    )
+    archive = _podman("exec", server.container, "pg_dump", "-U", "mileage", "-d", "mileage", "-Fc")
+    server.recreate()
+
+    result = _restore(tmp_path, server, archive)
+
+    assert result.returncode == 0, result.stderr
+    assert "Restore complete" in result.stdout
+    assert server.sql("SELECT string_agg(id || ' ' || email, ',' ORDER BY id) FROM accounts") == (
+        "1 one@example.invalid,2 two@example.invalid")
+
+
 def test_a_version_past_the_column_range_stops_the_restore(tmp_path, server):
     archive = _plain_accounts_dump(server, str(2**63 - MINIMUM_STEP))
 
