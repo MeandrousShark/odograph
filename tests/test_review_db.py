@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import html
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -537,6 +539,45 @@ def test_review_skip_and_exclusion_write_nothing_when_nothing_changed(action):
     asyncio.run(_with_pool(scenario))
 
 
+async def _posted_text(pool, name: str) -> str:
+    """What a browser posts for an untouched text input on the first card: its
+    `value`, less the line breaks a single-line input drops."""
+    page = await REVIEW_PAGE(_request(pool), {"sub": "test"}, "", "", "", "")
+    field = re.search(rf'<input[^>]*? name="{name}" value="([^"]*)"', page.body.decode())
+    return re.sub(r"[\r\n]", "", html.unescape(field.group(1)))
+
+
+@pytest.mark.parametrize("action", ["skip", "exclusion"])
+@pytest.mark.parametrize(("purpose", "notes"), [
+    (" Client visit ", None), (None, "\tGate code  "), (" A & B ", " Line one\r\nline two\n"),
+    ("   ", ""), ("", "   "),
+])
+def test_review_skip_and_exclusion_keep_untouched_text_as_imported(action, purpose, notes):
+    async def scenario(pool):
+        async with pool.connection() as conn:
+            trip_id = await _insert_trip(conn, BASE)
+        await _store(pool, trip_id, purpose=purpose, notes=notes, tag_source="rule")
+        before = await _stored(pool, trip_id)
+        untouched = {name: await _posted_text(pool, name) for name in ("purpose", "notes")}
+        assert await _act(pool, action, trip_id, **untouched) is False
+        assert await _stored(pool, trip_id) == before
+
+        # Another field's edit is written without them.
+        assert await _act(pool, action, trip_id, exclusion="not_deductible", **untouched)
+        after = await _stored(pool, trip_id)
+        assert after.pop("updated_at") > before.pop("updated_at")
+        assert after == {**before, "exclusion": "not_deductible"}
+
+        # An edit is still trimmed, and an edited purpose is a person's.
+        await _act(pool, action, trip_id, purpose=" Edited ", notes=" Edited too ")
+        edited = await _stored(pool, trip_id)
+        assert (edited["purpose"], edited["notes"], edited["tag_source"]) == (
+            "Edited", "Edited too", "human",
+        )
+
+    asyncio.run(_with_pool(scenario))
+
+
 @pytest.mark.parametrize("action", ["skip", "exclusion"])
 def test_review_skip_and_exclusion_refuse_bad_values_and_missing_trips(action):
     async def scenario(pool):
@@ -565,11 +606,21 @@ def test_review_skip_wins_over_a_field_save_still_in_flight():
         await _store(pool, trip_id, notes="Shown")
         async with pool.connection() as conn:
             await conn.execute("UPDATE trips SET notes = 'In flight' WHERE id = %s", (trip_id,))
+            holder = conn.info.backend_pid
             # The value Skip carries matches the row as last committed, so it
             # is written only if Skip compares after the other save commits.
             skip = asyncio.create_task(_act(pool, "skip", trip_id, notes="Shown"))
-            done, _ = await asyncio.wait({skip}, timeout=0.5)
-            assert not done
+            while True:
+                assert not skip.done()
+                # A new transaction each time: pg_stat_activity is a snapshot.
+                async with pool.admin_pool.connection() as probe:
+                    waiting = await (await probe.execute(
+                        "SELECT 1 FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid)) "
+                        "AND query LIKE '%%FROM trips%%FOR UPDATE'", (holder,),
+                    )).fetchone()
+                if waiting:
+                    break
+                await asyncio.sleep(0.02)
         assert await skip is True
         assert (await _stored(pool, trip_id))["notes"] == "Shown"
 

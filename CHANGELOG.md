@@ -32,8 +32,8 @@ reproduced here.
 - A restore refuses an archive newer than the installed release before it
   changes anything, instead of failing after the data is loaded.
 - A purpose saved by **Skip** or the exclusion field on Review is no longer
-  replaced by an auto-tag rule. When nothing on the card changed, they no
-  longer write to the trip.
+  replaced by an auto-tag rule. Purpose and notes you did not edit are kept as
+  stored, and when nothing on the card changed, the trip is not written.
 - Editing a manual trip keeps its exact stored times and distance unless you
   change them. Saving only its notes, for example, rounded the distance to a
   tenth of a mile and dropped the seconds.
