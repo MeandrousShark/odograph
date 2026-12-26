@@ -94,15 +94,18 @@ any other topology. Then connect a phone with [OwnTracks](owntracks.md) or
   [cosign](https://docs.sigstore.dev/cosign/system_config/installation/)
   signature is not checked. The full checkout's `scripts/verify_image.sh`
   does that; to follow `v1` with a signature check, run the copy attached to
-  the release ([Upgrading](#upgrading)).
+  the release ([Upgrading](#upgrading)). Going back to an earlier release is
+  the exception: it verifies that release's image
+  ([Rollback](upgrading.md#rollback)).
 - **The upgrade drill**: `upgrade_check.sh` needs a full checkout.
 
 ## Add these later
 
 Download from the same release into the directory holding `compose.yaml`,
 `chmod 700 ./*.sh`, and run each as `./NAME.sh` from there where its guide
-says `scripts/NAME.sh`. Skip `scripts/verify_image.sh`: this `compose.yaml`
-pulls the pinned image itself. First set
+says `scripts/NAME.sh`. Skip `scripts/verify_image.sh`, except in a
+[rollback](upgrading.md#rollback): this `compose.yaml` pulls the pinned image
+itself. First set
 `RAW=https://raw.githubusercontent.com/MeandrousShark/odograph/vX.Y.Z/scripts`.
 
 | Add | Download | Guide |
@@ -122,8 +125,10 @@ then `podman-compose up -d --force-recreate app`. The test track also needs
 Read the notes of every release up to the target. If they change the
 database image, stop and follow
 [Database image changes](upgrading.md#database-image-changes) instead.
-Otherwise, with the backup and restore scripts in place and `vX.Y.Z` set to
-the target:
+Otherwise, with the backup and restore scripts in place, run `mkdir -p backups`
+and record the running image
+([Before any upgrade](upgrading.md#before-any-upgrade)). Then run this with
+`vX.Y.Z` set to the target:
 
 ```sh
 (
@@ -145,10 +150,11 @@ the target:
 
 If the wait gives up after 3 minutes, read `docker compose logs app`. Once
 the app is healthy, download the new release's copies of your scripts.
-Migrations are forward-only: going back
-means restoring that backup with `compose.yaml.previous` into a fresh project
-([Rollback](upgrading.md#rollback)), losing everything written after it. To
-follow `v1` instead, the `compose.override.yaml` from
+Migrations are forward-only: going back means restoring that backup into a
+fresh project with the previous release's `compose.yaml` and a verified image
+([Rollback](upgrading.md#rollback)), losing everything written after it.
+
+To follow `v1` instead, the `compose.override.yaml` from
 [Track `v1`](upgrading.md#track-v1) works on this layout too. Its signature
 check needs `verify_image.sh` from the release, run as
 `./verify_image.sh --track v1`:
