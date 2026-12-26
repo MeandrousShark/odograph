@@ -445,7 +445,7 @@ def test_each_restore_ends_every_earlier_session_and_api_grant(tmp_path, server,
 
 
 def _plain_accounts_dump(server: _Database, version: str) -> bytes:
-    """An archive with accounts but no service schema, as v0.8 to v0.10 made."""
+    """An archive with accounts but no service schema, as v0.8 to v0.11 made."""
     server.recreate()
     server.sql(
         "CREATE TABLE schema_migrations (version int PRIMARY KEY, applied_at timestamptz DEFAULT now());"

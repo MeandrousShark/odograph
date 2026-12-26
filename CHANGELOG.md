@@ -27,8 +27,9 @@ reproduced here.
   another image than the one it checked: an app `pull_policy` other than
   `never` or `missing`, another default Compose file beside `compose.yaml`
   such as `docker-compose.yml` or `podman-compose.yaml` (unless `COMPOSE_FILE`
-  is exported), and a `COMPOSE_PROJECT_DIR` that names another directory. With
-  `COMPOSE_ENV_FILES` set it asks Compose what will run.
+  is exported), a `COMPOSE_PROJECT_DIR` that names another directory, and,
+  without an override, an app service in `compose.yaml` that uses a YAML merge
+  key or `extends`. With `COMPOSE_ENV_FILES` set it asks Compose what will run.
 - Going back to an earlier release is now a pinned, verified restore on every
   install, also one that follows `v1`, and uses the newest release's scripts.
   Record the running version and digest before you upgrade
@@ -43,7 +44,7 @@ reproduced here.
   changes anything, instead of failing after the data is loaded.
 - Restoring one backup twice no longer lets a browser session or signed-in app
   from the first restore work after the second. A restore of a backup from
-  v0.8 to v0.10 now signs out old browser sessions too.
+  v0.8 to v0.11 now signs out old browser sessions too.
 - `scripts/restore_database.sh` refuses an archive that changed after it was
   checked, and exits with an error when one changed during the load.
 - The database image and restore steps in the guides stop when the app image
