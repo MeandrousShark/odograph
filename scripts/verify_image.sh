@@ -18,9 +18,15 @@
 # anything is pulled, pulls that one digest, and only then moves the local
 # v1 tag to it.
 #
-# When an override is in effect (an override file beside compose.yaml, or
-# COMPOSE_FILE set in the environment or in .env), the app service Compose renders must run the verified
-# image and must not build one.
+# When an override is in effect (an override file beside compose.yaml,
+# COMPOSE_FILE set in the environment or in .env, or COMPOSE_ENV_FILES set),
+# the app service Compose renders must run the verified image and must not
+# build one. With or without an override, its pull_policy must be never or
+# missing, so that starting it cannot replace the image checked here.
+#
+# Compose frontends differ in which files they pick up by default. Unless
+# COMPOSE_FILE is set in the environment, any other default Compose file
+# beside compose.yaml is refused.
 #
 # Env vars:
 #   CONTAINER_RUNTIME   override engine autodetection (docker, else podman)
@@ -33,6 +39,13 @@ IDENTITY_REPO="MeandrousShark/odograph"
 OIDC_ISSUER="https://token.actions.githubusercontent.com"
 BASE_FILE="compose.yaml"
 OVERRIDE_FILES=(compose.override.yaml compose.override.yml docker-compose.override.yaml docker-compose.override.yml)
+# podman-compose merges each of these into compose.yaml when it exists.
+OTHER_COMPOSE_FILES=(
+    compose.yml docker-compose.yaml docker-compose.yml
+    podman-compose.yaml podman-compose.yml
+    container-compose.yaml container-compose.yml
+    container-compose.override.yaml container-compose.override.yml
+)
 
 # Release tags are vX.Y.Z with an optional prerelease suffix. Floating
 # aliases such as v1, v0.11 and latest do not match.
@@ -55,9 +68,12 @@ on any failure. Requires cosign and docker (or podman).
                      v1 in the registry against a stable v1.x.y release,
                      pull that digest, then move the local v1 tag to it
 
-With an override file beside compose.yaml, or COMPOSE_FILE set (also in
-.env), it also asks Compose for the app image it will run (this needs .env)
-and refuses when that image is not the verified one or the app is built.
+With an override file beside compose.yaml, COMPOSE_FILE set (also in .env) or
+COMPOSE_ENV_FILES set, it also asks Compose for the app image it will run
+(this needs .env) and refuses when that image is not the verified one or the
+app is built. It always refuses an app pull_policy other than never or
+missing, and, unless COMPOSE_FILE is exported, any other default Compose file
+beside compose.yaml.
 
 Set CONTAINER_RUNTIME to choose the engine; otherwise docker is used when
 present, else podman. Set COMPOSE_CMD to choose the Compose command.
@@ -143,9 +159,27 @@ env_sets_compose_file() {
     return 1
 }
 
+# A frontend may read files that this script would not know about. Only
+# COMPOSE_FILE in the environment settles the choice for every frontend:
+# podman-compose picks its files before it reads .env.
+check_compose_files() {
+    local file
+    if [ -d "${COMPOSE_PROJECT_DIR:-}" ] && ! [ "$COMPOSE_PROJECT_DIR" -ef . ]; then
+        die "COMPOSE_PROJECT_DIR names another directory ($COMPOSE_PROJECT_DIR), and Compose may read its files there. Unset it, or run this from that directory."
+    fi
+    [ -z "${COMPOSE_FILE:-}" ] || return 0
+    for file in "${OTHER_COMPOSE_FILES[@]}"; do
+        if [ -e "$file" ] || [ -L "$file" ]; then
+            die "$file is beside $BASE_FILE, and Compose may merge it. Remove it, or export COMPOSE_FILE with the files you mean to run."
+        fi
+    done
+}
+
 override_in_effect() {
     local file
     [ -n "${COMPOSE_FILE:-}" ] && return 0
+    # Docker Compose reads COMPOSE_FILE from the files this names, too.
+    [ -n "${COMPOSE_ENV_FILES:-}" ] && return 0
     env_sets_compose_file && return 0
     for file in "${OVERRIDE_FILES[@]}"; do
         if [ -e "$file" ] || [ -L "$file" ]; then
@@ -155,11 +189,19 @@ override_in_effect() {
     return 1
 }
 
-# Reads the app service from full `config` output, which both Compose
-# frontends print (podman-compose 1.3.0 has no `config --images`). Prints
-# "image <ref>" and, for any build key, "build".
+# Reads the app service from compose.yaml or from full `config` output, which
+# both Compose frontends print (podman-compose 1.3.0 has no `config --images`).
+# Prints "image <ref>", "pull_policy <value>" and, for any build key, "build".
 rendered_app() {
     awk -v q="'" '
+        function unquote(value,   first) {
+            sub(/^[^:]*:[[:space:]]*/, "", value)
+            sub(/[[:space:]]+(#.*)?$/, "", value)
+            first = substr(value, 1, 1)
+            if (length(value) >= 2 && (first == "\"" || first == q) && substr(value, length(value), 1) == first)
+                value = substr(value, 2, length(value) - 2)
+            return value
+        }
         /^[[:space:]]*(#.*)?$/ { next }
         {
             match($0, /^ */)
@@ -174,16 +216,20 @@ rendered_app() {
         key_depth < 0 { key_depth = depth }
         depth != key_depth { next }
         text ~ /^build:/ { print "build"; next }
-        text ~ /^image:/ {
-            value = text
-            sub(/^image:[[:space:]]*/, "", value)
-            sub(/[[:space:]]+$/, "", value)
-            first = substr(value, 1, 1)
-            if (length(value) >= 2 && (first == "\"" || first == q) && substr(value, length(value), 1) == first)
-                value = substr(value, 2, length(value) - 2)
-            print "image " value
-        }
+        text ~ /^image:/ { print "image " unquote(text) }
+        text ~ /^["\047]?pull_policy["\047]?[[:space:]]*:/ { print "pull_policy " unquote(text) }
     '
+}
+
+# Refuses a pull_policy that lets a later `up` fetch or build another image.
+check_pull_policy() {
+    local line
+    while IFS= read -r line; do
+        case "$line" in
+            "pull_policy never"|"pull_policy missing") ;;
+            pull_policy*) die "the app service has pull_policy '${line#pull_policy }', so starting it could replace the verified image. Set it to never or missing and re-run." ;;
+        esac
+    done <<< "$1"
 }
 
 # Refuses unless the app service Compose will run uses exactly $1 and builds
@@ -194,6 +240,9 @@ check_run_image() {
         running="$(app_image)"
         [ "$running" = "$expected" ] \
             || die "compose.yaml runs '${running:-no app image}', not $expected; add the compose.override.yaml that names $expected first."
+        parsed="$(rendered_app < "$BASE_FILE")"
+        [[ $'\n'"$parsed" == *$'\nimage '* ]] || die "could not read the app service in $BASE_FILE."
+        check_pull_policy "$parsed"
         return 0
     fi
     [ -f .env ] || die "an override is in effect, and checking the image it runs needs .env, which is missing; run this from the installation directory that holds .env."
@@ -212,6 +261,7 @@ check_run_image() {
     [ -n "$running" ] || die "could not read the app image from $compose_cmd config."
     [ "$running" = "$expected" ] \
         || die "an override replaces the app image: Compose will run '$running', not the verified $expected. Remove the override or make it name $expected."
+    check_pull_policy "$parsed"
 }
 
 command -v cosign >/dev/null 2>&1 \
@@ -271,6 +321,7 @@ track_v1() {
 }
 
 [ -f "$BASE_FILE" ] || die "$BASE_FILE not found; run this from the installation directory."
+check_compose_files
 if [ "$TRACK_SET" -eq 1 ]; then
     track_v1
     exit 0
