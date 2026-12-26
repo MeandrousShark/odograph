@@ -220,8 +220,9 @@ stay untouched until the new one passes its checks. Never run
 
    ```sh
    docker compose up -d db
-   scripts/restore_database.sh backups/pre-upgrade.dump && docker compose up -d app
-   until curl -fsS http://127.0.0.1:8077/healthz; do sleep 5; done
+   scripts/restore_database.sh backups/pre-upgrade.dump &&
+     docker compose up -d app &&
+     until curl -fsS http://127.0.0.1:8077/healthz; do sleep 5; done
    ```
 
 If OSRM is enabled, provision the new project's `osrmdata` volume before
