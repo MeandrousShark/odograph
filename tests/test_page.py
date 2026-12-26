@@ -67,7 +67,7 @@ class _Templates:
 def test_render_page_queries_its_account_count_and_storage_once(storage_reads):
     pool = _Pool()
     templates = _Templates()
-    request = SimpleNamespace(state=SimpleNamespace(account_pool=pool), app=SimpleNamespace(state=SimpleNamespace(templates=templates)))
+    request = SimpleNamespace(session={"csrf": "session-token"}, state=SimpleNamespace(account_pool=pool), app=SimpleNamespace(state=SimpleNamespace(templates=templates)))
 
     context = asyncio.run(render_page(request, "dashboard.html", {"user": {"id": 1}}))
 
@@ -79,10 +79,21 @@ def test_render_page_queries_its_account_count_and_storage_once(storage_reads):
     assert templates.calls[0][1] == "dashboard.html"
 
 
+def test_render_page_supplies_the_session_token_whatever_the_handler_passes():
+    for passed in ({}, {"csrf": ""}, {"csrf": "stale"}):
+        templates = _Templates()
+        request = SimpleNamespace(
+            session={"csrf": "session-token"}, state=SimpleNamespace(account_pool=_Pool()),
+            app=SimpleNamespace(state=SimpleNamespace(templates=templates)),
+        )
+        context = asyncio.run(render_page(request, "place.html", passed))
+        assert context["csrf"] == "session-token"
+
+
 def test_render_page_preserves_a_nondefault_status_code():
     pool = _Pool()
     templates = _Templates()
-    request = SimpleNamespace(state=SimpleNamespace(account_pool=pool), app=SimpleNamespace(state=SimpleNamespace(templates=templates)))
+    request = SimpleNamespace(session={"csrf": "session-token"}, state=SimpleNamespace(account_pool=pool), app=SimpleNamespace(state=SimpleNamespace(templates=templates)))
 
     asyncio.run(render_page(request, "account_security.html", {}, status_code=400))
 
@@ -93,7 +104,7 @@ def test_render_page_reuses_an_explicit_account_connection_without_another_borro
     raw = _Connection()
     conn = AccountConnection(raw, AccountPrincipal(41, True, 1))
     templates = _Templates()
-    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(templates=templates)))
+    request = SimpleNamespace(session={"csrf": "session-token"}, app=SimpleNamespace(state=SimpleNamespace(templates=templates)))
 
     context = asyncio.run(render_page(request, "review.html", {}, conn=conn))
 
@@ -106,7 +117,7 @@ def test_review_full_page_reuses_its_open_account_connection(monkeypatch):
     raw = _Connection()
     conn = AccountConnection(raw, AccountPrincipal(41, True, 1))
     templates = _Templates()
-    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(templates=templates)))
+    request = SimpleNamespace(session={"csrf": "session-token"}, app=SimpleNamespace(state=SimpleNamespace(templates=templates)))
 
     async def rows(conn):
         return []

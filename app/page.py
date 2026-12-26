@@ -26,8 +26,11 @@ async def render_page(
     else:
         review_count = await _fetch_review_count(conn)
         storage = await storage_status(conn)
+    # The shell sends this token with every htmx write, so it is set here
+    # rather than left to each handler.
     return await render_template(request, template, {**context, "review_count": review_count,
-                                                    "storage": storage},
+                                                    "storage": storage,
+                                                    "csrf": request.session.get("csrf", "")},
                                  status_code=status_code)
 
 
