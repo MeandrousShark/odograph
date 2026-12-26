@@ -3,11 +3,10 @@ from __future__ import annotations
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
-from psycopg import errors
 from starlette.responses import Response
 
-from app.account_context import account_id
 from app.auth import require_csrf, require_user
+from app.capacity_routes import mark_committed_write
 from app.page import render_page, render_template
 from app.review_queue import next_review_trip, review_filter
 from app.trip_queries import TripFilter
@@ -185,7 +184,8 @@ def register(router: APIRouter) -> None:
             """Save visible fields and advance without classifying the trip.
 
             Carrying every editable value makes Skip authoritative if an
-            independent field save is still in flight.
+            independent field save is still in flight. The update waits for
+            the trip's row lock and compares against what that save stored.
             """
             exclusion = exclusion if isinstance(exclusion, str) else ""
             if exclusion and exclusion not in EXCLUSIONS:
@@ -199,21 +199,19 @@ def register(router: APIRouter) -> None:
                 if position is None:
                     raise HTTPException(status_code=404, detail="No such trip")
                 try:
-                    cur = await conn.execute(
-                        "UPDATE trips SET purpose = %s, notes = %s, vehicle_id = %s, "
-                        "exclusion = %s, "
-                        "updated_at = now() WHERE id = %s AND account_id = %s",
-                        (purpose.strip() or None, notes_value.strip() or None,
-                         _parse_vehicle_form(vehicle_value), exclusion or None, trip_id, account_id(conn)),
-                    )
-                except errors.ForeignKeyViolation:
+                    written = await update_trip(conn, trip_id, {
+                        "purpose": purpose, "notes": notes_value,
+                        "vehicle_id": _parse_vehicle_form(vehicle_value), "exclusion": exclusion,
+                    })
+                except ManualTripValidationError:
                     raise HTTPException(status_code=400, detail="No such vehicle")
-                if cur.rowcount == 0:
-                    raise HTTPException(status_code=404, detail="No such trip")
                 card = await _fetch_review_card(conn, filters, cursor=position)
-                return await _render_review_card(
+                response = await _render_review_card(
                     request, conn, "_review_card.html", card, from_, to, vehicle, q, place,
                 )
+            if written:
+                mark_committed_write(request)
+            return response
 
         @router.post("/review/{trip_id}/tag", dependencies=[Depends(require_csrf)])
         async def review_tag_trip(
@@ -286,20 +284,14 @@ def register(router: APIRouter) -> None:
             vehicle_value = vehicle_id if isinstance(vehicle_id, str) else ""
             async with request.state.account_pool.connection() as conn:
                 try:
-                    cur = await conn.execute(
-                        "UPDATE trips SET exclusion = %s, purpose = %s, notes = %s, "
-                        "vehicle_id = %s, updated_at = now() WHERE id = %s AND account_id = %s",
-                        (
-                            exclusion or None, purpose.strip() or None,
-                            notes_value.strip() or None,
-                            _parse_vehicle_form(vehicle_value), trip_id, account_id(conn),
-                        ),
-                    )
-                except errors.ForeignKeyViolation:
+                    written = await update_trip(conn, trip_id, {
+                        "exclusion": exclusion, "purpose": purpose, "notes": notes_value,
+                        "vehicle_id": _parse_vehicle_form(vehicle_value),
+                    })
+                except ManualTripValidationError:
                     raise HTTPException(status_code=400, detail="No such vehicle")
-                if cur.rowcount == 0:
-                    raise HTTPException(status_code=404, detail="No such trip")
-            request.state._capacity_mutation_committed = True
+            if written:
+                mark_committed_write(request)
             return Response(status_code=204)
 
         @router.post("/review/{trip_id}/undo", dependencies=[Depends(require_csrf)])

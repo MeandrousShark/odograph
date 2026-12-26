@@ -583,12 +583,22 @@ def test_undo_notice_is_visible_and_left_to_the_page_announcer():
     assert "aria-live" not in body
 
 
-def test_unassigned_review_trip_visually_selects_active_default_vehicle():
-    body = _render(
-        trip=_trip("manual"),
-        vehicles=[{"id": 7, "name": "Default", "is_default": True, "active": True}],
-    )
-    assert '<option value="7" selected>Default</option>' in body
+def test_unassigned_review_trip_shows_no_vehicle_when_a_default_exists():
+    # The card shows what is stored. Every action on it saves the select's
+    # value, so preselecting the default would assign it without being asked.
+    vehicles = [{"id": 7, "name": "Default", "is_default": True, "active": True}]
+
+    def vehicle_options(trip):
+        select = _render(trip=trip, vehicles=vehicles).split('<select id="review-vehicle"', 1)[1]
+        return select.split("</select>", 1)[0]
+
+    unassigned = vehicle_options(_trip("manual"))
+    assert '<option value="">--</option>' in unassigned
+    assert '<option value="7" >Default</option>' in unassigned
+    assert "selected" not in unassigned
+
+    assigned = vehicle_options(_trip("manual", vehicle_id=7, vehicle_name="Default"))
+    assert '<option value="7" selected>Default</option>' in assigned
 
 
 def test_empty_state_has_no_start_over_link():

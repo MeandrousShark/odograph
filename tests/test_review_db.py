@@ -27,6 +27,7 @@ from app.detector.core import Params
 from app.detector.runner import DetectorRunner
 from app.main import make_templates
 from app.ui import make_router
+from app.vehicles import set_auto_assign_default_vehicle
 from conftest import reset_account_db
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
@@ -413,6 +414,168 @@ def test_review_skip_ignores_draft_category_and_saves_non_category_fields():
     asyncio.run(_action_saves_all_review_fields_scenario())
 
 
+async def _with_pool(scenario):
+    raw_pool = make_pool(TEST_DB)
+    await raw_pool.open(wait=True)
+    try:
+        await scenario(await reset_account_db(raw_pool))
+    finally:
+        await raw_pool.close()
+
+
+async def _act(pool, action: str, trip_id: int, **fields):
+    """Post one Review card action. Returns whether it reported a committed write."""
+    request = _request(pool)
+    form = {
+        "purpose": "", "notes": "", "vehicle_id": "", "exclusion": "",
+        "from_": "", "to": "", "vehicle": "", "q": "", "user": {"sub": "test"}, **fields,
+    }
+    if action == "next":
+        await REVIEW_TAG(request, trip_id, "business", place="", **form)
+    elif action == "skip":
+        await REVIEW_SKIP(request, trip_id, place="", **form)
+    else:
+        await REVIEW_EXCLUSION(request, trip_id, **form)
+    return getattr(request.state, "_capacity_mutation_committed", False)
+
+
+OLD_UPDATED_AT = datetime(2026, 1, 2, tzinfo=TZ)
+
+
+async def _store(pool, trip_id: int, *, purpose=None, notes=None, tag_source=None):
+    async with pool.connection() as conn:
+        await conn.execute(
+            "UPDATE trips SET purpose = %s, notes = %s, tag_source = %s, updated_at = %s "
+            "WHERE id = %s", (purpose, notes, tag_source, OLD_UPDATED_AT, trip_id),
+        )
+
+
+async def _stored(pool, trip_id: int) -> dict:
+    names = ("category", "purpose", "notes", "vehicle_id", "exclusion", "tag_source", "updated_at")
+    async with pool.connection() as conn:
+        row = await (await conn.execute(
+            "SELECT category::text, purpose, notes, vehicle_id, exclusion::text, "
+            "tag_source::text, updated_at FROM trips WHERE id = %s", (trip_id,),
+        )).fetchone()
+    return dict(zip(names, row))
+
+
+@pytest.mark.parametrize("auto_assign", [False, True])
+def test_review_actions_leave_an_unassigned_trip_without_a_vehicle(auto_assign):
+    async def scenario(pool):
+        async with pool.connection() as conn:
+            await _insert_default_vehicle(conn, "Default")
+            await set_auto_assign_default_vehicle(conn, auto_assign)
+            trips = {
+                action: await _insert_trip(conn, BASE + timedelta(hours=hour))
+                for hour, action in enumerate(("next", "skip", "exclusion"))
+            }
+        # The card submits the empty choice, which `_act` sends by default.
+        page = await REVIEW_PAGE(_request(pool), {"sub": "test"}, "", "", "", "")
+        select = page.body.decode().split('<select id="review-vehicle"', 1)[1]
+        assert "selected" not in select.split("</select>", 1)[0]
+        for action, trip_id in trips.items():
+            # Every action also changes a field, so each one writes the row.
+            assert await _act(
+                pool, action, trip_id, notes="Gate code", exclusion="not_deductible",
+            ) is (action != "next")
+            stored = await _stored(pool, trip_id)
+            assert stored["vehicle_id"] is None
+            assert (stored["notes"], stored["exclusion"]) == ("Gate code", "not_deductible")
+
+    asyncio.run(_with_pool(scenario))
+
+
+@pytest.mark.parametrize("action", ["skip", "exclusion"])
+def test_review_skip_and_exclusion_mark_the_trip_human_only_for_a_changed_purpose(action):
+    async def scenario(pool):
+        async with pool.connection() as conn:
+            vehicle_id = await _insert_vehicle(conn, "Truck")
+            trip_id = await _insert_trip(conn, BASE)
+        # (stored purpose, submitted purpose, tag_source before, after)
+        for before, submitted, source, expected in (
+            (None, "Client visit", None, "human"),
+            ("Commute", "Client visit", "rule", "human"),
+            ("Commute", "", "rule", "human"),
+            ("Commute", " Commute ", "rule", "rule"),
+            (None, "", None, None),
+            (None, "", "rule", "rule"),
+        ):
+            await _store(pool, trip_id, purpose=before, tag_source=source)
+            assert await _act(
+                pool, action, trip_id, purpose=submitted, notes="Gate code",
+                vehicle_id=str(vehicle_id), exclusion="not_my_vehicle",
+            )
+            stored = await _stored(pool, trip_id)
+            assert stored.pop("updated_at") > OLD_UPDATED_AT
+            assert stored == {
+                "category": "unclassified", "purpose": submitted.strip() or None,
+                "notes": "Gate code", "vehicle_id": vehicle_id,
+                "exclusion": "not_my_vehicle", "tag_source": expected,
+            }
+
+    asyncio.run(_with_pool(scenario))
+
+
+@pytest.mark.parametrize("action", ["skip", "exclusion"])
+def test_review_skip_and_exclusion_write_nothing_when_nothing_changed(action):
+    async def scenario(pool):
+        async with pool.connection() as conn:
+            vehicle_id = await _insert_vehicle(conn, "Truck")
+            trip_id = await _insert_trip(
+                conn, BASE, vehicle_id=vehicle_id, exclusion="not_deductible",
+            )
+        await _store(pool, trip_id, purpose="Commute", notes="Gate code", tag_source="rule")
+        before = await _stored(pool, trip_id)
+        assert await _act(
+            pool, action, trip_id, purpose="Commute", notes="Gate code",
+            vehicle_id=str(vehicle_id), exclusion="not_deductible",
+        ) is False
+        assert await _stored(pool, trip_id) == before
+        assert before["updated_at"] == OLD_UPDATED_AT
+
+    asyncio.run(_with_pool(scenario))
+
+
+@pytest.mark.parametrize("action", ["skip", "exclusion"])
+def test_review_skip_and_exclusion_refuse_bad_values_and_missing_trips(action):
+    async def scenario(pool):
+        async with pool.connection() as conn:
+            trip_id = await _insert_trip(conn, BASE)
+        await _store(pool, trip_id)
+        before = await _stored(pool, trip_id)
+        for target, fields, status, detail in (
+            (trip_id, {"exclusion": "bogus", "vehicle_id": "999999"}, 400, "Unknown exclusion"),
+            (trip_id, {"notes": "Lost", "vehicle_id": "999999"}, 400, "No such vehicle"),
+            (trip_id, {"notes": "Lost", "vehicle_id": "bogus"}, 400, "Invalid vehicle"),
+            (999999, {}, 404, "No such trip"),
+        ):
+            with pytest.raises(HTTPException) as exc:
+                await _act(pool, action, target, **fields)
+            assert (exc.value.status_code, exc.value.detail) == (status, detail)
+        assert await _stored(pool, trip_id) == before
+
+    asyncio.run(_with_pool(scenario))
+
+
+def test_review_skip_wins_over_a_field_save_still_in_flight():
+    async def scenario(pool):
+        async with pool.connection() as conn:
+            trip_id = await _insert_trip(conn, BASE)
+        await _store(pool, trip_id, notes="Shown")
+        async with pool.connection() as conn:
+            await conn.execute("UPDATE trips SET notes = 'In flight' WHERE id = %s", (trip_id,))
+            # The value Skip carries matches the row as last committed, so it
+            # is written only if Skip compares after the other save commits.
+            skip = asyncio.create_task(_act(pool, "skip", trip_id, notes="Shown"))
+            done, _ = await asyncio.wait({skip}, timeout=0.5)
+            assert not done
+        assert await skip is True
+        assert (await _stored(pool, trip_id))["notes"] == "Shown"
+
+    asyncio.run(_with_pool(scenario))
+
+
 async def _undo_tag_scenario():
     raw_pool = make_pool(TEST_DB)
     await raw_pool.open(wait=True)
@@ -484,8 +647,7 @@ async def _undo_skip_scenario():
 
         # A skip saves every visible field; undoing it reverses no write, only
         # re-presents the trip. The saved values stay exactly as the user set
-        # them, and tag_source is untouched (still NULL: this trip was never
-        # human-tagged).
+        # them, and the purpose Skip changed keeps the trip marked human.
         response = await REVIEW_UNDO(
             request, first_id, "skip", "", "", "", {"sub": "test"}, q="",
         )
@@ -499,7 +661,7 @@ async def _undo_skip_scenario():
                 (first_id,),
             )
             assert await cur.fetchone() == (
-                "unclassified", "Deliver records", "not_my_vehicle", None,
+                "unclassified", "Deliver records", "not_my_vehicle", "human",
             )
     finally:
         await raw_pool.close()
