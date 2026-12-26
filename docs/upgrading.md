@@ -24,6 +24,7 @@ Record the version and digest the running app container uses, before anything
 is pulled. A rollback goes back to this release:
 
 ```sh
+mkdir -p backups
 docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}} {{index .RepoDigests 0}}' \
   "$(docker inspect --format '{{.Image}}' "$(docker compose ps -q app)")" | tee backups/pre-upgrade.image
 ```

@@ -338,6 +338,12 @@ def test_database_image_changes_record_the_running_image_before_the_app_stops(he
     assert "Record the running app image as [above](#before-any-upgrade)" in " ".join(before_stop.split())
 
 
+def test_recording_the_running_image_creates_the_backups_directory():
+    section = _section("docs/upgrading.md", "## Before any upgrade")
+    block = next(b for b in section.split("```sh\n")[1:] if "tee backups/pre-upgrade.image" in b)
+    assert block.startswith("mkdir -p backups\n")
+
+
 def test_going_back_never_starts_the_old_volume_while_the_override_follows_v1():
     """The `v1` tag has moved by then, so the old project would be migrated."""
     section = _section("docs/upgrading.md", "### Upgrading the PostGIS database image")
