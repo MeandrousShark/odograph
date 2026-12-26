@@ -835,6 +835,64 @@ def test_any_other_compose_yaml_pull_policy_is_refused_without_an_override(tmp_p
     assert log == []
 
 
+@pytest.mark.parametrize("policy", ["never", "always"])
+@pytest.mark.parametrize("line", ["services:  # both of them", "services: ", '"services":', "'services':  # quoted"])
+def test_other_spellings_of_the_services_key_are_read_without_an_override(tmp_path, line, policy):
+    install = _install(tmp_path, TAG)
+    compose = install / "compose.yaml"
+    text = compose.read_text()
+    assert text.startswith("services:\n") and text.count("pull_policy: never") == 1
+    text = text.replace("services:\n", f"{line}\n", 1).replace("pull_policy: never", f"pull_policy: {policy}")
+    compose.write_text(text)
+
+    result, _ = _run_in(tmp_path, install)
+
+    if policy == "never":
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode == 1
+        assert "the app service has pull_policy 'always'" in result.stderr
+
+
+INHERITING_LINES = ["<<: *shared", '"<<": *shared', "'<<' : [*shared]", "extends: base", "extends:", '"extends": {service: base}']
+
+
+@pytest.mark.parametrize("line", INHERITING_LINES)
+def test_inherited_app_settings_are_refused_without_an_override(tmp_path, line):
+    result, log = _with_policy(tmp_path, line)
+
+    assert result.returncode == 1
+    assert "takes settings from elsewhere" in result.stderr
+    assert log == []
+
+
+def test_inherited_settings_of_another_service_are_not_refused(tmp_path):
+    install = _install(tmp_path, TAG)
+    compose = install / "compose.yaml"
+    text = compose.read_text()
+    assert text.count("\n  db:\n") == 1
+    compose.write_text(text.replace("\n  db:\n", "\n  db:\n    <<: *shared\n"))
+
+    result, _ = _run_in(tmp_path, install)
+
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("policy", ["never", "always"])
+def test_inherited_app_settings_are_left_to_compose_with_an_override(tmp_path, policy):
+    install = _install(tmp_path, TAG, {"compose.override.yaml": "services: {}\n", **ENV_FILE})
+    compose = install / "compose.yaml"
+    compose.write_text(compose.read_text().replace("    pull_policy: never\n", "    <<: *shared\n"))
+
+    result, _ = _run_in(tmp_path, install, env={"FAKE_CONFIG": _policy_config(_docker_config, policy)})
+
+    if policy == "never":
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode == 1
+        assert "pull_policy 'always'" in result.stderr
+
+
 def test_a_minimal_installation_needs_only_compose_yaml(tmp_path):
     install = _install(tmp_path, f"{REPO}@{DIGEST}")
     compose = install / "compose.yaml"

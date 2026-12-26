@@ -22,7 +22,9 @@
 # COMPOSE_FILE set in the environment or in .env, or COMPOSE_ENV_FILES set),
 # the app service Compose renders must run the verified image and must not
 # build one. With or without an override, its pull_policy must be never or
-# missing, so that starting it cannot replace the image checked here.
+# missing, so that starting it cannot replace the image checked here. Without
+# an override nothing resolves compose.yaml, so an app service that takes
+# settings from a YAML merge key or `extends` is refused.
 #
 # Compose frontends differ in which files they pick up by default. Unless
 # COMPOSE_FILE is set in the environment, any other default Compose file
@@ -191,7 +193,8 @@ override_in_effect() {
 
 # Reads the app service from compose.yaml or from full `config` output, which
 # both Compose frontends print (podman-compose 1.3.0 has no `config --images`).
-# Prints "image <ref>", "pull_policy <value>" and, for any build key, "build".
+# Prints "image <ref>", "pull_policy <value>", "build" for any build key, and
+# "inherits" for a merge key or `extends`, which this does not follow.
 rendered_app() {
     awk -v q="'" '
         function unquote(value,   first) {
@@ -209,7 +212,7 @@ rendered_app() {
             text = substr($0, depth + 1)
         }
         depth == 0 { top = text; service_depth = -1; in_app = 0; next }
-        top != "services:" { next }
+        top !~ /^["\047]?services["\047]?:[[:space:]]*(#.*)?$/ { next }
         service_depth < 0 { service_depth = depth }
         depth <= service_depth { in_app = (depth == service_depth && text == "app:"); key_depth = -1; next }
         !in_app { next }
@@ -218,6 +221,7 @@ rendered_app() {
         text ~ /^build:/ { print "build"; next }
         text ~ /^image:/ { print "image " unquote(text) }
         text ~ /^["\047]?pull_policy["\047]?[[:space:]]*:/ { print "pull_policy " unquote(text) }
+        text ~ /^["\047]?(<<|extends)["\047]?[[:space:]]*:/ { print "inherits" }
     '
 }
 
@@ -242,6 +246,8 @@ check_run_image() {
             || die "compose.yaml runs '${running:-no app image}', not $expected; add the compose.override.yaml that names $expected first."
         parsed="$(rendered_app < "$BASE_FILE")"
         [[ $'\n'"$parsed" == *$'\nimage '* ]] || die "could not read the app service in $BASE_FILE."
+        [[ $'\n'"$parsed"$'\n' != *$'\ninherits\n'* ]] \
+            || die "the app service in $BASE_FILE takes settings from elsewhere (a '<<' merge key or 'extends'), which this script does not follow. Write them out in the app service and re-run."
         check_pull_policy "$parsed"
         return 0
     fi
