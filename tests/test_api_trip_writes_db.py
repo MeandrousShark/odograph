@@ -757,6 +757,17 @@ def test_instants_outside_the_display_safe_years_write_nothing():
     _run(check)
 
 
+def test_web_create_refuses_an_overnight_trip_past_the_last_date():
+    async def check(state):
+        # A bad distance is still the error reported.
+        for distance, detail in (("0", "Invalid distance"), ("1", "Invalid date/time")):
+            response = await _web(state, "/trips/manual", {
+                "date": "9999-12-31", "start_time": "10:00", "end_time": "09:00", "distance": distance})
+            assert (response.status_code, response.json()) == (400, {"detail": detail})
+        assert await _count(state) == 0
+    _run(check)
+
+
 def test_distances_a_real_cannot_hold_are_validation_errors(monkeypatch):
     async def check(state):
         commits = _Commits(monkeypatch)

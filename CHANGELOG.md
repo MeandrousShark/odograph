@@ -23,11 +23,20 @@ reproduced here.
   renamed. An existing install is not changed; add the line before renaming
   its directory
   ([Rename or move the directory](docs/upgrading.md#rename-or-move-the-directory)).
+- Review no longer preselects the default vehicle for a trip without one. The
+  card shows the stored vehicle, and **Next**, **Skip** and the exclusion field
+  save one only when you pick it.
 
 ### Fixed
 
 - A restore refuses an archive newer than the installed release before it
   changes anything, instead of failing after the data is loaded.
+- A purpose saved by **Skip** or the exclusion field on Review is no longer
+  replaced by an auto-tag rule. Purpose and notes you did not edit are kept as
+  stored, and when nothing on the card changed, the trip is not written.
+- Editing a manual trip keeps its exact stored times and distance unless you
+  change them. Saving only its notes, for example, rounded the distance to a
+  tenth of a mile and dropped the seconds.
 
 ## [1.9.1] - 2026-12-23
 

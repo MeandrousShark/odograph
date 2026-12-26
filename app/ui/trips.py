@@ -72,7 +72,8 @@ from app.ui._common import (
 from app.ui.manual import (
     MANUAL_ROUTE_UNAVAILABLE_NOTICE,
     ManualTripValidationError,
-    parse_manual_trip_input,
+    parse_manual_trip_distance,
+    parse_manual_trip_times,
 )
 from app.ui.expenses import _parse_expense_input
 
@@ -138,6 +139,8 @@ async def _fetch_trip_card_context(
 
 
 def _trip_edit_values(trip: dict, tz: ZoneInfo) -> dict[str, str]:
+    """The edit form's field values for a stored trip. A save compares the
+    submitted times and distance with these to tell what was edited."""
     started_at = trip["started_at"].astimezone(tz)
     ended_at = trip["ended_at"].astimezone(tz)
     return {
@@ -936,16 +939,24 @@ def register(router: APIRouter) -> None:
                                 continue
                             changes[field] = raw_value
                         if manual:
-                            try:
-                                started_at, ended_at, distance_m = parse_manual_trip_input(
-                                    date, start_time, end_time, distance,
-                                    request.state.config.display_tz,
-                                )
-                            except ManualTripValidationError as exc:
-                                field_errors.update(exc.errors)
-                            else:
-                                changes.update(started_at=started_at, ended_at=ended_at,
-                                               distance_m=distance_m)
+                            # The form shows minutes and tenths of a mile, so
+                            # writing back an unedited value would lose
+                            # precision. The date and both times are one value.
+                            tz = request.state.config.display_tz
+                            shown = _trip_edit_values(stored, tz)
+                            if any(values[name] != shown[name]
+                                   for name in ("date", "start_time", "end_time")):
+                                try:
+                                    changes["started_at"], changes["ended_at"] = (
+                                        parse_manual_trip_times(date, start_time, end_time, tz)
+                                    )
+                                except ManualTripValidationError as exc:
+                                    field_errors.update(exc.errors)
+                            if distance != shown["distance"]:
+                                try:
+                                    changes["distance_m"] = parse_manual_trip_distance(distance)
+                                except ManualTripValidationError as exc:
+                                    field_errors.update(exc.errors)
                         await update_locked_trip(
                             conn, trip_id, stored, changes,
                             write_unchanged=True, prior_errors=field_errors,

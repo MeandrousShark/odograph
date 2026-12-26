@@ -7,7 +7,7 @@ import pytest
 
 from app.rates import METERS_PER_MILE
 from app.ui import ManualTripValidationError, parse_manual_trip_input
-from app.ui.manual import manual_trip_ends_next_day
+from app.ui.manual import manual_trip_ends_next_day, parse_manual_trip_times
 
 
 TZ = ZoneInfo("America/Los_Angeles")
@@ -50,6 +50,23 @@ def test_manual_input_rejects_non_finite_or_non_positive_distance(distance):
     with pytest.raises(ManualTripValidationError) as exc:
         parse_manual_trip_input("2026-07-14", "09:00", "10:00", distance, TZ)
     assert "distance" in exc.value.errors
+
+
+@pytest.mark.parametrize(("distance", "fields"), [
+    # A bad distance is reported alone, which the create route turns into
+    # "Invalid distance" rather than "Invalid date/time".
+    ("", {"distance"}), ("0", {"distance"}), ("1", {"end_time"}),
+])
+def test_manual_input_refuses_an_overnight_end_past_the_last_date(distance, fields):
+    with pytest.raises(ManualTripValidationError) as exc:
+        parse_manual_trip_input("9999-12-31", "23:00", "01:00", distance, ZoneInfo("UTC"))
+    assert set(exc.value.errors) == fields
+
+
+def test_manual_times_refuse_an_overnight_end_past_the_last_date():
+    with pytest.raises(ManualTripValidationError) as exc:
+        parse_manual_trip_times("9999-12-31", "23:00", "01:00", ZoneInfo("UTC"))
+    assert set(exc.value.errors) == {"end_time"}
 
 
 def test_manual_input_rejects_spring_forward_gap_start_time():

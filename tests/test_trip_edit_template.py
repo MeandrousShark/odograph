@@ -297,3 +297,10 @@ def test_next_day_note_stays_outside_the_end_time_label():
     assert label == "End time"
     assert '<input type="time" id="edit-end-time-42" name="end_time" value="01:00"' in field
     assert field.index("</label>") < field.index("data-next-day-note") < field.index('name="end_time"')
+
+
+def test_manual_edit_lets_the_browser_submit_a_stored_distance_shown_as_zero():
+    # The browser checks `min` before htmx sends anything, so it has to accept
+    # the unedited value. The server still refuses a zero typed over another.
+    assert 'step="0.1" min="0" required' in _render(source="manual", distance_m=40.0)
+    assert 'step="0.1" min="0.1" required' in _render(source="manual", distance_m=1609.344)

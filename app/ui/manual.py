@@ -54,7 +54,7 @@ def _local_time_is_real(naive: datetime, tz: ZoneInfo) -> bool:
 
 
 def manual_trip_ends_next_day(start_time: str, end_time: str) -> bool:
-    """Whether `parse_manual_trip_input` moves this end time to the next day.
+    """Whether `parse_manual_trip_times` moves this end time to the next day.
 
     Both times are read the way the parser reads them, so the form's
     next-day note agrees with what a save stores. Unreadable times give
@@ -68,29 +68,14 @@ def manual_trip_ends_next_day(start_time: str, end_time: str) -> bool:
     return end <= start
 
 
-def parse_manual_trip_input(
-    date_value: str,
-    start_time: str,
-    end_time: str,
-    distance: str,
-    tz: ZoneInfo,
-    *,
-    distance_optional: bool = False,
-) -> tuple[datetime, datetime, float | None]:
-    """Interpret manual trip fields once for create and edit.
+def _parse_manual_trip_clock(
+    date_value: str, start_time: str, end_time: str, tz: ZoneInfo,
+) -> tuple[datetime, datetime]:
+    """Both times on the submitted date, before an overnight end moves on.
 
     The browser submits wall-clock values without an offset. Attaching the
     configured display timezone, rather than the server or browser timezone,
     keeps a later edit from moving a trip across a local reporting boundary.
-    End times at or before the start represent an overnight trip, matching the
-    original manual-entry contract. Distance is parsed from text so NaN and
-    infinity cannot bypass a simple positive-number comparison.
-
-    `distance_optional` defaults False so trip-edit's existing required-
-    distance contract (and its tests) are untouched; a routed manual trip
-    passes True to let a blank distance mean "use the routed distance"
-    instead of a validation error, returning None for it rather than 0 or
-    NaN so the caller can't mistake "not supplied" for a real value.
     """
     errors: dict[str, str] = {}
     try:
@@ -122,32 +107,84 @@ def parse_manual_trip_input(
                 "daylight saving). Enter a later time."
             )
     ended_at = naive_end.replace(tzinfo=tz) if naive_end is not None else None
-    distance_miles: float | None
-    # A direct call that bypasses form coercion (rather than going through
-    # FastAPI) can still hand this a float instead of the submitted string;
-    # only a string can be blank, so anything else falls through to the
-    # numeric parse below as it always has.
-    if distance_optional and isinstance(distance, str) and not distance.strip():
-        distance_miles = None
-    else:
-        try:
-            distance_miles = float(distance)
-        except (TypeError, ValueError):
-            distance_miles = math.nan
-        if not math.isfinite(distance_miles) or distance_miles <= 0:
-            errors["distance"] = "Distance must be a positive finite number."
     if errors:
         raise ManualTripValidationError(errors)
     assert started_at is not None and ended_at is not None
-    if ended_at <= started_at:
-        ended_at += timedelta(days=1)
-    if distance_miles is None:
-        distance_m = None
-    else:
-        distance_m = distance_miles * METERS_PER_MILE
-        if problem := distance_problem(distance_m):
-            raise ManualTripValidationError({"distance": problem})
-    return started_at, ended_at, distance_m
+    return started_at, ended_at
+
+
+def _overnight_end(started_at: datetime, ended_at: datetime) -> datetime:
+    """An end at or before the start is on the next day."""
+    if ended_at > started_at:
+        return ended_at
+    try:
+        return ended_at + timedelta(days=1)
+    except OverflowError:
+        raise ManualTripValidationError(
+            {"end_time": "The next day is after the last supported date."}
+        ) from None
+
+
+def parse_manual_trip_times(
+    date_value: str, start_time: str, end_time: str, tz: ZoneInfo,
+) -> tuple[datetime, datetime]:
+    """Interpret a manual trip's date, start and end, which are one value:
+    both instants depend on the date and the end's day depends on the start.
+    """
+    started_at, ended_at = _parse_manual_trip_clock(date_value, start_time, end_time, tz)
+    return started_at, _overnight_end(started_at, ended_at)
+
+
+def parse_manual_trip_distance(distance: str) -> float:
+    """Meters from a distance in miles, parsed from text so NaN and infinity
+    cannot bypass a simple positive-number comparison."""
+    try:
+        distance_miles = float(distance)
+    except (TypeError, ValueError):
+        distance_miles = math.nan
+    if not math.isfinite(distance_miles) or distance_miles <= 0:
+        raise ManualTripValidationError({"distance": "Distance must be a positive finite number."})
+    distance_m = distance_miles * METERS_PER_MILE
+    if problem := distance_problem(distance_m):
+        raise ManualTripValidationError({"distance": problem})
+    return distance_m
+
+
+def parse_manual_trip_input(
+    date_value: str,
+    start_time: str,
+    end_time: str,
+    distance: str,
+    tz: ZoneInfo,
+    *,
+    distance_optional: bool = False,
+) -> tuple[datetime, datetime, float | None]:
+    """Interpret every time and distance field of a new manual trip, or raise
+    with each invalid one.
+
+    A routed manual trip passes `distance_optional` to let a blank distance
+    mean "use the routed distance" instead of a validation error, returning
+    None for it rather than 0 or NaN so the caller can't mistake "not
+    supplied" for a real value.
+    """
+    errors: dict[str, str] = {}
+    started_at = ended_at = distance_m = None
+    try:
+        started_at, ended_at = _parse_manual_trip_clock(date_value, start_time, end_time, tz)
+    except ManualTripValidationError as exc:
+        errors.update(exc.errors)
+    # A direct call that bypasses form coercion (rather than going through
+    # FastAPI) can still hand this a float instead of the submitted string;
+    # only a string can be blank, so anything else is parsed as a number.
+    if not (distance_optional and isinstance(distance, str) and not distance.strip()):
+        try:
+            distance_m = parse_manual_trip_distance(distance)
+        except ManualTripValidationError as exc:
+            errors.update(exc.errors)
+    if errors:
+        raise ManualTripValidationError(errors)
+    assert started_at is not None and ended_at is not None
+    return started_at, _overnight_end(started_at, ended_at), distance_m
 
 
 @dataclass(frozen=True)
