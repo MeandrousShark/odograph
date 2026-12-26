@@ -9,6 +9,26 @@ reproduced here.
 
 ## [Unreleased]
 
+### Changed
+
+- `scripts/restore_database.sh` no longer writes uncompressed copies of the
+  archive to temporary space. `pg_restore` loads the database directly in one
+  transaction and its errors are shown. After a failed load the script checks
+  the database and says whether nothing was restored or the result is unclear
+  ([Restoring](docs/backups.md#restoring)).
+- `scripts/restore_database.sh --verify-only` prints the archive's schema
+  version.
+- `scripts/generate_env.sh` writes `COMPOSE_PROJECT_NAME`, taken from the
+  directory name, so a new install keeps its database when the directory is
+  renamed. An existing install is not changed; add the line before renaming
+  its directory
+  ([Rename or move the directory](docs/upgrading.md#rename-or-move-the-directory)).
+
+### Fixed
+
+- A restore refuses an archive newer than the installed release before it
+  changes anything, instead of failing after the data is loaded.
+
 ## [1.9.1] - 2026-12-23
 
 This release corrects the built-in 2026 mileage rate. The IRS raised the

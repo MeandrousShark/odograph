@@ -220,15 +220,35 @@ stay untouched until the new one passes its checks. Never run
 
    ```sh
    docker compose up -d db
-   scripts/restore_database.sh backups/pre-upgrade.dump
-   docker compose up -d app
-   until curl -fsS http://127.0.0.1:8077/healthz; do sleep 5; done
+   scripts/restore_database.sh backups/pre-upgrade.dump &&
+     docker compose up -d app &&
+     until curl -fsS http://127.0.0.1:8077/healthz; do sleep 5; done
    ```
 
 If OSRM is enabled, provision the new project's `osrmdata` volume before
 enabling its profile. To go back, stop the new project, restore `.env` from
 `.env.pre-upgrade`, check out the previous release and start the old project,
 which still holds the pre-upgrade data.
+
+## Rename or move the directory
+
+Compose names the database volume after the project. If `.env` has no
+`COMPOSE_PROJECT_NAME`, as in a checkout installed before 1.10, that is the
+directory name, and a renamed directory starts with a new, empty database.
+Before renaming, find the project in use:
+
+```sh
+docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$(docker compose ps -aq db)"
+```
+
+With Podman, `podman volume ls` shows it: for `odograph_dbdata` it is
+`odograph`. Add it to `.env` as `COMPOSE_PROJECT_NAME=NAME`, run `docker compose down`
+(without `-v`), rename or move the directory, then run `docker compose up -d`
+from it.
+
+If you already renamed it, the data is still in the old volume. Run
+`docker compose down` (without `-v`) to stop the new project, then set the old
+name in `.env` and start again.
 
 ## Rollback
 

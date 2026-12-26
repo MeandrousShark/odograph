@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -35,6 +36,7 @@ log_line() {
     printf '%s\n' "$*" >> "${FAKE_LOG:?FAKE_LOG not set}"
 }
 
+export FAKE_SELF="$0"
 cmd="${1-}"
 [ "$#" -ge 1 ] && shift
 
@@ -96,11 +98,39 @@ case "$cmd" in
         log_line "run $*"
         case "$*" in
             *prepare-restore*) exit "${FAKE_PREPARE_RESTORE_EXIT:-0}" ;;
-            *finalize-restore*) exit "${FAKE_FINALIZE_RESTORE_EXIT:-0}" ;;
+            *finalize-restore*)
+                [ -z "${FAKE_SIGNAL_AT_FINALIZE:-}" ] || kill -TERM "$PPID"
+                exit "${FAKE_FINALIZE_RESTORE_EXIT:-0}"
+                ;;
+            *odograph-newest-migration*)
+                printf 'a line from the frontend\n%s\n' "${FAKE_IMAGE_ANSWER-odograph-newest-migration ${FAKE_IMAGE_VERSION:-52}}"
+                exit "${FAKE_IMAGE_EXIT:-0}"
+                ;;
             *) exit 99 ;;
         esac
         ;;
     exec)
+        # A shell in the container runs for real; the pg_restore it calls is
+        # the shim beside this fake, which logs the call as its own exec line.
+        if [ "${3-}" = "sh" ]; then
+            log_line "exec $1 $2 sh"
+            case "$*" in
+                *--single-transaction*) output=load ;;
+                *--data-only*) output=ledger ;;
+                *) output=toc ;;
+            esac
+            shift 3
+            if [ "${FAKE_CUT_OUTPUT:-}" = "$output" ]; then
+                sh "$@" | sed -e '/odograph-output-complete/d' -e '/odograph-restore-exit/d'
+                exit "${PIPESTATUS[0]}"
+            fi
+            if [ "$output" = load ] && [ -n "${FAKE_CLIENT_EXIT:-}" ]; then
+                sh "$@"
+                echo "a message from the frontend"
+                exit "$FAKE_CLIENT_EXIT"
+            fi
+            exec sh "$@"
+        fi
         log_line "exec $*"
         is_runtime=0
         if [ "${1-}" = "-T" ]; then
@@ -139,13 +169,13 @@ case "$cmd" in
                 ;;
             pg_restore)
                 is_list=0
-                is_render=0
+                is_ledger=0
                 for a in "$@"; do
                     if [ "$a" = "--list" ]; then
                         is_list=1
                     fi
-                    if [ "$a" = "--file=-" ]; then
-                        is_render=1
+                    if [ "$a" = "--data-only" ]; then
+                        is_ledger=1
                     fi
                 done
                 if [ "$is_list" -eq 1 ]; then
@@ -160,43 +190,34 @@ case "$cmd" in
                     fi
                     printf '%s\n' "${FAKE_TOC_CONTENT:-1; 0 0 TABLE public trips mileage}"
                     exit 0
-                elif [ "$is_render" -eq 1 ]; then
-                    if [ -n "${FAKE_STDIN_CAPTURE_RENDER:-}" ]; then
-                        cat > "$FAKE_STDIN_CAPTURE_RENDER"
+                elif [ "$is_ledger" -eq 1 ]; then
+                    cat > /dev/null
+                    if [ "${FAKE_LEDGER+x}" = x ]; then
+                        printf '%s\n' "$FAKE_LEDGER"
                     else
-                        cat > /dev/null
+                        printf 'SET row_security = off;\n'
+                        printf 'COPY public.schema_migrations (version, applied_at) FROM stdin;\n'
+                        printf '1\t2026-01-01 00:00:00+00\n%s\t2026-01-02 00:00:00+00\n\\.\n' "${FAKE_ARCHIVE_VERSION:-26}"
                     fi
-                    if [ "${FAKE_PG_RESTORE_RENDER_EXIT:-0}" -ne 0 ]; then
-                        exit "${FAKE_PG_RESTORE_RENDER_EXIT}"
-                    fi
-                    printf '%s\n' "${FAKE_RENDER_SQL:--- rendered archive SQL}"
-                    exit 0
+                    exit "${FAKE_LEDGER_EXIT:-0}"
                 else
                     if [ -n "${FAKE_STDIN_CAPTURE_RESTORE:-}" ]; then
                         cat > "$FAKE_STDIN_CAPTURE_RESTORE"
                     else
                         cat > /dev/null
                     fi
+                    if [ -n "${FAKE_LOAD_STARTED:-}" ]; then
+                        : > "$FAKE_LOAD_STARTED"
+                        sleep 60
+                    fi
+                    if [ "${FAKE_PG_RESTORE_EXIT:-0}" -ne 0 ]; then
+                        printf 'pg_restore: error: fake failure\n' >&2
+                    fi
                     exit "${FAKE_PG_RESTORE_EXIT:-0}"
                 fi
                 ;;
             psql)
-                is_file=0
-                sql=""
-                for a in "$@"; do
-                    sql="$a"
-                    if [ "$a" = "-f" ]; then
-                        is_file=1
-                    fi
-                done
-                if [ "$is_file" -eq 1 ]; then
-                    if [ -n "${FAKE_STDIN_CAPTURE_PSQL:-}" ]; then
-                        cat > "$FAKE_STDIN_CAPTURE_PSQL"
-                    else
-                        cat > /dev/null
-                    fi
-                    exit "${FAKE_PSQL_EXIT:-0}"
-                fi
+                sql="${!#}"
                 case "$sql" in
                     *pg_roles*)
                         printf '%s\n' "${FAKE_BACKUP_PRIVILEGE:-full-instance}"
@@ -211,8 +232,19 @@ case "$cmd" in
                         exit 0
                         ;;
                     *pg_depend*)
-                        printf '%s\n' "${FAKE_EMPTY_TARGET_RESULT:-}"
+                        if grep -q -- '--single-transaction' "$FAKE_LOG"; then
+                            printf '%s\n' "${FAKE_TARGET_AFTER_LOAD-empty}"
+                        else
+                            printf '%s\n' "${FAKE_EMPTY_TARGET_RESULT-empty}"
+                        fi
                         exit 0
+                        ;;
+                    *pg_stat_activity*)
+                        printf '%s\n' "${FAKE_SESSION_STATE-ended}"
+                        exit 0
+                        ;;
+                    *"CREATE SCHEMA"*)
+                        exit "${FAKE_BOOTSTRAP_EXIT:-0}"
                         ;;
                     "SHOW server_version")
                         code="${FAKE_SERVER_QUERY_EXIT:-0}"
@@ -262,8 +294,17 @@ def _write_executable(path: Path, content: str) -> Path:
     return path
 
 
+def _install_container_shim(bin_dir: Path) -> None:
+    """The pg_restore a shell inside the fake container finds."""
+    _write_executable(
+        bin_dir / "pg_restore",
+        '#!/usr/bin/env bash\nexec "$FAKE_SELF" exec -T db pg_restore "$@"',
+    )
+
+
 def install_single_word_fake(bin_dir: Path, name: str = "fake-compose") -> Path:
     """A one-word compose frontend, e.g. podman-compose or a COMPOSE_CMD override target."""
+    _install_container_shim(bin_dir)
     return _write_executable(
         bin_dir / name,
         "#!/usr/bin/env bash\nset -u\n" + _CORE_DISPATCH,
@@ -272,6 +313,7 @@ def install_single_word_fake(bin_dir: Path, name: str = "fake-compose") -> Path:
 
 def install_docker_fake(bin_dir: Path) -> Path:
     """docker's "compose" is a subcommand, so shift it before the shared dispatch."""
+    _install_container_shim(bin_dir)
     return _write_executable(
         bin_dir / "docker",
         '#!/usr/bin/env bash\nset -u\nif [ "${1-}" = "compose" ]; then shift; fi\n' + _CORE_DISPATCH,
@@ -1274,7 +1316,8 @@ def test_backup_refuses_account_scoped_identity_before_dump(tmp_path):
     _assert_no_backup_artifacts(archive.parent)
 
 
-OWNED_TOC = "1; 0 0 SCHEMA - odograph_service mileage\n2; 0 0 TABLE public trips mileage"
+LEDGER_TOC = "2; 0 0 TABLE public schema_migrations mileage\n3; 0 0 TABLE DATA public schema_migrations mileage"
+OWNED_TOC = "1; 0 0 SCHEMA - odograph_service mileage\n" + LEDGER_TOC
 
 
 def test_restore_owned_archive_rebuilds_roles_around_transaction(tmp_path):
@@ -1290,9 +1333,10 @@ def test_restore_owned_archive_rebuilds_roles_around_transaction(tmp_path):
     assert result.returncode == 0, result.stderr
     log = read_log(log_path)
     ordered = [
-        "pg_restore --file=-",
+        "--data-only",
+        "odograph-newest-migration",
         "run --rm --no-deps -T app python -m app.application_roles prepare-restore",
-        "psql -X --single-transaction",
+        "--single-transaction",
         "run --rm --no-deps -T app python -m app.application_roles finalize-restore",
         "ANALYZE;",
     ]
@@ -1441,10 +1485,7 @@ def test_restore_skip_checksum_alone_skips_checksum_but_validates_structure(tmp_
     assert "skip-checksum" in result.stderr
     execs = exec_lines(log_path)
     assert any("pg_restore" in line and "--list" in line for line in execs)
-    assert any(
-        "psql" in line and "--single-transaction" in line
-        for line in execs
-    )
+    assert any("pg_restore" in line and "--single-transaction" in line for line in execs)
 
 
 # ---------------------------------------------------------------------------
@@ -1465,7 +1506,7 @@ def test_restore_corrupt_archive_refused_before_pg_restore_dash_d(tmp_path):
     assert result.returncode != 0
     execs = exec_lines(log_path)
     assert any("pg_restore" in line and "--list" in line for line in execs)
-    assert not any("pg_restore" in line and "-d" in line.split() for line in execs)
+    assert not any("pg_restore" in line and "--single-transaction" in line for line in execs)
 
 
 # ---------------------------------------------------------------------------
@@ -1589,7 +1630,7 @@ def test_restore_accepts_stopped_or_absent_podman_app(tmp_path, app_listing):
     assert result.returncode == 0, result.stderr
     log = read_log(log_path)
     assert any(line.startswith("ps ") for line in log)
-    assert any("psql -X --single-transaction" in line for line in exec_lines(log_path))
+    assert any("--single-transaction" in line for line in exec_lines(log_path))
 
 
 def _podman_restore(tmp_path, ps_output):
@@ -1622,7 +1663,7 @@ def test_restore_accepts_podman_docker_label_only(tmp_path, ps_output):
     result, log_path = _podman_restore(tmp_path, ps_output)
 
     assert result.returncode == 0, result.stderr
-    assert any("psql -X --single-transaction" in line for line in exec_lines(log_path))
+    assert any("--single-transaction" in line for line in exec_lines(log_path))
 
 
 def test_restore_accepts_podman_label_only(tmp_path):
@@ -1631,7 +1672,7 @@ def test_restore_accepts_podman_label_only(tmp_path):
     )
 
     assert result.returncode == 0, result.stderr
-    assert any("psql -X --single-transaction" in line for line in exec_lines(log_path))
+    assert any("--single-transaction" in line for line in exec_lines(log_path))
 
 
 @pytest.mark.parametrize(
@@ -1796,7 +1837,7 @@ def test_restore_accepts_db_only_or_known_stopped_target(tmp_path, frontend, ove
     result = run_script(restore_script, [str(archive)], tmp_path, env)
 
     assert result.returncode == 0, result.stderr
-    assert any("psql -X --single-transaction" in line for line in exec_lines(log_path))
+    assert any("--single-transaction" in line for line in exec_lines(log_path))
 
 
 # ---------------------------------------------------------------------------
@@ -1811,7 +1852,7 @@ def test_restore_refuses_non_empty_target(tmp_path):
     log_path = tmp_path / "fake.log"
     archive, _ = write_archive_with_sidecar(tmp_path / "d", "mileage-x.dump", FAKE_ARCHIVE_BYTES)
 
-    env = restore_env(bin_dir, log_path, FAKE_EMPTY_TARGET_RESULT="schema_migrations")
+    env = restore_env(bin_dir, log_path, FAKE_EMPTY_TARGET_RESULT="found: schema_migrations")
     result = run_script(restore_script, [str(archive)], tmp_path, env)
 
     assert result.returncode != 0
@@ -1828,15 +1869,12 @@ def test_restore_proceeds_when_target_is_empty(tmp_path):
     log_path = tmp_path / "fake.log"
     archive, _ = write_archive_with_sidecar(tmp_path / "d", "mileage-x.dump", FAKE_ARCHIVE_BYTES)
 
-    env = restore_env(bin_dir, log_path)  # FAKE_EMPTY_TARGET_RESULT unset => empty
+    env = restore_env(bin_dir, log_path)
     result = run_script(restore_script, [str(archive)], tmp_path, env)
 
     assert result.returncode == 0, result.stderr
     execs = exec_lines(log_path)
-    assert any(
-        "psql" in line and "--single-transaction" in line
-        for line in execs
-    )
+    assert any("pg_restore" in line and "--single-transaction" in line for line in execs)
 
 
 def test_restore_empty_target_sql_exempts_extension_owned_relations():
@@ -1858,44 +1896,30 @@ def test_restore_success_exact_flags_and_manifest_mismatch_warning(tmp_path):
     archive, _ = write_archive_with_sidecar(tmp_path / "d", "mileage-x.dump", FAKE_ARCHIVE_BYTES)
     manifest = archive.with_name(archive.name + ".manifest")
     manifest.write_text("schema_version=8\narchive=mileage-x.dump\n")
-    render_capture = tmp_path / "render_stdin_capture.bin"
-    psql_capture = tmp_path / "psql_stdin_capture.sql"
+    load_capture = tmp_path / "load_stdin_capture.bin"
 
     env = restore_env(
         bin_dir, log_path,
         FAKE_SCHEMA_VERSION="7",
-        FAKE_STDIN_CAPTURE_RENDER=str(render_capture),
-        FAKE_STDIN_CAPTURE_PSQL=str(psql_capture),
+        FAKE_STDIN_CAPTURE_RESTORE=str(load_capture),
     )
     result = run_script(restore_script, [str(archive)], tmp_path, env)
 
     assert result.returncode == 0, result.stderr
 
     execs = exec_lines(log_path)
-    render_calls = [line for line in execs if "pg_restore" in line and "--file=-" in line]
-    assert len(render_calls) == 1
-    assert render_calls[0] == (
-        "exec -T db pg_restore --file=- --no-owner --no-privileges"
-    )
-
-    assert render_capture.read_bytes() == FAKE_ARCHIVE_BYTES
-    assert psql_capture.read_text() == "-- rendered archive SQL\n"
-
-    transaction_calls = [
-        line for line in execs
-        if "psql" in line and "--single-transaction" in line
+    load_calls = [line for line in execs if "--single-transaction" in line]
+    assert load_calls == [
+        "exec -T db pg_restore --username=mileage --dbname=mileage --single-transaction "
+        "--exit-on-error --no-owner --no-privileges"
     ]
-    assert transaction_calls == [
-        (
-            "exec -T db psql -X --single-transaction -v ON_ERROR_STOP=1 "
-            "-U mileage -d mileage -f -"
-        )
-    ]
+    assert load_capture.read_bytes() == FAKE_ARCHIVE_BYTES
+    assert not any("--file=-" in line and "--data-only" not in line for line in execs)
 
     analyze_calls = [line for line in execs if "ANALYZE" in line]
     assert len(analyze_calls) == 1
     assert "-v ON_ERROR_STOP=1" in analyze_calls[0]
-    assert execs.index(analyze_calls[0]) > execs.index(transaction_calls[0])
+    assert execs.index(analyze_calls[0]) > execs.index(load_calls[0])
 
     assert "Restored schema version: 7" in result.stdout
     assert "manifest schema_version (8) does not match the restored database's schema_version (7)" in result.stderr
@@ -1918,48 +1942,237 @@ def test_restore_missing_schema_migrations_after_restore_is_warning_not_failure(
     assert "Restored schema version: 0" in result.stdout
 
 
-def test_restore_render_failure_never_executes_sql(tmp_path):
+def _restore_case(tmp_path: Path, **overrides: str):
+    """One restore of an owned archive; returns the result, log and temp dir."""
     _, restore_script = install_scripts(tmp_path)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    _write_executable(bin_dir / "sleep", "#!/bin/sh\nexit 0")
     log_path = tmp_path / "fake.log"
     archive, _ = write_archive_with_sidecar(tmp_path / "d", "mileage-x.dump", FAKE_ARCHIVE_BYTES)
     temp_dir = tmp_path / "restore-temp"
     temp_dir.mkdir()
-
     env = restore_env(
-        bin_dir,
-        log_path,
-        FAKE_PG_RESTORE_RENDER_EXIT="7",
-        TMPDIR=str(temp_dir),
+        bin_dir, log_path, **{"FAKE_TOC_CONTENT": OWNED_TOC, "TMPDIR": str(temp_dir), **overrides}
     )
     result = run_script(restore_script, [str(archive)], tmp_path, env)
+    assert list(temp_dir.iterdir()) == []
+    return result, read_log(log_path)
+
+
+NOTHING_RESTORED = "nothing was restored"
+UNCLEAR = "its result is unclear"
+
+
+def test_restore_failed_load_with_a_checked_empty_database_can_be_retried(tmp_path):
+    result, log = _restore_case(tmp_path, FAKE_PG_RESTORE_EXIT="1")
 
     assert result.returncode != 0
-    assert "no SQL was sent" in result.stderr
-    execs = exec_lines(log_path)
-    assert any("pg_restore" in line and "--list" in line for line in execs)
-    assert any("pg_restore" in line and "--file=-" in line for line in execs)
-    assert not any("psql" in line and "--single-transaction" in line for line in execs)
+    assert "pg_restore: error: fake failure" in result.stderr
+    assert NOTHING_RESTORED in result.stderr
+    assert UNCLEAR not in result.stderr
+    assert not any("finalize-restore" in line or "ANALYZE" in line for line in log)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"FAKE_PG_RESTORE_EXIT": "1", "FAKE_TARGET_AFTER_LOAD": "found: trips"},
+        {"FAKE_PG_RESTORE_EXIT": "1", "FAKE_TARGET_AFTER_LOAD": ""},
+        {"FAKE_PG_RESTORE_EXIT": "1", "FAKE_SESSION_STATE": "open"},
+        {"FAKE_PG_RESTORE_EXIT": "1", "FAKE_SESSION_STATE": ""},
+        {"FAKE_PG_RESTORE_EXIT": "1", "FAKE_CUT_OUTPUT": "load"},
+        {"FAKE_CUT_OUTPUT": "load"},
+        {"FAKE_PG_RESTORE_EXIT": "1", "FAKE_TOC_CONTENT": "1; 0 0 BLOB - 16400 mileage"},
+        {"FAKE_CLIENT_EXIT": "125"},
+    ],
+    ids=[
+        "holds-data", "no-answer", "session-open", "session-unknown", "no-marker",
+        "success-without-marker", "no-table-to-look-for", "client-fails-after-success",
+    ],
+)
+def test_restore_never_claims_an_unchecked_rollback(tmp_path, overrides):
+    result, log = _restore_case(tmp_path, **overrides)
+
+    assert result.returncode != 0
+    assert ("a message from the frontend" in result.stderr) == ("FAKE_CLIENT_EXIT" in overrides)
+    assert UNCLEAR in result.stderr
+    assert "restart db" in result.stderr
+    assert NOTHING_RESTORED not in result.stderr
+    assert not any("finalize-restore" in line or "ANALYZE" in line for line in log)
+
+
+@pytest.mark.parametrize("signum", [signal.SIGHUP, signal.SIGINT, signal.SIGTERM])
+def test_restore_signal_during_the_load_stops_it_and_reports_unclear(tmp_path, signum):
+    _, restore_script = install_scripts(tmp_path)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    started = tmp_path / "load-started"
+    temp_dir = tmp_path / "restore-temp"
+    temp_dir.mkdir()
+    archive, _ = write_archive_with_sidecar(tmp_path / "d", "mileage-x.dump", FAKE_ARCHIVE_BYTES)
+    log_path = tmp_path / "fake.log"
+    env = restore_env(
+        bin_dir, log_path, FAKE_TOC_CONTENT=OWNED_TOC, FAKE_LOAD_STARTED=str(started), TMPDIR=str(temp_dir)
+    )
+    process = subprocess.Popen(
+        ["bash", str(restore_script), str(archive)],
+        cwd=tmp_path, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        # bash cannot trap a signal it inherits as ignored, as SIGINT is when
+        # pytest itself runs in the background.
+        preexec_fn=lambda: signal.signal(signum, signal.SIG_DFL),
+    )
+    deadline = time.monotonic() + 20
+    while not started.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    process.send_signal(signum)
+    # The pipes reach end of file only once every process of the load is gone.
+    _, stderr = process.communicate(timeout=20)
+
+    assert process.returncode == 128 + signum
+    assert UNCLEAR in stderr
+    assert NOTHING_RESTORED not in stderr
     assert list(temp_dir.iterdir()) == []
+    assert not any("finalize-restore" in line for line in read_log(log_path))
 
 
-def test_restore_transaction_failure_reports_rollback(tmp_path):
+def test_restore_signal_before_finalizing_says_the_restore_is_unfinished(tmp_path):
+    result, log = _restore_case(tmp_path, FAKE_SIGNAL_AT_FINALIZE="1")
+
+    assert result.returncode == 143
+    assert "data restored" in result.stderr
+    assert "Keep the app stopped" in result.stderr
+    assert not any("ANALYZE" in line for line in log)
+
+
+@pytest.mark.parametrize("target", ["", "psql noise"])
+def test_restore_refuses_a_target_it_cannot_read(tmp_path, target):
+    result, log = _restore_case(tmp_path, FAKE_EMPTY_TARGET_RESULT=target)
+
+    assert result.returncode != 0
+    assert "could not tell whether the mileage database is empty" in result.stderr
+    assert not any("--single-transaction" in line for line in log)
+
+
+# ---------------------------------------------------------------------------
+# Archive version against the app image
+# ---------------------------------------------------------------------------
+
+
+def _assert_nothing_touched(log: list[str]) -> None:
+    for marker in ("prepare-restore", "CREATE SCHEMA", "--single-transaction"):
+        assert not any(marker in line for line in log), marker
+
+
+@pytest.mark.parametrize("toc", [OWNED_TOC, LEDGER_TOC], ids=["owned", "no-service-schema"])
+def test_restore_refuses_an_archive_newer_than_the_image(tmp_path, toc):
+    result, log = _restore_case(
+        tmp_path, FAKE_TOC_CONTENT=toc, FAKE_ARCHIVE_VERSION="52", FAKE_IMAGE_VERSION="51"
+    )
+
+    assert result.returncode != 0
+    assert "schema version 52" in result.stderr
+    assert "up to 51" in result.stderr
+    assert "Nothing was changed" in result.stderr
+    _assert_nothing_touched(log)
+
+
+@pytest.mark.parametrize("version", ["9", "52"])
+def test_restore_accepts_an_equal_or_older_archive(tmp_path, version):
+    result, _ = _restore_case(
+        tmp_path, FAKE_ARCHIVE_VERSION=version, FAKE_IMAGE_VERSION="52", FAKE_SCHEMA_VERSION=version
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
+COPY_HEADER = "COPY public.schema_migrations (version, applied_at) FROM stdin;"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"FAKE_LEDGER": "SET row_security = off;"},
+        {"FAKE_LEDGER": f"{COPY_HEADER}\n51\tx"},
+        {"FAKE_LEDGER": f"{COPY_HEADER}\n51\tx\n5x\tx\n\\."},
+        {"FAKE_LEDGER": f"{COPY_HEADER}\n\\N\tx\n\\."},
+        {"FAKE_LEDGER": "COPY public.schema_migrations (applied_at) FROM stdin;\n51\n\\."},
+        {"FAKE_LEDGER": f"{COPY_HEADER}\n1\tx\n\\.\n{COPY_HEADER}\n2\tx\n\\."},
+        {"FAKE_LEDGER_EXIT": "1"},
+        {"FAKE_CUT_OUTPUT": "ledger"},
+    ],
+    ids=["no-table", "cut-off", "malformed", "null", "no-version", "twice", "failed", "no-marker"],
+)
+def test_restore_stops_on_an_unreadable_archive_version(tmp_path, overrides):
+    result, log = _restore_case(tmp_path, **overrides)
+
+    assert result.returncode != 0
+    assert "could not read the schema version" in result.stderr
+    _assert_nothing_touched(log)
+
+
+def test_restore_reads_an_empty_ledger_as_version_zero(tmp_path):
+    result, _ = _restore_case(tmp_path, FAKE_LEDGER=f"{COPY_HEADER}\n\\.", FAKE_IMAGE_VERSION="0")
+
+    assert result.returncode == 0, result.stderr
+    assert "Archive schema version 0 " in result.stdout
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"FAKE_IMAGE_EXIT": "1"},
+        {"FAKE_IMAGE_ANSWER": ""},
+        {"FAKE_IMAGE_ANSWER": "odograph-newest-migration x"},
+        {"FAKE_IMAGE_ANSWER": "odograph-newest-migration 51\nodograph-newest-migration 52"},
+    ],
+    ids=["failed", "silent", "malformed", "twice"],
+)
+def test_restore_stops_on_an_unusable_image_answer(tmp_path, overrides):
+    result, log = _restore_case(tmp_path, **overrides)
+
+    assert result.returncode != 0
+    assert "could not read the newest migration from the app image" in result.stderr
+    _assert_nothing_touched(log)
+
+
+def test_restore_cut_off_table_of_contents_is_not_an_old_archive(tmp_path):
+    result, log = _restore_case(
+        tmp_path, FAKE_TOC_CONTENT="1; 0 0 TABLE public trips mileage", FAKE_CUT_OUTPUT="toc"
+    )
+
+    assert result.returncode != 0
+    assert "pg_restore --list failed" in result.stderr
+    _assert_nothing_touched(log)
+
+
+def test_restore_archive_without_a_ledger_skips_the_version_check(tmp_path):
+    result, log = _restore_case(
+        tmp_path, FAKE_TOC_CONTENT="1; 0 0 TABLE public trips mileage", FAKE_SCHEMA_QUERY_EXIT="1"
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "predates any migration" in result.stderr
+    assert not any(line.startswith("run ") for line in log)
+
+
+@pytest.mark.parametrize(
+    ("toc", "expected"),
+    [(OWNED_TOC, "Archive schema version: 26"), ("1; 0 0 TABLE public trips mileage", "Archive schema version: none")],
+)
+def test_restore_verify_only_prints_the_archive_version(tmp_path, toc, expected):
     _, restore_script = install_scripts(tmp_path)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log_path = tmp_path / "fake.log"
     archive, _ = write_archive_with_sidecar(tmp_path / "d", "mileage-x.dump", FAKE_ARCHIVE_BYTES)
+    env = restore_env(bin_dir, log_path, FAKE_TOC_CONTENT=toc)
 
-    env = restore_env(bin_dir, log_path, FAKE_PSQL_EXIT="7")
-    result = run_script(restore_script, [str(archive)], tmp_path, env)
+    result = run_script(restore_script, ["--verify-only", str(archive)], tmp_path, env)
 
-    assert result.returncode != 0
-    assert "rolled back" in result.stderr
-    execs = exec_lines(log_path)
-    assert any("psql" in line and "--single-transaction" in line for line in execs)
-    assert not any("ANALYZE" in line for line in execs)
-    assert not any("schema_migrations" in line for line in execs)
+    assert result.returncode == 0, result.stderr
+    assert expected in result.stdout
+    assert not any(line.startswith("run ") or "psql" in line for line in read_log(log_path))
 
 
 def test_restore_bootstraps_only_missing_legacy_extension_schemas(tmp_path):
@@ -1968,7 +2181,6 @@ def test_restore_bootstraps_only_missing_legacy_extension_schemas(tmp_path):
     bin_dir.mkdir()
     log_path = tmp_path / "fake.log"
     archive, _ = write_archive_with_sidecar(tmp_path / "d", "mileage-x.dump", FAKE_ARCHIVE_BYTES)
-    psql_capture = tmp_path / "psql_stdin_capture.sql"
 
     toc = "\n".join(
         [
@@ -1981,15 +2193,25 @@ def test_restore_bootstraps_only_missing_legacy_extension_schemas(tmp_path):
         bin_dir,
         log_path,
         FAKE_TOC_CONTENT=toc,
-        FAKE_STDIN_CAPTURE_PSQL=str(psql_capture),
     )
     result = run_script(restore_script, [str(archive)], tmp_path, env)
 
     assert result.returncode == 0, result.stderr
-    sql = psql_capture.read_text()
+    sql = log_path.read_text()
     assert "CREATE SCHEMA IF NOT EXISTS tiger;" not in sql
     assert "CREATE SCHEMA IF NOT EXISTS tiger_data;" in sql
     assert "CREATE SCHEMA IF NOT EXISTS topology;" in sql
+    assert sql.index("CREATE SCHEMA") < sql.index("--single-transaction")
+
+
+def test_restore_bootstrap_failure_never_starts_the_load(tmp_path):
+    result, log = _restore_case(
+        tmp_path, FAKE_TOC_CONTENT="11; 0 0 EXTENSION - postgis_topology postgres", FAKE_BOOTSTRAP_EXIT="1"
+    )
+
+    assert result.returncode != 0
+    assert NOTHING_RESTORED in result.stderr
+    assert not any("--single-transaction" in line for line in log)
 
 
 def test_restore_does_not_bootstrap_schemas_present_in_archive(tmp_path):
@@ -1998,7 +2220,6 @@ def test_restore_does_not_bootstrap_schemas_present_in_archive(tmp_path):
     bin_dir.mkdir()
     log_path = tmp_path / "fake.log"
     archive, _ = write_archive_with_sidecar(tmp_path / "d", "mileage-x.dump", FAKE_ARCHIVE_BYTES)
-    psql_capture = tmp_path / "psql_stdin_capture.sql"
 
     toc = "\n".join(
         [
@@ -2013,12 +2234,11 @@ def test_restore_does_not_bootstrap_schemas_present_in_archive(tmp_path):
         bin_dir,
         log_path,
         FAKE_TOC_CONTENT=toc,
-        FAKE_STDIN_CAPTURE_PSQL=str(psql_capture),
     )
     result = run_script(restore_script, [str(archive)], tmp_path, env)
 
     assert result.returncode == 0, result.stderr
-    sql = psql_capture.read_text()
+    sql = log_path.read_text()
     assert "CREATE SCHEMA IF NOT EXISTS" not in sql
 
 
@@ -2028,20 +2248,17 @@ def test_restore_native_archive_without_legacy_extensions_has_no_bootstrap(tmp_p
     bin_dir.mkdir()
     log_path = tmp_path / "fake.log"
     archive, _ = write_archive_with_sidecar(tmp_path / "d", "mileage-x.dump", FAKE_ARCHIVE_BYTES)
-    psql_capture = tmp_path / "psql_stdin_capture.sql"
 
     env = restore_env(
         bin_dir,
         log_path,
         FAKE_TOC_CONTENT="10; 0 0 TABLE public trips mileage",
-        FAKE_STDIN_CAPTURE_PSQL=str(psql_capture),
     )
     result = run_script(restore_script, [str(archive)], tmp_path, env)
 
     assert result.returncode == 0, result.stderr
-    sql = psql_capture.read_text()
+    sql = log_path.read_text()
     assert "CREATE SCHEMA IF NOT EXISTS" not in sql
-    assert "-- rendered archive SQL" in sql
 
 
 def test_restore_every_exec_invocation_uses_dash_T(tmp_path):
