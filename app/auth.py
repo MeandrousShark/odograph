@@ -562,14 +562,7 @@ async def _oidc_authorize_redirect(request: Request):
     redirect_uri = str(request.url_for("auth_callback"))
     state = f"login.{secrets.token_urlsafe(32)}"
     nonce = secrets.token_urlsafe(32)
-    if "account_id" in request.session:
-        # A cross-site link to this route must not sign the browser out, so a
-        # signed-in session loses only its pending OIDC flow state.
-        request.session.pop(OIDC_PROTECTED_ATTEMPT_KEY, None)
-        for key in [key for key in request.session if key.startswith("_state_")]:
-            request.session.pop(key, None)
-    else:
-        request.session.clear()
+    request.session.clear()
     return await oauth.pocketid.authorize_redirect(
         request,
         redirect_uri,
@@ -1197,7 +1190,13 @@ def make_router() -> APIRouter:
     async def login_oidc(request: Request):
         if not await _oidc_login_available(request):
             raise HTTPException(status_code=404)
-        return await _oidc_authorize_redirect(request)
+        # A cross-site link to this route must not sign the browser out or
+        # switch its account, so a valid session never reaches the provider.
+        try:
+            await require_report_user(request)
+        except AuthRedirect:
+            return await _oidc_authorize_redirect(request)
+        return RedirectResponse(await signed_in_destination(request), status_code=303)
 
     @router.get("/auth/callback", name="auth_callback")
     async def auth_callback(request: Request):

@@ -26,6 +26,11 @@ reproduced here.
 - Review no longer preselects the default vehicle for a trip without one. The
   card shows the stored vehicle, and **Next**, **Skip** and the exclusion field
   save one only when you pick it.
+- Opening the **Sign in with OIDC** address while signed in goes to the
+  dashboard, or to a waiting mobile app sign-in, and leaves the session as it
+  is. It used to start a provider sign-in, which could switch the browser to
+  another account. A session that has ended is cleared and the provider sign-in
+  starts.
 
 ### Fixed
 

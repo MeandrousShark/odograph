@@ -440,6 +440,7 @@ def _login_route_app(monkeypatch):
     )
     app.state.oauth = _real_oauth()
     app.state.control_pool = object()
+    app.state.runtime_pool = object()
     app.add_middleware(SessionMiddleware, secret_key="test-secret", https_only=False)
     app.include_router(auth.make_router())
 
@@ -455,34 +456,97 @@ def _login_route_app(monkeypatch):
     return app
 
 
-def test_login_route_keeps_signed_in_session_and_resets_only_flow_state(monkeypatch):
-    app = _login_route_app(monkeypatch)
+SIGNED_IN = {
+    "account_id": 7, "auth_version": 2, "csrf": "csrf",
+    "oidc_action_proof_nonce": "browser",
+    "_state_pocketid_link.old": {"data": {}, "exp": 4102444800},
+    OIDC_PROTECTED_ATTEMPT_KEY: {"action": "link", "state": "link.old"},
+}
 
+
+def _visit_login_route(app, session):
     async def run():
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            await client.post("/test/session", json={
-                "account_id": 7, "auth_version": 2, "csrf": "csrf",
-                "oidc_action_proof_nonce": "browser",
-                "_state_pocketid_login.old": {"data": {}, "exp": time.time() + 60},
-                OIDC_PROTECTED_ATTEMPT_KEY: {"action": "link", "state": "link.old"},
-            })
+            await client.post("/test/session", json=session)
             response = await client.get("/login/oidc")
             return response, (await client.get("/test/session")).json()
 
-    response, session = asyncio.run(run())
+    return asyncio.run(run())
+
+
+def _stub_account(monkeypatch, account):
+    async def lookup(_conn, account_id):
+        return account if account is not None and account_id == account["id"] else None
+
+    monkeypatch.setattr(auth, "_get_report_account", lookup)
+
+
+ACCOUNT = {
+    "id": 7, "auth_version": 2, "is_enabled": True, "is_admin": False,
+    "has_avatar": False, "avatar_updated_at": None,
+}
+
+
+@pytest.mark.parametrize("destination", ["/", "/mobile/authorize/confirm"])
+def test_login_route_sends_a_valid_session_on_without_touching_it(monkeypatch, destination):
+    app = _login_route_app(monkeypatch)
+    _stub_account(monkeypatch, ACCOUNT)
+
+    async def signed_in_destination(_request):
+        return destination
+
+    monkeypatch.setattr(auth, "signed_in_destination", signed_in_destination)
+
+    response, session = _visit_login_route(app, SIGNED_IN)
+
+    assert response.status_code == 303
+    assert response.headers["location"] == destination
+    assert session == SIGNED_IN
+
+
+STALE_SESSIONS = [
+    pytest.param(SIGNED_IN, {**ACCOUNT, "is_enabled": False}, id="disabled"),
+    pytest.param(SIGNED_IN, {**ACCOUNT, "auth_version": 3}, id="old-version"),
+    pytest.param(SIGNED_IN, None, id="no-account"),
+    pytest.param({**SIGNED_IN, "account_id": "7"}, ACCOUNT, id="malformed-id"),
+    pytest.param({k: v for k, v in SIGNED_IN.items() if k != "auth_version"}, ACCOUNT, id="no-version"),
+    pytest.param({k: v for k, v in SIGNED_IN.items() if k != "account_id"}, ACCOUNT, id="no-id"),
+]
+
+
+@pytest.mark.parametrize("planted, account", [
+    *STALE_SESSIONS, pytest.param({"csrf": "old", "evil": "planted"}, ACCOUNT, id="signed-out"),
+])
+def test_login_route_clears_any_other_session_and_starts_the_flow(monkeypatch, planted, account):
+    app = _login_route_app(monkeypatch)
+    _stub_account(monkeypatch, account)
+
+    response, session = _visit_login_route(app, planted)
 
     assert response.status_code == 302
     state = parse_qs(urlsplit(response.headers["location"]).query)["state"][0]
     assert state.startswith("login.")
-    assert session["account_id"] == 7
-    assert session["auth_version"] == 2
-    assert session["csrf"] == "csrf"
-    assert session["oidc_action_proof_nonce"] == "browser"
-    assert OIDC_PROTECTED_ATTEMPT_KEY not in session
-    assert [key for key in session if key.startswith("_state_")] == [
-        f"_state_pocketid_{state}"
-    ]
+    assert list(session) == [f"_state_pocketid_{state}"]
+
+
+@pytest.mark.parametrize("planted, account", [
+    pytest.param(SIGNED_IN, ACCOUNT, id="valid"), *STALE_SESSIONS,
+    pytest.param({"csrf": "old"}, ACCOUNT, id="signed-out"),
+])
+def test_login_route_is_absent_without_provider_sign_in(monkeypatch, planted, account):
+    app = _login_route_app(monkeypatch)
+    _stub_account(monkeypatch, account)
+
+    async def unavailable(_conn, _issuer):
+        return False
+
+    monkeypatch.setattr(auth, "identity_login_available", unavailable)
+
+    response, session = _visit_login_route(app, planted)
+
+    assert response.status_code == 404
+    assert session == planted
 
 
 def _s256(verifier: str) -> str:
