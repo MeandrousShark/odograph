@@ -21,7 +21,7 @@ from app.place_heat import HeatMode, default_range, heat_cells, parse_range
 from app.places_desc import PLACE_KINDS
 from app.rates import load_rates
 from app.report import build_range_report
-from app.trip_queries import DISPLAY_DISTANCE_SQL, TRIP_COLUMNS
+from app.trip_queries import DISPLAY_DISTANCE_SQL, REPORT_TRIP_COLUMNS, TRIP_COLUMNS
 from app.validation import parse_finite_number
 from app.vehicles import list_vehicles
 
@@ -128,7 +128,8 @@ async def _fetch_place(conn, place_id: int) -> dict | None:
 
 async def _fetch_place_trips(
     conn, place_id: int, year_start: datetime, year_end: datetime,
-    *, before: tuple[datetime, int] | None = None, limit: int | None = None,
+    *, columns: str = TRIP_COLUMNS, before: tuple[datetime, int] | None = None,
+    limit: int | None = None,
 ) -> list[dict]:
     """The year's trips touching the place, newest first. `before` is the
     `(started_at, id)` of the last row already listed."""
@@ -142,7 +143,7 @@ async def _fetch_place_trips(
         params.extend(before)
     cur = conn.cursor(row_factory=dict_row)
     await cur.execute(
-        f"SELECT {TRIP_COLUMNS} FROM trips WHERE {where} "
+        f"SELECT {columns} FROM trips WHERE {where} "
         "ORDER BY started_at DESC, id DESC LIMIT %s",
         [*params, limit],
     )
@@ -204,13 +205,16 @@ def place_year_totals(trips: list[dict], place_id: int) -> dict:
     return totals
 
 
-async def _fetch_place_year(conn, place_id: int, year: int, tz) -> tuple[list[dict], dict]:
-    """The year's trips at the place, and the context of the page's totals,
-    report and rules, which cover all of them."""
+async def _fetch_place_year(conn, place_id: int, year: int, tz) -> dict:
+    """The context of the page's totals, report and rules, which cover every
+    trip of the year. Those trips skip the lookups only a listed row shows,
+    which take most of the time in a busy year."""
     place = await _fetch_place(conn, place_id)
     if place is None:
         raise HTTPException(status_code=404, detail="Place not found")
-    trips = await _fetch_place_trips(conn, place_id, *_year_bounds(year, tz))
+    trips = await _fetch_place_trips(
+        conn, place_id, *_year_bounds(year, tz), columns=REPORT_TRIP_COLUMNS,
+    )
     rates = await load_rates(conn)
     rules = await _fetch_place_rules(conn, place, await _fetch_places_rows(conn))
     # The report keeps its own rule (unclassified miles outside its
@@ -218,7 +222,7 @@ async def _fetch_place_year(conn, place_id: int, year: int, tz) -> tuple[list[di
     report = await owned_thread(
         build_range_report, trips, rates, tz, date(year, 1, 1), date(year, 12, 31),
     )
-    return trips, {
+    return {
         "place": place, "year": year, "totals": place_year_totals(trips, place_id),
         "report": report, "rules": rules,
     }
@@ -509,17 +513,19 @@ def register(router: APIRouter) -> None:
             tz = request.state.config.display_tz
             now = datetime.now(tz)
             selected_year = year or now.year
+            page_size = request.state.config.trips_page_size
             async with request.state.account_pool.connection() as conn:
-                trips, summary = await _fetch_place_year(conn, place_id, selected_year, tz)
+                summary = await _fetch_place_year(conn, place_id, selected_year, tz)
+                trips = await _fetch_place_trips(
+                    conn, place_id, *_year_bounds(selected_year, tz), limit=page_size + 1,
+                )
                 vehicles = await list_vehicles(conn)
                 recent_purposes = await _fetch_recent_purposes(conn)
             return await render_page(
                 request, "place.html", {
                     "user": user,
                     **summary,
-                    **_place_rows_page(
-                        place_id, selected_year, trips, request.state.config.trips_page_size,
-                    ),
+                    **_place_rows_page(place_id, selected_year, trips, page_size),
                     "next_year_disabled": selected_year >= now.year,
                     "vehicles": vehicles,
                     "recent_purposes": recent_purposes,
@@ -537,7 +543,7 @@ def register(router: APIRouter) -> None:
             """The place page's totals, report and rules, reloaded after a row
             action on it."""
             async with request.state.account_pool.connection() as conn:
-                _, summary = await _fetch_place_year(
+                summary = await _fetch_place_year(
                     conn, place_id, year, request.state.config.display_tz,
                 )
             return await render_template(request, "_place_year_summary.html", summary)
