@@ -2054,7 +2054,7 @@ def test_restore_signal_before_finalizing_says_the_restore_is_unfinished(tmp_pat
 
 
 # ---------------------------------------------------------------------------
-# Signing every account out
+# Signing every account out, and a changing archive
 # ---------------------------------------------------------------------------
 
 
@@ -2120,6 +2120,98 @@ def test_restore_that_cannot_sign_accounts_out_is_unfinished(tmp_path, overrides
     assert "Keep the app stopped; restore into a fresh database" in result.stderr
     assert "Restore complete" not in result.stdout
     assert not any("ANALYZE" in line for line in log)
+
+
+# Changes the archive from inside a tool the restore runs at a known point.
+ARCHIVE_CHANGES = {
+    "rewritten": 'printf changed > "$ARCHIVE_TARGET"',
+    "same-size": 'cp "$ARCHIVE_TARGET" "$ARCHIVE_TARGET.new"; mv "$ARCHIVE_TARGET.new" "$ARCHIVE_TARGET"',
+    "touched": 'touch -t 200101010000 "$ARCHIVE_TARGET"',
+    "symlink-swapped": 'ln -s other.dump "$ARCHIVE_LINK.new"; mv "$ARCHIVE_LINK.new" "$ARCHIVE_LINK"',
+    "removed": 'rm "$ARCHIVE_TARGET"',
+}
+
+
+def _change_during(tmp_path: Path, change: str, stage: str):
+    """Restore through a symlink while something changes the archive."""
+    _, restore_script = install_scripts(tmp_path)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log_path = tmp_path / "fake.log"
+    archive, _ = write_archive_with_sidecar(tmp_path / "d", "real.dump", FAKE_ARCHIVE_BYTES)
+    write_archive_with_sidecar(tmp_path / "d", "other.dump", FAKE_ARCHIVE_BYTES)
+    link = tmp_path / "d" / "latest.dump"
+    link.symlink_to("real.dump")
+    env = restore_env(bin_dir, log_path, FAKE_TOC_CONTENT=OWNED_TOC)
+    env.update(ARCHIVE_TARGET=str(archive), ARCHIVE_LINK=str(link))
+    marker = "--list" if stage == "checks" else "--single-transaction"
+    _write_executable(
+        bin_dir / "pg_restore",
+        "#!/usr/bin/env bash\n"
+        f'case "$*" in *{marker}*) {change} ;; esac\n'
+        'exec "$FAKE_SELF" exec -T db pg_restore "$@"',
+    )
+    result = run_script(restore_script, ["--skip-checksum", str(link)], tmp_path, env)
+    return result, read_log(log_path)
+
+
+# A removed archive already fails the next read.
+@pytest.mark.parametrize("change", [name for name in ARCHIVE_CHANGES if name != "removed"])
+def test_restore_refuses_an_archive_that_changed_after_the_checks(tmp_path, change):
+    result, log = _change_during(tmp_path, ARCHIVE_CHANGES[change], "checks")
+
+    assert result.returncode == 1
+    assert "latest.dump changed after it was checked; nothing was restored" in result.stderr
+    assert not any("--single-transaction" in line for line in log)
+
+
+@pytest.mark.parametrize("change", ARCHIVE_CHANGES.values(), ids=ARCHIVE_CHANGES.keys())
+def test_restore_does_not_trust_an_archive_that_changed_during_the_load(tmp_path, change):
+    result, log = _change_during(tmp_path, change, "load")
+
+    assert result.returncode == 1
+    assert "latest.dump changed while it was loading" in result.stderr
+    assert "cannot be trusted" in result.stderr
+    assert "Keep the app stopped; restore into a fresh database" in result.stderr
+    assert "Restore complete" not in result.stdout
+    assert not any("finalize-restore" in line or "ANALYZE" in line for line in log)
+
+
+# Stand-ins that accept only one form of stat, as the real ones do.
+_BSD_STAT = r"""#!/usr/bin/env bash
+[ "$1 $2 $3" = "-L -f %d:%i:%z:%Fm" ] || { echo "stat: illegal option -- c" >&2; exit 1; }
+exec "$REAL_STAT" -L -c '%d:%i:%s:%.9Y' "$4"
+"""
+_GNU_STAT = r"""#!/usr/bin/env bash
+[ "$1 $2" = "-L -c" ] || exit 64
+exec "$REAL_STAT" "$@"
+"""
+
+
+@pytest.mark.parametrize("stat", [_BSD_STAT, _GNU_STAT], ids=["bsd", "gnu"])
+@pytest.mark.parametrize("changes", [False, True], ids=["steady", "changing"])
+def test_restore_watches_the_archive_with_either_stat(tmp_path, stat, changes):
+    tools = {"stat": stat}
+    if changes:
+        tools["pg_restore"] = (
+            '#!/usr/bin/env bash\ncase "$*" in *--single-transaction*) touch -t 200101010000 d/mileage-x.dump ;; esac\n'
+            'exec "$FAKE_SELF" exec -T db pg_restore "$@"'
+        )
+    result, _ = _restore_case(tmp_path, tools=tools, REAL_STAT=shutil.which("stat"))
+
+    assert result.returncode == (1 if changes else 0), result.stderr
+    assert ("changed while it was loading" in result.stderr) == changes
+
+
+@pytest.mark.parametrize("stat", ["exit 1", "exit 0", "echo unknown", "echo '1:2::'"])
+def test_restore_stops_when_it_cannot_read_the_archive_details(tmp_path, stat):
+    result, log = _restore_case(tmp_path, tools={"stat": f"#!/bin/sh\n{stat}"})
+
+    assert result.returncode == 1
+    assert "could not read the file details" in result.stderr
+    assert "nothing was changed" in result.stderr
+    assert not any("pg_restore" in line for line in log)
+    _assert_nothing_touched(log)
 
 
 @pytest.mark.parametrize("target", ["", "psql noise"])

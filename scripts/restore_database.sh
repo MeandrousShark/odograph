@@ -389,6 +389,28 @@ case "$target" in
         ;;
 esac
 
+# Device, inode, size and modification time of the file ARCHIVE resolves to,
+# with GNU stat, else BSD stat. Fails rather than guess. This notices a backup
+# job that rewrites the file during a restore, not a deliberate swap.
+archive_identity() {
+    local path="$ARCHIVE" identity
+    case "$path" in /*) ;; *) path="./$path" ;; esac
+    identity="$(stat -L -c '%d:%i:%s:%y' "$path" 2>/dev/null)" \
+        || identity="$(stat -L -f '%d:%i:%z:%Fm' "$path" 2>/dev/null)" || return 1
+    [[ "$identity" =~ ^[0-9]+:[0-9]+:[0-9]+:-?[0-9][0-9:.\ +-]*$ ]] || return 1
+    printf '%s\n' "$identity"
+}
+
+if ! archive_seen="$(archive_identity)"; then
+    echo "error: could not read the file details of $ARCHIVE, so a change during the restore would go unnoticed; nothing was changed." >&2
+    exit 1
+fi
+
+archive_unchanged() {
+    local now
+    now="$(archive_identity)" && [ "$now" = "$archive_seen" ]
+}
+
 if [ "$SKIP_CHECKSUM" -eq 1 ]; then
     echo "WARNING: --skip-checksum given; skipping checksum verification. Proceeding only because you have separately verified this archive's integrity." >&2
 else
@@ -576,6 +598,11 @@ if [ -n "$bootstrap_sql" ]; then
     fi
 fi
 
+if ! archive_unchanged; then
+    echo "error: $ARCHIVE changed after it was checked; nothing was restored. Wait for whatever writes it to finish, then run the same command again." >&2
+    exit 1
+fi
+
 echo "Restoring $ARCHIVE into the mileage database in one transaction via: $compose_cmd exec -T db pg_restore ..."
 # pg_restore owns the transaction and commits only after reading the whole
 # archive. A pipe into psql could commit part of one that was cut short.
@@ -590,10 +617,15 @@ wait "$load_pid" || load_status=$?
 load_pid=""
 load_result="$(read_load_result)"
 if [ "$load_status" -ne 0 ] || [ "$load_result" != "0" ]; then
+    archive_unchanged || echo "warning: $ARCHIVE changed while it was loading." >&2
     report_failed_load
     exit 1
 fi
 stage="loaded"
+if ! archive_unchanged; then
+    echo "error: $ARCHIVE changed while it was loading, so the restored data cannot be trusted. Keep the app stopped; restore into a fresh database once nothing writes the archive." >&2
+    exit 1
+fi
 
 if [ "$owned_archive" -eq 1 ]; then
     if ! $compose_cmd run --rm --no-deps -T app python -m app.application_roles finalize-restore; then

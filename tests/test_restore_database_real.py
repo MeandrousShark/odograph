@@ -265,6 +265,36 @@ def test_interrupted_load_restores_nothing_and_can_be_retried(tmp_path, database
     _assert_empty_then_retry(tmp_path, database, dump)
 
 
+def test_archive_rewritten_during_the_load_is_reported(tmp_path, database, dump):
+    paused = tmp_path / "paused"
+    command, env = _command(
+        tmp_path, database, dump, PAUSE_AT=str(len(dump) * 3 // 4), PAUSED=str(paused)
+    )
+    process = subprocess.Popen(
+        command, cwd=tmp_path, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while not paused.exists():
+            assert time.monotonic() < deadline, "the load never started"
+            time.sleep(0.1)
+        # As a backup job that writes the same name does. The load keeps the
+        # file it opened, so it succeeds.
+        (tmp_path / "next.dump").write_bytes(dump)
+        (tmp_path / "next.dump").replace(tmp_path / "archive.dump")
+        Path(f"{paused}.over").touch()
+        stdout, stderr = process.communicate(timeout=45)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+
+    assert process.returncode == 1
+    assert database.contents() == COMPLETE
+    assert "changed while it was loading" in stderr
+    assert "Restore complete" not in stdout
+
+
 # ---------------------------------------------------------------------------
 # Accounts: a restore ends every session and signed-in app
 # ---------------------------------------------------------------------------
