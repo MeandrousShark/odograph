@@ -239,6 +239,11 @@ case "$cmd" in
                         fi
                         exit 0
                         ;;
+                    *odograph-signed-out*)
+                        [ -z "${FAKE_SIGNAL_AT_SIGN_OUT:-}" ] || kill -TERM "$PPID"
+                        printf '%s\n' "${FAKE_SIGN_OUT_ANSWER-odograph-signed-out}"
+                        exit "${FAKE_SIGN_OUT_EXIT:-0}"
+                        ;;
                     *pg_stat_activity*)
                         printf '%s\n' "${FAKE_SESSION_STATE-ended}"
                         exit 0
@@ -1338,6 +1343,7 @@ def test_restore_owned_archive_rebuilds_roles_around_transaction(tmp_path):
         "run --rm --no-deps -T app python -m app.application_roles prepare-restore",
         "--single-transaction",
         "run --rm --no-deps -T app python -m app.application_roles finalize-restore",
+        "odograph-signed-out",
         "ANALYZE;",
     ]
     positions = [next(i for i, line in enumerate(log) if marker in line) for marker in ordered]
@@ -1942,7 +1948,7 @@ def test_restore_missing_schema_migrations_after_restore_is_warning_not_failure(
     assert "Restored schema version: 0" in result.stdout
 
 
-def _restore_case(tmp_path: Path, **overrides: str):
+def _restore_case(tmp_path: Path, *, tools: dict[str, str] | None = None, **overrides: str):
     """One restore of an owned archive; returns the result, log and temp dir."""
     _, restore_script = install_scripts(tmp_path)
     bin_dir = tmp_path / "bin"
@@ -1955,6 +1961,8 @@ def _restore_case(tmp_path: Path, **overrides: str):
     env = restore_env(
         bin_dir, log_path, **{"FAKE_TOC_CONTENT": OWNED_TOC, "TMPDIR": str(temp_dir), **overrides}
     )
+    for name, content in (tools or {}).items():
+        _write_executable(bin_dir / name, content)
     result = run_script(restore_script, [str(archive)], tmp_path, env)
     assert list(temp_dir.iterdir()) == []
     return result, read_log(log_path)
@@ -2042,6 +2050,75 @@ def test_restore_signal_before_finalizing_says_the_restore_is_unfinished(tmp_pat
     assert result.returncode == 143
     assert "data restored" in result.stderr
     assert "Keep the app stopped" in result.stderr
+    assert not any("ANALYZE" in line for line in log)
+
+
+# ---------------------------------------------------------------------------
+# Signing every account out
+# ---------------------------------------------------------------------------
+
+
+def _version_step(log: list[str]) -> int:
+    [statement] = [line for line in log if "odograph-signed-out" in line]
+    [step] = re.findall(r"SET auth_version = auth_version \+ ([0-9]+);", statement)
+    return int(step)
+
+
+@pytest.mark.parametrize("toc", [OWNED_TOC, LEDGER_TOC], ids=["owned", "no-service-schema"])
+def test_restore_signs_accounts_out_with_a_new_amount_each_time(tmp_path, toc):
+    steps = []
+    for name in ("first", "second"):
+        case = tmp_path / name
+        case.mkdir()
+        result, log = _restore_case(case, FAKE_TOC_CONTENT=toc)
+        assert result.returncode == 0, result.stderr
+        steps.append(_version_step(log))
+
+    assert steps[0] != steps[1]
+    assert all(1_000_000_000 <= step < 1_000_000_000 + 2**48 for step in steps)
+
+
+@pytest.mark.parametrize(
+    ("bytes_drawn", "expected"),
+    [("0 0 0 0 0 0", 0), ("255 255 255 255 255 255", 2**48 - 1), (" 1   0  0 0 8 9", 2**40 + 8 * 256 + 9)],
+)
+def test_restore_version_step_uses_every_random_byte(tmp_path, bytes_drawn, expected):
+    result, log = _restore_case(tmp_path, tools={"od": f"#!/bin/sh\necho '{bytes_drawn}'"})
+
+    assert result.returncode == 0, result.stderr
+    assert _version_step(log) == 1_000_000_000 + expected
+
+
+@pytest.mark.parametrize(
+    "od", ["exit 1", "exit 0", "echo 1 2 3 4 5", "echo 1 2 3 4 5 256", "echo 1 2 3 4 5 x"],
+    ids=["failed", "silent", "short", "out-of-range", "malformed"],
+)
+def test_restore_without_random_bytes_is_unfinished(tmp_path, od):
+    result, log = _restore_case(tmp_path, tools={"od": f"#!/bin/sh\n{od}"})
+
+    assert result.returncode == 1
+    assert "could not read random bytes" in result.stderr
+    assert "data restored" in result.stderr
+    assert "Keep the app stopped; restore into a fresh database" in result.stderr
+    assert not any("odograph-signed-out" in line or "ANALYZE" in line for line in log)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "returncode"),
+    [
+        ({"FAKE_SIGN_OUT_EXIT": "1"}, 1),
+        ({"FAKE_SIGN_OUT_ANSWER": ""}, 1),
+        ({"FAKE_SIGNAL_AT_SIGN_OUT": "1"}, 143),
+    ],
+    ids=["failed-statement", "no-answer", "interrupted"],
+)
+def test_restore_that_cannot_sign_accounts_out_is_unfinished(tmp_path, overrides, returncode):
+    result, log = _restore_case(tmp_path, **overrides)
+
+    assert result.returncode == returncode
+    assert "data restored" in result.stderr
+    assert "Keep the app stopped; restore into a fresh database" in result.stderr
+    assert "Restore complete" not in result.stdout
     assert not any("ANALYZE" in line for line in log)
 
 
