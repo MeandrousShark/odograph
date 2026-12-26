@@ -1,4 +1,5 @@
 import http.server
+import json
 import os
 import re
 import shlex
@@ -204,3 +205,35 @@ def test_clean_install_renders_only_the_baseline_services(tmp_path, name, argv):
 
     assert result.returncode == 0, result.stderr
     assert sorted(result.stdout.split()) == ["app", "db"]
+
+
+@pytest.mark.parametrize("directory", ["odograph", "My Odograph.v2", "_-Lead"])
+def test_generated_project_name_keeps_the_volume_when_the_directory_is_renamed(tmp_path, directory):
+    docker = COMPOSE_FRONTENDS["docker compose"]
+    if not available_frontend(docker):
+        pytest.skip("docker compose is not available")
+    install = tmp_path / directory
+    install.mkdir()
+    env = clean_install_env()
+    del env["COMPOSE_PROJECT_NAME"]
+
+    def rendered(cwd: Path) -> tuple[str, str]:
+        config = subprocess.run(
+            [*docker, "config", "--format", "json"],
+            cwd=cwd, env=env, check=True, capture_output=True, text=True,
+        )
+        document = json.loads(config.stdout)
+        return document["name"], document["volumes"]["dbdata"]["name"]
+
+    stage_install(install)
+    generated = (install / ".env").read_text()
+    saved = re.search(r"^COMPOSE_PROJECT_NAME=(.+)$", generated, re.MULTILINE).group(1)
+    assert rendered(install) == (saved, f"{saved}_dbdata")
+
+    # The same name Compose picks by itself, so generating it changes nothing.
+    (install / ".env").write_text(generated.replace(f"COMPOSE_PROJECT_NAME={saved}\n", ""))
+    assert rendered(install) == (saved, f"{saved}_dbdata")
+
+    (install / ".env").write_text(generated)
+    renamed = install.rename(tmp_path / "somewhere-else")
+    assert rendered(renamed) == (saved, f"{saved}_dbdata")

@@ -22,8 +22,7 @@
 #
 # Env vars:
 #   COMPOSE_CMD   override compose command autodetection, e.g. "podman-compose"
-#   TMPDIR        parent of the scratch directory; the restore renders the whole
-#                 archive to SQL there, so it needs room for a full copy
+#   TMPDIR        parent of the scratch directory
 set -euo pipefail
 umask 077
 
@@ -58,6 +57,7 @@ SYNTHETIC_ENV_KEYS=(
     INITIAL_ADMIN_SIGNUP
     DISPLAY_TZ
     FORWARDED_ALLOW_IPS
+    COMPOSE_PROJECT_NAME
 )
 
 DRILL_PORT=8077

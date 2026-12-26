@@ -28,6 +28,21 @@ if [ ! -e "$ENV_EXAMPLE" ]; then
     exit 1
 fi
 
+# Compose names the database volume after the project, by default the directory.
+# Saving that name keeps the volume if the directory is renamed or moved. This
+# form means the same to Docker Compose and podman-compose.
+PROJECT_NAME="$(DIRECTORY="${REPO_ROOT##*/}" LC_ALL=C awk 'BEGIN {
+    name = tolower(ENVIRON["DIRECTORY"])
+    gsub(/[^a-z0-9_-]/, "", name)
+    sub(/^[_-]+/, "", name)
+    print name
+}')"
+if [ -z "$PROJECT_NAME" ]; then
+    echo "error: cannot make a Compose project name from the directory name '${REPO_ROOT##*/}'." >&2
+    echo "Rename the directory to include a letter or digit from a-z or 0-9, then run this again." >&2
+    exit 1
+fi
+
 random_secret() {
     if command -v openssl >/dev/null 2>&1; then
         openssl rand -base64 32
@@ -80,7 +95,10 @@ awk_program+="{ print }"
 (
     export "${GENERATED_VARS[@]}"
     set -C
-    awk "$awk_program" "$ENV_EXAMPLE" > "$ENV_FILE"
+    {
+        awk "$awk_program" "$ENV_EXAMPLE"
+        printf '\n# Names the containers and the database volume. Changing it starts a new,\n# empty database; the old volume stays.\nCOMPOSE_PROJECT_NAME=%s\n' "$PROJECT_NAME"
+    } > "$ENV_FILE"
 )
 
 # Secrets are inside; not world/group readable. The restrictive umask above
@@ -90,6 +108,8 @@ chmod 600 "$ENV_FILE"
 cat <<EOF
 Generated $ENV_FILE with fresh random values for:
 $(printf '  %s\n' "${GENERATED_VARS[@]}")
+
+Compose project name: $PROJECT_NAME
 
 Still needs your own input before starting the stack. See README.md for the
 install walkthrough and docs/configuration.md for every optional setting:
