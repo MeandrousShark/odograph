@@ -220,8 +220,7 @@ stay untouched until the new one passes its checks. Never run
 
    ```sh
    docker compose up -d db
-   scripts/restore_database.sh backups/pre-upgrade.dump
-   docker compose up -d app
+   scripts/restore_database.sh backups/pre-upgrade.dump && docker compose up -d app
    until curl -fsS http://127.0.0.1:8077/healthz; do sleep 5; done
    ```
 
@@ -238,7 +237,7 @@ directory name, and a renamed directory starts with a new, empty database.
 Before renaming, find the project in use:
 
 ```sh
-docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$(docker compose ps -q db)"
+docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$(docker compose ps -aq db)"
 ```
 
 With Podman, `podman volume ls` shows it: for `odograph_dbdata` it is

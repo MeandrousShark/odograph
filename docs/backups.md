@@ -78,8 +78,7 @@ first:
 docker compose stop app
 docker compose up -d db
 scripts/verify_image.sh
-scripts/restore_database.sh backups/mileage-20260719T030000Z.dump
-docker compose up -d app
+scripts/restore_database.sh backups/mileage-20260719T030000Z.dump && docker compose up -d app
 ```
 
 A [minimal Compose installation](install-compose.md#add-these-later) skips
