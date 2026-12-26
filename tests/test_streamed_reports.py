@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from io import BytesIO
@@ -429,6 +430,87 @@ def test_anchor_boundary_is_local_midnight_in_a_non_utc_zone(tmp_path):
             _odo(datetime(2027, 1, 1, 11, tzinfo=timezone.utc), 13000)]
     line = _both(tmp_path, rows, [], late, zone)
     assert line.interpolated is True and line.denominator_source == 'odometer'
+
+
+def _annual_page(tmp_path, rows, readings):
+    renderer, reservation = populated(tmp_path, sorted(rows, key=lambda r: r['started_at']), [], readings, 'annual_html')
+    text(renderer, 'csp_nonce', 'nonce')
+    try:
+        return renderer.budget.path(renderer.render()['path']).read_text()
+    finally:
+        renderer.close(); reservation.release()
+
+
+JAN_26, JAN_27 = 'No odometer value for January 1, 2026: ', 'No odometer value for January 1, 2027: '
+
+
+@pytest.mark.parametrize(('points', 'reason'), [
+    # Both readings around a boundary are more than 31 days from it.
+    ([((2025, 11, 22), 0), ((2026, 2, 11), 2000), ((2027, 1, 1), 13000)],
+     JAN_26 + 'the nearest reading is 40 days before.'),
+    ([((2026, 1, 1), 0), ((2026, 11, 20), 9000), ((2027, 2, 10), 13000)],
+     JAN_27 + 'the nearest reading is 40 days after.'),
+    # Readings on one side only.
+    ([((2026, 1, 21), 100), ((2027, 1, 1), 13000)],
+     JAN_26 + 'the nearest reading is 20 days after, with trips before it.'),
+    ([((2026, 1, 1), 100), ((2026, 12, 1), 13000)],
+     JAN_27 + 'the nearest reading is 31 days before, with trips after it.'),
+    ([((2025, 12, 31), 100)],
+     JAN_26 + 'the nearest reading is 1 day before, with none after that date. '
+     + JAN_27 + 'the nearest reading is 366 days before, with none after that date.'),
+    ([((2027, 1, 3), 100)],
+     JAN_26 + 'the nearest reading is 367 days after, with none before that date. '
+     + JAN_27 + 'the nearest reading is 2 days after, with none before that date.'),
+    # Refused spans.
+    ([((2026, 1, 1), 1000), ((2026, 6, 1), 900), ((2027, 1, 1), 9000)],
+     'An odometer reading is lower than the one before it.'),
+    ([((2026, 1, 1), 1000), ((2027, 1, 1), 1000)], 'The odometer did not increase over the year.'),
+    ([((2026, 1, 1), 1000), ((2027, 1, 1), 1010)],
+     'The odometer distance is smaller than the recorded business miles.'),
+])
+def test_provisional_year_says_why_on_the_annual_page_only(tmp_path, points, reason):
+    from app.api_expenses import ExpenseComparison as ApiComparison
+    rows = [{**trip(0, 2), **row, 'ended_at': row['started_at'], 'purpose': 'work'} for row in _year_trips()]
+    readings = [_odo(_local(*when), miles) for when, miles in points]
+    page = _annual_page(tmp_path, rows, readings)
+    assert '<td>Provisional' in page
+    assert f'report-provisional-reason">{NAMES[2]} is Provisional: {reason}</p>' in page
+
+    line = _both(tmp_path, rows, [], readings)
+    assert line.provisional is True and line.provisional_reason == reason
+    assert 'provisional_reason' not in ApiComparison.model_fields
+    renderer, reservation = populated(tmp_path, rows, [], readings)
+    try:
+        workbook = normalize(renderer.budget.path(renderer.render()['path']).read_bytes())
+    finally:
+        renderer.close(); reservation.release()
+    in_year = [row for row in readings if _local(2026, 1, 1) <= row['recorded_at'] <= _local(2027, 1, 1)]
+    without = build_expense_report(2026, rows, [], readings, RATES, TZ)
+    without = replace(without, comparisons=[replace(line, provisional_reason=None)])
+    assert workbook == normalize(to_report_xlsx(
+        build_annual_report(rows, RATES, TZ, 2026), rows, RATES, TZ, coverage(rows, in_year), without, []))
+
+
+def test_single_reading_serving_both_boundaries_is_named_as_the_reason(tmp_path):
+    page = _annual_page(tmp_path, [_counted(_local(2026, 6, 1), 10)], [_odo(_local(2026, 6, 1), 5000)])
+    assert 'One odometer reading serves both ends of the year, so it measures no distance.' in page
+
+
+def test_provisional_reason_counts_calendar_days_across_a_clock_change(tmp_path):
+    # Midnight on October 1 is an hour more than 92 days before January 1.
+    readings = [_odo(_local(2026, 1, 1), 0), _odo(_local(2026, 10, 1), 9000)]
+    assert 'is 92 days before, with trips after it.' in _both(tmp_path, _year_trips(), [], readings).provisional_reason
+
+
+@pytest.mark.parametrize(('points', 'status'), [
+    ([], 'Provisional'),
+    ([((2026, 1, 1), 0), ((2027, 1, 1), 13000)], 'Odometer-backed'),
+    ([((2025, 12, 20), 0), ((2026, 1, 10), 500), ((2027, 1, 1), 13000)], 'Odometer-backed'),
+])
+def test_no_reason_without_readings_or_with_an_anchored_year(tmp_path, points, status):
+    page = _annual_page(tmp_path, _year_trips(), [_odo(_local(*when), miles) for when, miles in points])
+    assert f'<td>{status}</td>' in page
+    assert 'report-provisional-reason' not in page
 
 
 def _expense_row(i, category, amount, treatment='fully_business', vid=2):

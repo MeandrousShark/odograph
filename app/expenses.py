@@ -111,6 +111,8 @@ class ExpenseComparison:
     # An Odometer-backed share whose span was estimated or anchored at a
     # first or last reading inside the year.
     interpolated: bool = False
+    # Shown on the annual report page only.
+    provisional_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -207,6 +209,47 @@ class OdometerSpan:
     interpolated: bool
 
 
+# An anchor is the odometer value at a year boundary, the outermost reading it
+# used, and whether the value was estimated.
+_Anchor = tuple[Decimal, dict, bool]
+
+
+def _start_anchor(
+    year_start: datetime, next_year_start: datetime,
+    before: dict | None, after: dict | None, first_trip: datetime | None,
+) -> _Anchor | None:
+    if before is not None and before["recorded_at"] == year_start:
+        return _decimal(before["odometer_m"]), before, False
+    if before is not None:
+        value = _interpolate(year_start, before, after) if after is not None else None
+        return None if value is None else (value, before, True)
+    if (
+        after is not None
+        and after["recorded_at"] < next_year_start
+        and (first_trip is None or first_trip >= after["recorded_at"])
+    ):
+        return _decimal(after["odometer_m"]), after, True
+    return None
+
+
+def _end_anchor(
+    year_start: datetime, next_year_start: datetime,
+    before: dict | None, after: dict | None, last_trip: datetime | None,
+) -> _Anchor | None:
+    if after is not None and after["recorded_at"] == next_year_start:
+        return _decimal(after["odometer_m"]), after, False
+    if after is not None:
+        value = _interpolate(next_year_start, before, after) if before is not None else None
+        return None if value is None else (value, after, True)
+    if (
+        before is not None
+        and before["recorded_at"] >= year_start
+        and (last_trip is None or last_trip <= before["recorded_at"])
+    ):
+        return _decimal(before["odometer_m"]), before, True
+    return None
+
+
 def odometer_span(
     year_start: datetime,
     next_year_start: datetime,
@@ -225,46 +268,79 @@ def odometer_span(
     and last_trip are the vehicle's earliest and latest counted trip starts
     in the year.
     """
-    interpolated = False
-    if start_before is not None and start_before["recorded_at"] == year_start:
-        start_m, first_used = _decimal(start_before["odometer_m"]), start_before
-    elif start_before is not None:
-        if start_after is None:
-            return None
-        start_m = _interpolate(year_start, start_before, start_after)
-        if start_m is None:
-            return None
-        first_used, interpolated = start_before, True
-    elif (
-        start_after is not None
-        and start_after["recorded_at"] < next_year_start
-        and (first_trip is None or first_trip >= start_after["recorded_at"])
-    ):
-        start_m, first_used, interpolated = _decimal(start_after["odometer_m"]), start_after, True
-    else:
+    start = _start_anchor(year_start, next_year_start, start_before, start_after, first_trip)
+    end = _end_anchor(year_start, next_year_start, end_before, end_after, last_trip)
+    if start is None or end is None:
         return None
-
-    if end_after is not None and end_after["recorded_at"] == next_year_start:
-        end_m, last_used = _decimal(end_after["odometer_m"]), end_after
-    elif end_after is not None:
-        if end_before is None:
-            return None
-        end_m = _interpolate(next_year_start, end_before, end_after)
-        if end_m is None:
-            return None
-        last_used, interpolated = end_after, True
-    elif (
-        end_before is not None
-        and end_before["recorded_at"] >= year_start
-        and (last_trip is None or last_trip <= end_before["recorded_at"])
-    ):
-        end_m, last_used, interpolated = _decimal(end_before["odometer_m"]), end_before, True
-    else:
-        return None
+    start_m, first_used, start_estimated = start
+    end_m, last_used, end_estimated = end
     if first_used is last_used:
         # One reading at both boundaries measures no span.
         return None
-    return OdometerSpan(start_m, end_m, first_used, last_used, interpolated)
+    return OdometerSpan(start_m, end_m, first_used, last_used, start_estimated or end_estimated)
+
+
+def _missing_anchor_reason(
+    boundary: datetime, before: dict | None, after: dict | None, trips_outside: bool,
+) -> str:
+    """Why a boundary has no odometer value. trips_outside says that trips
+    beyond the only reading are what kept it from standing in."""
+    def away(row: dict) -> timedelta:
+        # Wall-clock days, so a clock change does not add one.
+        return abs(row["recorded_at"].astimezone(boundary.tzinfo) - boundary)
+
+    nearest = min((row for row in (before, after) if row is not None), key=away)
+    side = "before" if nearest is before else "after"
+    days = -(-away(nearest) // timedelta(days=1))
+    if before is not None and after is not None:
+        detail = ""
+    elif trips_outside:
+        detail = f", with trips {'after' if after is None else 'before'} it"
+    else:
+        detail = f", with none {'after' if after is None else 'before'} that date"
+    return (
+        f"No odometer value for January 1, {boundary.year}: the nearest reading is "
+        f"{days} {'day' if days == 1 else 'days'} {side}{detail}."
+    )
+
+
+def provisional_reason(
+    span: OdometerSpan | None,
+    rollback: bool,
+    year_start: datetime,
+    next_year_start: datetime,
+    start_before: dict | None,
+    start_after: dict | None,
+    end_before: dict | None,
+    end_after: dict | None,
+    first_trip: datetime | None,
+    last_trip: datetime | None,
+) -> str | None:
+    """Say why a Provisional comparison did not use the vehicle's readings.
+
+    span is what odometer_span returned for the same inputs; a span given
+    here is one the caller refused. None when the vehicle has no readings.
+    """
+    if span is not None:
+        if rollback:
+            return "An odometer reading is lower than the one before it."
+        if span.end_m <= span.start_m:
+            return "The odometer did not increase over the year."
+        return "The odometer distance is smaller than the recorded business miles."
+    if start_before is None and start_after is None:
+        return None
+    reasons = []
+    if _start_anchor(year_start, next_year_start, start_before, start_after, first_trip) is None:
+        reasons.append(_missing_anchor_reason(
+            year_start, start_before, start_after,
+            start_before is None and start_after["recorded_at"] < next_year_start,
+        ))
+    if _end_anchor(year_start, next_year_start, end_before, end_after, last_trip) is None:
+        reasons.append(_missing_anchor_reason(
+            next_year_start, end_before, end_after,
+            end_after is None and end_before["recorded_at"] >= year_start,
+        ))
+    return " ".join(reasons) or "One odometer reading serves both ends of the year, so it measures no distance."
 
 
 def build_expense_report(
@@ -382,10 +458,12 @@ def build_expense_report(
             elif end_after is None:
                 end_after = row
         first_trip, last_trip = trip_span.get(vehicle_id, (None, None))
-        span = odometer_span(
+        span_inputs = (
             year_start, next_year_start, start_before, start_after,
             end_before, end_after, first_trip, last_trip,
         )
+        span = odometer_span(*span_inputs)
+        has_rollback = False
         invalid_odometer = False
         interpolated = False
         denominator_source = "gps"
@@ -416,6 +494,9 @@ def build_expense_report(
                 invalid_odometer = True
 
         pct = _decimal(biz_m) / denominator_decimal if denominator_decimal > 0 else None
+        reason = None
+        if provisional and pct is not None:
+            reason = provisional_reason(span, has_rollback, *span_inputs)
         allocated = _money(allocated_by_vehicle.get(vehicle_id, Decimal("0")))
         fully = _money(fully_by_vehicle.get(vehicle_id, Decimal("0")))
         extras = _money(extras_by_vehicle.get(vehicle_id, Decimal("0")))
@@ -455,6 +536,7 @@ def build_expense_report(
             larger_estimate=leader,
             standard_extras=extras,
             interpolated=interpolated,
+            provisional_reason=reason,
         ))
 
     comparisons.sort(key=lambda line: (line.vehicle_name.casefold(), line.vehicle_id))
