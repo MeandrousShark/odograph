@@ -312,7 +312,13 @@ def test_upgrade_drill_workflow_runs_every_base_and_selects_migration_mode():
     triggers = drill_workflow["on"]
 
     assert drill_workflow["permissions"] == {"contents": "read"}
-    assert drill_workflow["concurrency"]["group"].startswith("upgrade-drill-")
+    assert drill_workflow["concurrency"] == {
+        "group": (
+            "upgrade-drill-${{ inputs.evidence-name || 'upgrade-drill' }}-"
+            "${{ github.event_name == 'pull_request' && github.ref || github.run_id }}"
+        ),
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+    }
     assert set(triggers["workflow_call"]["inputs"]) == {
         "revision", "candidate-image", "evidence-name", "retention-days",
     }
