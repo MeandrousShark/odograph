@@ -286,12 +286,17 @@ def _missing_anchor_reason(
     """Why a boundary has no odometer value. trips_outside says that trips
     beyond the only reading are what kept it from standing in."""
     def away(row: dict) -> timedelta:
-        # Wall-clock days, so a clock change does not add one.
-        return abs(row["recorded_at"].astimezone(boundary.tzinfo) - boundary)
+        return abs(_utc(row["recorded_at"]) - _utc(boundary))
 
     nearest = min((row for row in (before, after) if row is not None), key=away)
     side = "before" if nearest is before else "after"
-    days = -(-away(nearest) // timedelta(days=1))
+    # Never rounded up or down: a reading minutes past the anchor window must
+    # not read as inside it.
+    days, rest = divmod(away(nearest), timedelta(days=1))
+    if days == 0:
+        distance = "less than a day"
+    else:
+        distance = f"{'more than ' if rest else ''}{days} {'day' if days == 1 else 'days'}"
     if before is not None and after is not None:
         detail = ""
     elif trips_outside:
@@ -300,7 +305,7 @@ def _missing_anchor_reason(
         detail = f", with none {'after' if after is None else 'before'} that date"
     return (
         f"No odometer value for January 1, {boundary.year}: the nearest reading is "
-        f"{days} {'day' if days == 1 else 'days'} {side}{detail}."
+        f"{distance} {side}{detail}."
     )
 
 

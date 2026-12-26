@@ -496,10 +496,30 @@ def test_single_reading_serving_both_boundaries_is_named_as_the_reason(tmp_path)
     assert 'One odometer reading serves both ends of the year, so it measures no distance.' in page
 
 
-def test_provisional_reason_counts_calendar_days_across_a_clock_change(tmp_path):
-    # Midnight on October 1 is an hour more than 92 days before January 1.
-    readings = [_odo(_local(2026, 1, 1), 0), _odo(_local(2026, 10, 1), 9000)]
-    assert 'is 92 days before, with trips after it.' in _both(tmp_path, _year_trips(), [], readings).provisional_reason
+PACIFIC = ZoneInfo('America/Los_Angeles')
+
+
+@pytest.mark.parametrize(('before', 'after', 'expected'), [
+    # 61 days 1 hour before (the clocks changed) against 61 days 30 minutes after.
+    ((2025, 11, 1), (2026, 3, 3, 0, 30), 'more than 61 days after'),
+    # The same two wall-clock dates without the half hour are exact.
+    ((2025, 11, 1), (2026, 3, 3), '61 days after'),
+    ((2025, 11, 2), (2026, 4, 1), 'more than 60 days before'),
+    # Just outside the window the anchor rule allows.
+    ((2025, 11, 29, 23, 59), (2026, 2, 5), 'more than 32 days before'),
+    ((2025, 11, 30, 23, 59), (2026, 2, 5), 'more than 31 days before'),
+])
+def test_reason_measures_distance_as_the_anchor_rule_does(tmp_path, before, after, expected):
+    readings = [_odo(_local(*before, tz=PACIFIC), 0), _odo(_local(*after, tz=PACIFIC), 2000),
+                _odo(_local(2027, 1, 1, tz=PACIFIC), 13000)]
+    line = _both(tmp_path, _year_trips(), [], readings, PACIFIC)
+    assert line.provisional_reason == JAN_26 + f'the nearest reading is {expected}.'
+
+
+def test_reason_for_a_reading_hours_from_the_boundary(tmp_path):
+    readings = [_odo(_local(2025, 12, 31, 18), 100)]
+    reason = _both(tmp_path, _year_trips(), [], readings).provisional_reason
+    assert JAN_26 + 'the nearest reading is less than a day before, with none after that date.' in reason
 
 
 @pytest.mark.parametrize(('points', 'status'), [
