@@ -26,9 +26,18 @@ reproduced here.
 - Review no longer preselects the default vehicle for a trip without one. The
   card shows the stored vehicle, and **Next**, **Skip** and the exclusion field
   save one only when you pick it.
+- A place's page lists its trips a page at a time, with **Load more**. Its
+  totals and report still cover the whole year.
 
 ### Fixed
 
+- Tagging, editing, deleting and acknowledging a trip on a place's page work
+  again. Every one was refused because the page sent an empty security token.
+  The page's totals, report summary and rules now update after each.
+- The Review count in the navigation updates when a trip is tagged, edited or
+  deleted, without reloading the page.
+- **Time spent** on the Places heatmap counts time once when two of your
+  devices were in the same spot together.
 - A restore refuses an archive newer than the installed release before it
   changes anything, instead of failing after the data is loaded.
 - A purpose saved by **Skip** or the exclusion field on Review is no longer
