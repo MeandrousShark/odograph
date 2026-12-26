@@ -338,6 +338,19 @@ case "${1-}" in
                 fi
                 exit 0
                 ;;
+            *"SELECT id, auth_version FROM accounts"*)
+                # Read once for the archive and once after each restore.
+                reads=$(( $(cat "$FAKE_VERSION_READS" 2>/dev/null || echo 0) + 1 ))
+                echo "$reads" > "$FAKE_VERSION_READS"
+                case "$reads:${FAKE_AUTH_FAULT:-}" in
+                    1:*) echo '7|1' ;;
+                    *:small-step) echo '7|1000000000' ;;
+                    *:same-versions) echo '7|1000000001' ;;
+                    *:lost-account) echo '8|1000000001' ;;
+                    *) echo "7|$((1000000000 + reads))" ;;
+                esac
+                exit 0
+                ;;
             *"count(*) FROM accounts WHERE email"*) printf '%s\n' 1; exit 0 ;;
             *"count(*) FROM oidc_identities oi JOIN accounts"*)
                 if [ -f "$FAKE_LINK_MARKER" ]; then printf '%s\n' 1; else printf '%s\n' 0; fi
@@ -459,12 +472,16 @@ def _run(
         "outfile=\"\"\n"
         "headerfile=\"\"\n"
         "password=\"\"\n"
+        "jar=\"\"\n"
+        "sent=\"\"\n"
         "email=\"\"\n"
         "basic=\"\"\n"
         "previous=\"\"\n"
         "for arg in \"$@\"; do\n"
         "  if [ \"$previous\" = -o ]; then outfile=\"$arg\"; fi\n"
         "  if [ \"$previous\" = -D ]; then headerfile=\"$arg\"; fi\n"
+        "  if [ \"$previous\" = -c ]; then jar=\"$arg\"; fi\n"
+        "  if [ \"$previous\" = -b ]; then sent=\"$arg\"; fi\n"
         "  if [ \"$previous\" = -u ]; then basic=\"$arg\"; fi\n"
         "  case \"$arg\" in password=*) password=\"${arg#password=}\";; esac\n"
         "  case \"$arg\" in email=*) email=\"${arg#email=}\";; esac\n"
@@ -498,6 +515,16 @@ def _run(
         "&& [ \"$active\" = candidate ] && [ \"$password\" = \"$original\" ]; then status=303; fi\n"
         "    if [ \"${FAKE_AUTH_FAULT:-}\" = accept-rotated-after-rollback ] "
         "&& [ \"$active\" = base ] && [ -n \"$rotated\" ] && [ \"$password\" = \"$rotated\" ]; then status=303; fi\n"
+        # A session belongs to the versions in force when it was issued.
+        "    if [ -n \"$jar\" ]; then cat \"$FAKE_VERSION_READS\" > \"$jar\" 2>/dev/null || true; fi\n"
+        "    ;;\n"
+        "  http://127.0.0.1:8077/)\n"
+        "    case \"$sent\" in\n"
+        "      */session-*)\n"
+        "        cmp -s \"$sent\" \"$FAKE_VERSION_READS\" || [ \"${FAKE_AUTH_FAULT:-}\" = session-survives ] || status=303\n"
+        "        [ \"${FAKE_AUTH_FAULT:-}\" != page-error ] || status=500\n"
+        "        ;;\n"
+        "    esac\n"
         "    ;;\n"
         "  */setup)\n"
         "    case \"$args\" in *--data-urlencode*) status=303; printf '%s' \"$password\" > \"$FAKE_ORIGINAL_PASSWORD\";; esac\n"
@@ -563,6 +590,7 @@ def _run(
         "FAKE_SCHEMA_VERSION": "26" if owned_schema else "1",
         "FAKE_DETECTOR_UNSETTLED": "1" if detector_unsettled else "",
         "FAKE_SIGNUP_EMAIL": str(tmp_path / "signup-email"),
+        "FAKE_VERSION_READS": str(tmp_path / "version-reads"),
         "FAKE_ISSUANCE_SCRIPT": str(tmp_path / "issuance.py"),
         "FAKE_DB_EVENTS": str(tmp_path / "db-events"),
         "FAKE_ACTIVE_DB": str(tmp_path / "active-db"),
@@ -1850,6 +1878,40 @@ def test_drill_pins_the_project_name_for_compose_calls_and_children(tmp_path, fr
     assert compose_names and len(child_names) == 7
     assert set(compose_names) == set(child_names) == {stamped}
     assert "unrelated" not in log.read_text()
+
+
+def test_drill_requires_each_restore_to_end_every_earlier_session(tmp_path):
+    repo, base_ref, candidate_ref = _install_repo(tmp_path, modern_auth=True, owned_schema=True)
+    result, _, _, _ = _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref], tmp_path,
+        fail_up=False, modern_auth=True, owned_schema=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "version-reads").read_text() == "3\n"
+    assert "step 6: the restore advanced every account version" in result.stdout
+    assert "step 8: the second restore gave every account another version" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        ("page-error", "step 3: the session signed in before the backup does not work"),
+        ("small-step", "step 5: the restore did not advance every account version"),
+        ("lost-account", "step 5: the restore did not advance every account version"),
+        ("session-survives", "step 6: a session from before the backup was not refused"),
+        ("same-versions", "step 8: two restores of one archive gave an account the same version"),
+    ],
+)
+def test_drill_fails_when_a_restore_leaves_an_earlier_session_usable(tmp_path, fault, message):
+    repo, base_ref, candidate_ref = _install_repo(tmp_path, modern_auth=True, owned_schema=True)
+    result, _, _, _ = _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref], tmp_path,
+        fail_up=False, modern_auth=True, owned_schema=True, auth_fault=fault,
+    )
+
+    assert result.returncode != 0
+    assert f"[FAIL] {message}" in result.stderr
 
 
 def test_drill_exports_the_project_name_right_after_defining_it():
