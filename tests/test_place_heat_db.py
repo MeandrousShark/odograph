@@ -205,6 +205,17 @@ def test_overlapping_stays_from_two_devices_count_the_elapsed_time_once():
     _run(check)
 
 
+def test_a_stay_that_ends_before_it_starts_is_left_out():
+    async def check(state):
+        async with state.pools[state.owner].connection() as conn:
+            device = await _device(conn, "heat phone")
+            await _stay(conn, device, _local(2025, 3, 10, 11), _local(2025, 3, 10, 10), A)
+            await _stay(conn, device, _local(2025, 3, 10, 11), _local(2025, 3, 10, 10), B)
+            await _stay(conn, device, _local(2025, 3, 11, 9), _local(2025, 3, 11, 10), A)
+        assert (await _heat(state, **MARCH, mode="time"))["cells"] == [_cell(A, 3600)]
+    _run(check)
+
+
 def test_defaults_validation_and_the_places_context(monkeypatch):
     contexts = []
     original = app.ui.places.render_page

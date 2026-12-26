@@ -125,7 +125,9 @@ async def _time_cells(conn, start: datetime, end: datetime) -> list[tuple]:
         "SELECT merged.lat_idx, merged.lon_idx, "
         " round(sum(EXTRACT(EPOCH FROM upper(span) - lower(span))))::bigint AS seconds "
         "FROM (SELECT cell.lat_idx, cell.lon_idx, range_agg(tstzrange("
-        " GREATEST(stays.started_at, %s), LEAST(stays.ended_at, %s))) AS spans "
+        " GREATEST(stays.started_at, %s), LEAST(stays.ended_at, %s))) "
+        # A range that ends before it starts is an error, not an empty one.
+        " FILTER (WHERE stays.ended_at >= stays.started_at) AS spans "
         "FROM stays "
         "CROSS JOIN LATERAL (SELECT ST_Y(stays.centroid::geometry) AS lat, "
         " ST_X(stays.centroid::geometry) AS lon) pt "
