@@ -68,12 +68,10 @@ def manual_trip_ends_next_day(start_time: str, end_time: str) -> bool:
     return end <= start
 
 
-def parse_manual_trip_times(
+def _parse_manual_trip_clock(
     date_value: str, start_time: str, end_time: str, tz: ZoneInfo,
 ) -> tuple[datetime, datetime]:
-    """Interpret a manual trip's date, start and end, which are one value:
-    both instants depend on the date, and an end at or before the start is on
-    the next day.
+    """Both times on the submitted date, before an overnight end moves on.
 
     The browser submits wall-clock values without an offset. Attaching the
     configured display timezone, rather than the server or browser timezone,
@@ -112,9 +110,29 @@ def parse_manual_trip_times(
     if errors:
         raise ManualTripValidationError(errors)
     assert started_at is not None and ended_at is not None
-    if ended_at <= started_at:
-        ended_at += timedelta(days=1)
     return started_at, ended_at
+
+
+def _overnight_end(started_at: datetime, ended_at: datetime) -> datetime:
+    """An end at or before the start is on the next day."""
+    if ended_at > started_at:
+        return ended_at
+    try:
+        return ended_at + timedelta(days=1)
+    except OverflowError:
+        raise ManualTripValidationError(
+            {"end_time": "The next day is after the last supported date."}
+        ) from None
+
+
+def parse_manual_trip_times(
+    date_value: str, start_time: str, end_time: str, tz: ZoneInfo,
+) -> tuple[datetime, datetime]:
+    """Interpret a manual trip's date, start and end, which are one value:
+    both instants depend on the date and the end's day depends on the start.
+    """
+    started_at, ended_at = _parse_manual_trip_clock(date_value, start_time, end_time, tz)
+    return started_at, _overnight_end(started_at, ended_at)
 
 
 def parse_manual_trip_distance(distance: str) -> float:
@@ -152,7 +170,7 @@ def parse_manual_trip_input(
     errors: dict[str, str] = {}
     started_at = ended_at = distance_m = None
     try:
-        started_at, ended_at = parse_manual_trip_times(date_value, start_time, end_time, tz)
+        started_at, ended_at = _parse_manual_trip_clock(date_value, start_time, end_time, tz)
     except ManualTripValidationError as exc:
         errors.update(exc.errors)
     # A direct call that bypasses form coercion (rather than going through
@@ -166,7 +184,7 @@ def parse_manual_trip_input(
     if errors:
         raise ManualTripValidationError(errors)
     assert started_at is not None and ended_at is not None
-    return started_at, ended_at, distance_m
+    return started_at, _overnight_end(started_at, ended_at), distance_m
 
 
 @dataclass(frozen=True)

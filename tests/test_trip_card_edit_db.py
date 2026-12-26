@@ -495,9 +495,10 @@ def test_manual_distance_edit_is_written_or_refused_without_touching_times():
             assert await _measures(pool, trip_id) == before
 
         # Each group is checked on its own, so one save names every bad field.
-        refused = await _edit_as_shown(pool, trip_id, start_time="bad", distance="")
-        assert set(refused.context["errors"]) == {"date", "distance"}
-        assert await _measures(pool, trip_id) == before
+        for distance in ("", "99999"):
+            refused = await _edit_as_shown(pool, trip_id, start_time="bad", distance=distance)
+            assert set(refused.context["errors"]) == {"date", "distance"}
+            assert await _measures(pool, trip_id) == before
 
         await _edit_as_shown(pool, trip_id, distance="8.5")
         started_at, ended_at, distance_m, _ = await _measures(pool, trip_id)
