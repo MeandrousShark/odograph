@@ -15,11 +15,15 @@ engine="${CONTAINER_ENGINE:-podman}"
 
 # pip-compile keeps the pins already in requirements.lock unless told to
 # upgrade; pass --upgrade or --upgrade-package NAME through to change them.
+# The container runs as root, so under rootful Docker the new lock would belong
+# to root and the write below would fail. It gets the owner of requirements.txt,
+# which a rootless engine already gives it. A failed compile leaves the old lock.
 "$engine" run --rm -v "$root:/src:Z" -w /src "$base" sh -c '
     pip install -q --root-user-action=ignore --disable-pip-version-check \
         "pip-tools==$0" &&
     pip-compile -q --no-header --generate-hashes --strip-extras \
-        --output-file requirements.lock "$@" requirements.txt
+        --output-file requirements.lock "$@" requirements.txt &&
+    chown --reference=requirements.txt requirements.lock
 ' "$PIP_TOOLS_VERSION" "$@"
 
 body="$(cat requirements.lock)"
