@@ -26,6 +26,7 @@ NAVIGATION_ROUTES = frozenset({
 })
 FOREGROUND_ROUTES = frozenset({
     ('GET', '/places/search'), ('GET', '/places/heat'), ('GET', '/places/{place_id}'),
+    ('GET', '/places/{place_id}/summary'), ('GET', '/places/{place_id}/trips'),
     ('GET', '/trips/manual'), ('POST', '/trips/manual'),
     ('POST', '/trips/manual/route-preview'),
     ('GET', '/stats'), ('GET', '/expenses'),

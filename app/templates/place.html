@@ -32,42 +32,10 @@
 
   <div id="place-map" class="place-map"></div>
 
-  <div class="summary-tiles place-summary">
-    <div class="summary-tile"><span>Trips</span><strong>{{ totals.trip_count }}</strong></div>
-    <div class="summary-tile"><span>Arrivals</span><strong>{{ totals.arrivals }}</strong></div>
-    <div class="summary-tile"><span>Departures</span><strong>{{ totals.departures }}</strong></div>
-    <div class="summary-tile summary-tile-total"><span>Miles</span><strong>{{ totals.total_m | mi }} mi</strong></div>
-    {% if totals.unclassified_m %}
-    <div class="summary-tile"><span>Unclassified miles</span><strong>{{ totals.unclassified_m | mi }} mi</strong></div>
-    {% endif %}
+  <div id="place-year-summary">
+  {% include "_place_year_summary.html" %}
   </div>
-  <p class="muted">Trips in {{ year }} that start or end here, all categories, without trips marked Not one of my vehicles. A trip from and to {{ place.name }} counts once, as one arrival and one departure.</p>
-
-  {% if report.trip_count %}
-  <section class="place-report" aria-labelledby="place-report-heading">
-    <h2 id="place-report-heading">Report for these trips</h2>
-    {% include "_report_summary.html" %}
-    {% include "_report_notes.html" %}
-  </section>
-  {% endif %}
-
-  <section class="place-rules" aria-labelledby="place-rules-heading">
-    <h2 id="place-rules-heading">Auto-tag rules</h2>
-    {% if rules %}
-    <div class="settings-table-scroll">
-    <table class="settings-table">
-      <thead><tr><th>Side A</th><th>Side B</th><th>Category</th></tr></thead>
-      <tbody>
-        {% for rule in rules %}
-        <tr><td>{{ rule.a_desc }}</td><td>{{ rule.b_desc }}</td><td>{{ rule.category | capitalize }}</td></tr>
-        {% endfor %}
-      </tbody>
-    </table>
-    </div>
-    {% else %}
-    <p class="muted">No auto-tag rule names {{ place.name }} or the {{ place.kind | capitalize }} kind.</p>
-    {% endif %}
-  </section>
+  <div id="place-summary-status" class="place-summary-status muted" role="status"></div>
 
   <section class="place-trips" aria-labelledby="place-trips-heading">
     <div class="place-trips-header">
@@ -109,6 +77,26 @@
     const circle = L.circle(center, { radius: radius, color: routeColor, fillOpacity: 0.15 }).addTo(map);
     L.marker(center, { title: {{ place.name | tojson }} }).addTo(map);
     map.fitBounds(circle.getBounds().pad(0.5));
+  })();
+</script>
+<script nonce="{{ csp_nonce }}">
+  // A row action answers with its row alone, so reload the figures that
+  // cover the whole year after each one that committed.
+  (function () {
+    const summary = document.getElementById('place-year-summary');
+    const status = document.getElementById('place-summary-status');
+    const url = {{ ('/places/' ~ place.id ~ '/summary?year=' ~ year) | tojson }};
+    const refresher = window.PageRefresh.createRefresher(async () => {
+      try {
+        summary.innerHTML = await window.PageRefresh.read(url);
+        status.textContent = '';
+      } catch (error) {
+        status.textContent = 'The update was saved, but the totals could not be refreshed. Reload the page to see them.';
+      }
+    });
+    document.addEventListener('htmx:afterRequest', (event) => {
+      if (event.detail.xhr.getResponseHeader('X-Archive-Write') === 'success') refresher.request();
+    });
   })();
 </script>
 {% endblock %}

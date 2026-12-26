@@ -2828,6 +2828,7 @@ a { color: var(--accent-primary); text-underline-offset: 3px; }
   gap: var(--space-2); margin: 1.5rem 0 var(--space-3);
 }
 .place-page .place-trips-header h2 { margin: 0; }
+.place-page .place-summary-status:not(:empty) { margin-top: var(--space-4); }
 /* Selection lives in trips.html's script, so place pages hide the box. A CSS
    rule, unlike a template flag, also covers rows the server re-renders after
    an in-place edit. */

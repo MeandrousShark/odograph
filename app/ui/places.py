@@ -4,11 +4,13 @@ from app.page import render_page, render_template
 
 import logging
 from datetime import date, datetime
+from urllib.parse import urlencode
 
 import httpx
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
 from psycopg import errors
 from psycopg.rows import dict_row
+from pydantic import AwareDatetime
 
 from app.account_context import account_id
 from app.auth import require_csrf, require_user
@@ -124,15 +126,41 @@ async def _fetch_place(conn, place_id: int) -> dict | None:
     return await cur.fetchone()
 
 
-async def _fetch_place_trips(conn, place_id: int, year_start: datetime, year_end: datetime) -> list[dict]:
+async def _fetch_place_trips(
+    conn, place_id: int, year_start: datetime, year_end: datetime,
+    *, before: tuple[datetime, int] | None = None, limit: int | None = None,
+) -> list[dict]:
+    """The year's trips touching the place, newest first. `before` is the
+    `(started_at, id)` of the last row already listed."""
+    where = (
+        "account_id = %s AND (start_place_id = %s OR end_place_id = %s) "
+        "AND started_at >= %s AND started_at < %s"
+    )
+    params: list = [account_id(conn), place_id, place_id, year_start, year_end]
+    if before is not None:
+        where += " AND (started_at, id) < (%s, %s)"
+        params.extend(before)
     cur = conn.cursor(row_factory=dict_row)
     await cur.execute(
-        f"SELECT {TRIP_COLUMNS} FROM trips WHERE account_id = %s "
-        "AND (start_place_id = %s OR end_place_id = %s) "
-        "AND started_at >= %s AND started_at < %s ORDER BY started_at DESC, id DESC",
-        (account_id(conn), place_id, place_id, year_start, year_end),
+        f"SELECT {TRIP_COLUMNS} FROM trips WHERE {where} "
+        "ORDER BY started_at DESC, id DESC LIMIT %s",
+        [*params, limit],
     )
     return await cur.fetchall()
+
+
+def _place_rows_page(place_id: int, year: int, trips: list[dict], page_size: int) -> dict:
+    """The row template's context for the first `page_size` of `trips`. The
+    next page starts from the last row's values rather than an offset, so a
+    trip added or deleted above it never repeats or skips a row."""
+    page = trips[:page_size]
+    has_more = len(trips) > page_size
+    next_url = ""
+    if has_more:
+        next_url = f"/places/{place_id}/trips?" + urlencode({
+            "year": year, "before": page[-1]["started_at"].isoformat(), "before_id": page[-1]["id"],
+        })
+    return {"trips": page, "has_more": has_more, "next_url": next_url}
 
 
 async def _fetch_place_rules(conn, place: dict, places: list[dict]) -> list[dict]:
@@ -174,6 +202,26 @@ def place_year_totals(trips: list[dict], place_id: int) -> dict:
         if trip.get("category") == "unclassified":
             totals["unclassified_m"] += distance
     return totals
+
+
+async def _fetch_place_year(conn, place_id: int, year: int, tz) -> tuple[list[dict], dict]:
+    """The year's trips at the place, and the context of the page's totals,
+    report and rules, which cover all of them."""
+    place = await _fetch_place(conn, place_id)
+    if place is None:
+        raise HTTPException(status_code=404, detail="Place not found")
+    trips = await _fetch_place_trips(conn, place_id, *_year_bounds(year, tz))
+    rates = await load_rates(conn)
+    rules = await _fetch_place_rules(conn, place, await _fetch_places_rows(conn))
+    # The report keeps its own rule (unclassified miles outside its
+    # total); the page's totals beside it include them.
+    report = await owned_thread(
+        build_range_report, trips, rates, tz, date(year, 1, 1), date(year, 12, 31),
+    )
+    return trips, {
+        "place": place, "year": year, "totals": place_year_totals(trips, place_id),
+        "report": report, "rules": rules,
+    }
 
 
 def place_archive_url(place_id: int, year: int) -> str:
@@ -462,33 +510,61 @@ def register(router: APIRouter) -> None:
             now = datetime.now(tz)
             selected_year = year or now.year
             async with request.state.account_pool.connection() as conn:
-                place = await _fetch_place(conn, place_id)
-                if place is None:
-                    raise HTTPException(status_code=404, detail="Place not found")
-                trips = await _fetch_place_trips(conn, place_id, *_year_bounds(selected_year, tz))
-                rates = await load_rates(conn)
-                rules = await _fetch_place_rules(conn, place, await _fetch_places_rows(conn))
+                trips, summary = await _fetch_place_year(conn, place_id, selected_year, tz)
                 vehicles = await list_vehicles(conn)
                 recent_purposes = await _fetch_recent_purposes(conn)
-            # The report keeps its own rule (unclassified miles outside its
-            # total); the page's totals beside it include them.
-            report = await owned_thread(
-                build_range_report, trips, rates, tz,
-                date(selected_year, 1, 1), date(selected_year, 12, 31),
-            )
             return await render_page(
                 request, "place.html", {
                     "user": user,
-                    "place": place,
-                    "year": selected_year,
+                    **summary,
+                    **_place_rows_page(
+                        place_id, selected_year, trips, request.state.config.trips_page_size,
+                    ),
                     "next_year_disabled": selected_year >= now.year,
-                    "totals": place_year_totals(trips, place_id),
-                    "report": report,
-                    "rules": rules,
-                    "trips": trips,
                     "vehicles": vehicles,
                     "recent_purposes": recent_purposes,
-                    "has_more": False,
                     "archive_url": place_archive_url(place_id, selected_year),
+                },
+            )
+
+        @router.get("/places/{place_id}/summary")
+        async def place_summary(
+            request: Request,
+            place_id: int,
+            year: int = Query(..., ge=1, le=9998),
+            user: dict = Depends(require_user),
+        ):
+            """The place page's totals, report and rules, reloaded after a row
+            action on it."""
+            async with request.state.account_pool.connection() as conn:
+                _, summary = await _fetch_place_year(
+                    conn, place_id, year, request.state.config.display_tz,
+                )
+            return await render_template(request, "_place_year_summary.html", summary)
+
+        @router.get("/places/{place_id}/trips")
+        async def place_trips_page(
+            request: Request,
+            place_id: int,
+            year: int = Query(..., ge=1, le=9998),
+            before: AwareDatetime = Query(...),
+            before_id: int = Query(..., ge=1),
+            user: dict = Depends(require_user),
+        ):
+            """The place page's next rows, after the row `before` names."""
+            page_size = request.state.config.trips_page_size
+            async with request.state.account_pool.connection() as conn:
+                if await _fetch_place(conn, place_id) is None:
+                    raise HTTPException(status_code=404, detail="Place not found")
+                trips = await _fetch_place_trips(
+                    conn, place_id, *_year_bounds(year, request.state.config.display_tz),
+                    before=(before, before_id), limit=page_size + 1,
+                )
+                vehicles = await list_vehicles(conn)
+                recent_purposes = await _fetch_recent_purposes(conn)
+            return await render_template(
+                request, "_trip_page_rows.html", {
+                    **_place_rows_page(place_id, year, trips, page_size),
+                    "vehicles": vehicles, "recent_purposes": recent_purposes,
                 },
             )

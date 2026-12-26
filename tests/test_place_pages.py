@@ -36,6 +36,8 @@ def test_places_search_is_not_captured_by_the_place_page():
     assert _first_matching_route("GET", "/places/search").path == "/places/search"
     assert _first_matching_route("GET", "/places").path == "/places"
     assert _first_matching_route("GET", "/places/7").path == "/places/{place_id}"
+    assert _first_matching_route("GET", "/places/7/summary").path == "/places/{place_id}/summary"
+    assert _first_matching_route("GET", "/places/7/trips").path == "/places/{place_id}/trips"
     assert _first_matching_route("POST", "/places/7/update").path == "/places/{place_id}/update"
     assert _first_matching_route("POST", "/places").path == "/places"
 
@@ -47,6 +49,8 @@ def test_place_routes_have_their_admission_lanes():
     }
     assert lanes[("GET", "/places")] == "navigation"
     assert lanes[("GET", "/places/{place_id}")] == "foreground"
+    assert lanes[("GET", "/places/{place_id}/summary")] == "foreground"
+    assert lanes[("GET", "/places/{place_id}/trips")] == "foreground"
     assert lanes[("GET", "/places/search")] == "foreground"
 
 
