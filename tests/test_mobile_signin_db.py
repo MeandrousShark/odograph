@@ -671,12 +671,15 @@ def test_logins_without_a_pending_request_keep_their_destinations(monkeypatch):
             assert (oidc.status_code, oidc.headers["location"]) == (303, "/")
         async with site.client() as client:
             # A cookie naming no live request changes nothing.
-            client.cookies.set(COOKIE_NAME, secrets.token_urlsafe(32), domain="test")
+            unknown = secrets.token_urlsafe(32)
+            client.cookies.set(COOKIE_NAME, unknown)
             assert (await _login_local(client)).headers["location"] == "/"
+            assert f"{COOKIE_NAME}={unknown}" in site.cookies_seen["/login/local"][-1]
         async with site.client() as client:
             # Signed out: a signed-in browser never reaches the provider.
-            client.cookies.set(COOKIE_NAME, "not a request id", domain="test")
+            client.cookies.set(COOKIE_NAME, "not a request id")
             assert (await _login_oidc(site, client)).headers["location"] == "/"
+            assert f"{COOKIE_NAME}=not a request id" in site.cookies_seen["/auth/callback"][-1]
     _site(monkeypatch, check)
 
 
@@ -692,8 +695,10 @@ def test_with_signin_off_existing_grants_refresh_call_me_and_revoke_themselves(m
             assert (await client.post("/mobile/authorize/confirm",
                                       data={"decision": "approve", "csrf_token": "x"})).status_code == 404
             # A leftover cookie does not divert the login either.
-            client.cookies.set(COOKIE_NAME, secrets.token_urlsafe(32), domain="test")
+            unknown = secrets.token_urlsafe(32)
+            client.cookies.set(COOKIE_NAME, unknown)
             assert (await _login_local(client)).headers["location"] == "/"
+            assert f"{COOKIE_NAME}={unknown}" in site.cookies_seen["/login/local"][-1]
 
             exchange = await _exchange(client, secrets.token_urlsafe(32), _pkce()[0])
             assert exchange.status_code == 403 and exchange.json()["error"]["code"] == "signin_disabled"
