@@ -214,9 +214,11 @@ actual-expense comparison uses odometer miles as total miles when it has
 them. For that, the reading at January 1 is estimated from the readings on
 either side when one is within 31 days of it, and a vehicle with no
 reading before (or after) the year starts (or ends) at its first (or last)
-reading if it has no trips before (or after) that reading. Otherwise the
-comparison is Provisional and uses GPS-detected miles, and the annual report
-page says why the readings were not used. Readings never change the standard
+reading if it has no trips before (or after) that reading. When there is no
+usable value at either end, or the readings go down, do not rise or cover
+less than the business miles, the comparison is Provisional and uses
+GPS-detected miles, and the annual report page says why the readings were
+not used. Readings never change the standard
 mileage deduction. To correct one, delete it and add a new one.
 
 ## Report and Stats

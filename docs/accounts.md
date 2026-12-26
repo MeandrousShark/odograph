@@ -61,6 +61,8 @@ sign-in provider session or revoke tracking-device credentials.
 
 To sign in as another account, log out first: while a session is valid, the
 provider sign-in link returns to Odograph without contacting the provider.
+If the provider still has its own session, sign out there too or choose the
+other account there.
 
 An account created by accepting an invitation with the identity provider has
 no password at first. It can add one in Account Settings after
