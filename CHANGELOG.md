@@ -27,12 +27,15 @@ reproduced here.
   another image than the one it checked: an app `pull_policy` other than
   `never` or `missing`, another default Compose file beside `compose.yaml`
   such as `docker-compose.yml` or `podman-compose.yaml` (unless `COMPOSE_FILE`
-  is exported), a `COMPOSE_PROJECT_DIR` that names another directory, and,
-  without an override, an app service in `compose.yaml` that uses a YAML merge
-  key or `extends`. With `COMPOSE_ENV_FILES` set it asks Compose what will run.
+  is exported), a `COMPOSE_PROJECT_DIR` that names another directory, and an
+  app service with an unresolved `extends` or YAML merge key. Without an
+  override it also refuses an app that is built, and a `compose.yaml` it cannot
+  read with certainty, such as one with a second `app` service. With
+  `COMPOSE_ENV_FILES` set, or `COMPOSE_FILE` in any form Docker Compose reads
+  from `.env`, it asks Compose what will run.
 - Going back to an earlier release is now a pinned, verified restore on every
   install, also one that follows `v1`, and uses the newest release's scripts.
-  Record the running version and digest before you upgrade
+  Record the running image before you upgrade
   ([Rollback](docs/upgrading.md#rollback)).
 - Review no longer preselects the default vehicle for a trip without one. The
   card shows the stored vehicle, and **Next**, **Skip** and the exclusion field
@@ -47,8 +50,8 @@ reproduced here.
   v0.8 to v0.11 now signs out old browser sessions too.
 - `scripts/restore_database.sh` refuses an archive that changed after it was
   checked, and exits with an error when one changed during the load.
-- The database image and restore steps in the guides stop when the app image
-  fails verification, and say what an install that follows `v1` runs.
+- The install, upgrade, database image and restore steps in the guides stop
+  when the app image fails verification or a check cannot run, and say what an install that follows `v1` runs.
 - A purpose saved by **Skip** or the exclusion field on Review is no longer
   replaced by an auto-tag rule. Purpose and notes you did not edit are kept as
   stored, and when nothing on the card changed, the trip is not written.
