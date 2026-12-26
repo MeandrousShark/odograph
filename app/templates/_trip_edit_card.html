@@ -61,8 +61,10 @@
                {% if errors.end_time %}aria-invalid="true" aria-describedby="edit-end-{{ trip.id }}-error"{% endif %}>
         {{ field_error(errors, 'end_time', 'edit-end', trip.id) }}
       </div>
+      {# A stored distance that shows as 0.0 is kept when it is not edited, so
+         the browser must not block a save that leaves it alone. #}
       <label>Distance (mi)
-        <input type="number" name="distance" value="{{ values.distance }}" step="0.1" min="0.1" required
+        <input type="number" name="distance" value="{{ values.distance }}" step="0.1" min="{{ '0' if trip.distance_m | mi == '0.0' else '0.1' }}" required
                {% if errors.distance %}aria-invalid="true" aria-describedby="edit-distance-{{ trip.id }}-error"{% endif %}>
         {{ field_error(errors, 'distance', 'edit-distance', trip.id) }}
       </label>

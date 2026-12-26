@@ -397,3 +397,114 @@ async def _scenario():
 
 def test_card_fragments_and_atomic_source_specific_editing():
     asyncio.run(_scenario())
+
+
+async def _with_manual_trip(scenario, **stored):
+    raw_pool = make_pool(TEST_DB)
+    await raw_pool.open(wait=True)
+    try:
+        pool = await reset_account_db(raw_pool)
+        async with pool.connection() as conn:
+            trip_id = await _insert_manual(conn, **stored)
+        await scenario(pool, trip_id)
+    finally:
+        await raw_pool.close()
+
+
+async def _edit_as_shown(pool, trip_id, **edits):
+    """Open the edit form and save it with only `edits` changed."""
+    request = _request(pool)
+    shown = (await EDIT(request, trip_id, USER)).context["values"]
+    return await _save(request, trip_id, **{**shown, **edits})
+
+
+async def _measures(pool, trip_id):
+    async with pool.connection() as conn:
+        return await (await conn.execute(
+            "SELECT started_at, ended_at, distance_m, notes FROM trips WHERE id = %s", (trip_id,)
+        )).fetchone()
+
+
+def _utc(*parts):
+    return datetime(*parts, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(("started_at", "ended_at", "distance_m", "routed"), [
+    pytest.param(_utc(2026, 7, 14, 16, 3, 27, 123456), _utc(2026, 7, 14, 17, 8, 41, 654321),
+                 12345.678, False, id="seconds"),
+    pytest.param(_utc(2026, 7, 14, 16, 3, 5), _utc(2026, 7, 14, 16, 3, 48), 812.3, False,
+                 id="inside-one-minute"),
+    # 01:10 to 01:40 after the clocks go back, which parses as an hour earlier.
+    pytest.param(_utc(2026, 11, 1, 9, 10), _utc(2026, 11, 1, 9, 40), 5000.5, False,
+                 id="repeated-hour"),
+    pytest.param(_utc(2026, 7, 14, 16), _utc(2026, 7, 14, 16, 21, 9), 23456.789, True, id="routed"),
+    pytest.param(_utc(2026, 7, 14, 16), _utc(2026, 7, 14, 17), 40.25, False, id="shown-as-zero"),
+])
+def test_manual_notes_edit_keeps_stored_times_and_distance(started_at, ended_at, distance_m, routed):
+    async def scenario(pool, trip_id):
+        if routed:
+            async with pool.connection() as conn:
+                await conn.execute(
+                    "UPDATE trips SET path = ST_GeomFromText('LINESTRING(-122.3 47.6,-122.2 47.7)', 4326), "
+                    "start_geom = ST_SetSRID(ST_MakePoint(-122.3, 47.6), 4326)::geography, "
+                    "end_geom = ST_SetSRID(ST_MakePoint(-122.2, 47.7), 4326)::geography WHERE id = %s",
+                    (trip_id,),
+                )
+        before = await _measures(pool, trip_id)
+        response = await _edit_as_shown(pool, trip_id, notes="Only the notes")
+        assert 'role="alert"' not in response.body.decode()
+        assert await _measures(pool, trip_id) == (*before[:3], "Only the notes")
+
+    asyncio.run(_with_manual_trip(
+        scenario, started_at=started_at, ended_at=ended_at, distance_m=distance_m,
+    ))
+
+
+@pytest.mark.parametrize(("stored", "edits", "expected"), [
+    pytest.param(("14 09:15:20", "14 10:45:40"), {"date": "2026-07-16"},
+                 ("16 09:15:00", "16 10:45:00"), id="date"),
+    pytest.param(("14 23:30:20", "15 01:00:40"), {"date": "2026-07-16"},
+                 ("16 23:30:00", "17 01:00:00"), id="date-overnight"),
+    pytest.param(("14 00:30:20", "14 01:00:40"), {"start_time": "23:30"},
+                 ("14 23:30:00", "15 01:00:00"), id="start-into-overnight"),
+    pytest.param(("14 23:30:20", "15 01:00:40"), {"start_time": "00:30"},
+                 ("14 00:30:00", "14 01:00:00"), id="start-out-of-overnight"),
+    pytest.param(("14 09:15:20", "14 10:45:40"), {"end_time": "11:05"},
+                 ("14 09:15:00", "14 11:05:00"), id="end"),
+])
+def test_manual_time_edit_writes_both_times_and_keeps_the_distance(stored, edits, expected):
+    def local(value):
+        return datetime.strptime(f"2026-07-{value}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ)
+
+    async def scenario(pool, trip_id):
+        before = await _measures(pool, trip_id)
+        await _edit_as_shown(pool, trip_id, **edits)
+        assert await _measures(pool, trip_id) == (*map(local, expected), before[2], None)
+
+    asyncio.run(_with_manual_trip(
+        scenario, started_at=local(stored[0]), ended_at=local(stored[1]), distance_m=12345.678,
+    ))
+
+
+def test_manual_distance_edit_is_written_or_refused_without_touching_times():
+    async def scenario(pool, trip_id):
+        before = await _measures(pool, trip_id)
+        for distance in ("", "0", "0.0"):
+            refused = await _edit_as_shown(pool, trip_id, distance=distance, notes="Lost")
+            assert set(refused.context["errors"]) == {"distance"}
+            assert await _measures(pool, trip_id) == before
+
+        # Each group is checked on its own, so one save names every bad field.
+        refused = await _edit_as_shown(pool, trip_id, start_time="bad", distance="")
+        assert set(refused.context["errors"]) == {"date", "distance"}
+        assert await _measures(pool, trip_id) == before
+
+        await _edit_as_shown(pool, trip_id, distance="8.5")
+        started_at, ended_at, distance_m, _ = await _measures(pool, trip_id)
+        assert (started_at, ended_at) == before[:2]
+        assert distance_m == pytest.approx(8.5 * METERS_PER_MILE)
+
+    asyncio.run(_with_manual_trip(
+        scenario, started_at=_utc(2026, 7, 14, 16, 3, 27), ended_at=_utc(2026, 7, 14, 17, 8, 41),
+        distance_m=12345.678,
+    ))
