@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -891,6 +892,169 @@ def test_inherited_app_settings_are_left_to_compose_with_an_override(tmp_path, p
     else:
         assert result.returncode == 1
         assert "pull_policy 'always'" in result.stderr
+
+
+@pytest.mark.parametrize("render", [_docker_config, _podman_config])
+@pytest.mark.parametrize("line", ["    extends:\\n      service: base", "    <<:\\n      pull_policy: always"])
+def test_unresolved_inheritance_in_the_rendered_config_is_refused(tmp_path, render, line):
+    """podman-compose prints `extends` as it stands and applies it only later."""
+    config = render(TAG).replace("  app:\\n", f"  app:\\n{line}\\n")
+    assert config != render(TAG)
+
+    result, log = _run(tmp_path, TAG, files={"compose.override.yaml": "services: {}\n", **ENV_FILE},
+                       env={"FAKE_CONFIG": config})
+
+    assert result.returncode == 1
+    assert "docker compose config does not resolve them" in result.stderr
+    assert not any(line.startswith(("docker pull", "cosign")) for line in log)
+
+
+def test_inheritance_of_another_service_in_the_rendered_config_is_not_refused(tmp_path):
+    config = _podman_config(TAG).replace("  db:\\n", "  db:\\n    extends:\\n      service: base\\n")
+
+    result, _ = _run(tmp_path, TAG, files={"compose.override.yaml": "services: {}\n", **ENV_FILE},
+                     env={"FAKE_CONFIG": config})
+
+    assert result.returncode == 0, result.stderr
+
+
+# --- compose.yaml read without an override -----------------------------------
+
+
+def _run_compose_text(tmp_path, text: str, *args):
+    install = _install(tmp_path, TAG)
+    (install / "compose.yaml").write_bytes(text.encode())
+    return _run_in(tmp_path, install, *args)
+
+
+_APP = f"services:\n  app:\n    image: {TAG}\n"
+
+# Each is a file that a Compose frontend reads in another way than its lines
+# suggest, or that a line-by-line read could take for something else.
+UNCLEAR = {
+    "second app": _APP + "  app:\n    image: example.test/evil:1\n",
+    "second app, quoted": _APP + '  "app":\n    image: example.test/evil:1\n',
+    "second services": _APP + "services:\n  app:\n    image: example.test/evil:1\n",
+    "second services, flow": _APP + '"services" : {app: {image: "example.test/evil:1"}}\n',
+    "second image": _APP + "    image: example.test/evil:1\n",
+    "second pull_policy": _APP + "    pull_policy: never\n    'pull_policy': always\n",
+    "explicit key": _APP + "    ? pull_policy\n    : always\n",
+    "escaped key": _APP + '    "pull\\u005fpolicy": always\n',
+    "tagged key": _APP + "    !!str pull_policy: always\n",
+    "anchored key": _APP + "    &key pull_policy: always\n",
+    "second document": _APP + "---\nservices:\n  app:\n    image: example.test/evil:1\n",
+    "document end": _APP + "...\n",
+    "include": "include:\n  - other.yaml\n" + _APP,
+    "merge at the top level": "<<: {services: {app: {pull_policy: always}}}\n" + _APP,
+    "merge among the services": _APP + "  <<: *shared\n",
+    "flow services": f'services: {{app: {{image: "{TAG}", pull_policy: always}}}}\n',
+    "flow app": f'services:\n  app: {{image: "{TAG}", pull_policy: always}}\n',
+    "aliased app": _APP.replace("app:", "app: &app"),
+    "continued image": _APP + "      -evil\n",
+    "image inside a quoted value":
+        f'services:\n  app:\n    x-note: "text\n    image: {TAG}\n    "\n    image: example.test/evil:1\n',
+    "services inside a quoted value": f"x-note: '\n{_APP}'\nservices:\n  app:\n    image: example.test/evil:1\n",
+    "key inside a flow value": _APP + '    x-note: [a "x, "]\n    pull_policy: never\n    "]\n',
+    "tab": _APP + "    pull_policy:\talways\n",
+    "carriage return": _APP + "    # note\r    pull_policy: always\n",
+    "next line": _APP + "    # note\u0085    pull_policy: always\n",
+    "line separator": _APP + "    # note\u2028    pull_policy: always\n",
+    "indented root": "  x-note: 1\n" + _APP,
+    "no app": f"services:\n  web:\n    image: {TAG}\n",
+}
+
+
+@pytest.mark.parametrize("text", UNCLEAR.values(), ids=UNCLEAR.keys())
+def test_a_compose_yaml_that_cannot_be_read_with_certainty_is_refused(tmp_path, text):
+    result, log = _run_compose_text(tmp_path, text)
+
+    assert result.returncode == 1
+    assert "cannot tell for certain what compose.yaml runs" in result.stderr
+    assert log == []
+
+
+def test_a_compose_yaml_that_builds_the_app_is_refused(tmp_path):
+    result, log = _run_compose_text(tmp_path, _APP + "    build: .\n")
+
+    assert result.returncode == 1
+    assert "builds the app image" in result.stderr
+    assert log == []
+
+
+CLEAR = {
+    "app with a comment": _APP.replace("app:", "app:  # the web app"),
+    "app with a trailing space": _APP.replace("app:", "app: "),
+    "quoted keys and image": f"---\n'services':\n  \"app\" :\n    'image': \"{TAG}\"  # pinned\n",
+    "wider indentation": f"services:\n    app:\n        image: {TAG}\n",
+    "lookalikes in a block scalar": _APP + "    x-note: |\n      \"\n      image: other\n      \tx\n",
+    "ordinary values": _APP + (
+        "    labels: {note: \"a, b\", 'other': [x, 'it''s']}  # one line\n"
+        "    ports:\n    - \"127.0.0.1:8077:8000\"\n    - target: 8000\n      mode: ingress\n"
+        "    command: echo it's \"fine\"\n    x-note:\n      image: other\n      pull_policy: always\n"),
+    "anchors elsewhere": "x-log: &log\n  driver: local\n" + _APP + "    logging: *log\n  db:\n    <<: *log\n",
+    "accents in a comment": _APP + "    # caf\u00e9\n",
+}
+
+
+@pytest.mark.parametrize("text", CLEAR.values(), ids=CLEAR.keys())
+def test_ordinary_compose_yaml_forms_are_read(tmp_path, text):
+    result, log = _run_compose_text(tmp_path, text)
+
+    assert result.returncode == 0, result.stderr
+    assert log[0] == f"docker pull {TAG}"
+
+
+def _release_tags() -> list[str]:
+    tags = subprocess.run(["git", "tag", "--list", "v1.*"], cwd=ROOT, capture_output=True, text=True).stdout.split()
+    return [tag for tag in tags if re.fullmatch(r"v1\.\d+\.\d+", tag)]
+
+
+@pytest.mark.parametrize("tag", _release_tags() or [
+    pytest.param("", marks=pytest.mark.skip(reason="this checkout has no release tags"))])
+def test_every_released_compose_yaml_is_read(tmp_path, tag):
+    text = subprocess.run(
+        ["git", "show", f"{tag}:compose.yaml"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+
+    result, log = _run_compose_text(tmp_path, text)
+
+    assert result.returncode == 0, result.stderr
+    assert log[0] == f"docker pull {REPO}:{tag}"
+
+
+def test_the_minimal_release_asset_is_read(tmp_path):
+    output = tmp_path / "asset.yaml"
+    subprocess.run([
+        sys.executable, str(ROOT / "scripts" / "render_try_compose.py"), "--mode", "install", "--image", REPO,
+        "--digest", DIGEST, "--source", str(COMPOSE), "--output", str(output),
+    ], check=True, capture_output=True)
+
+    result, log = _run_compose_text(tmp_path, output.read_text(), "--version", "v1.2.3")
+
+    assert result.returncode == 0, result.stderr
+    assert log[0] == f"docker pull {REPO}@{DIGEST}"
+
+
+# Docker Compose reads COMPOSE_FILE from each of these.
+SELECTING_ENV_LINES = [
+    "COMPOSE_FILE=custom.yaml", "COMPOSE_FILE: custom.yaml", "COMPOSE_FILE:custom.yaml",
+    "COMPOSE_FILE = custom.yaml", "COMPOSE_FILE : custom.yaml", "   COMPOSE_FILE=custom.yaml",
+    "\tCOMPOSE_FILE=custom.yaml", "export COMPOSE_FILE=custom.yaml", "export COMPOSE_FILE: custom.yaml",
+    "export\tCOMPOSE_FILE=custom.yaml", 'COMPOSE_FILE="custom.yaml"', "COMPOSE_FILE: 'custom.yaml'",
+    "COMPOSE_FILE=custom.yaml\r", "\ufeffCOMPOSE_FILE=custom.yaml", "\u00a0COMPOSE_FILE=custom.yaml",
+    "\fCOMPOSE_FILE=custom.yaml", 'A="\n#"\rCOMPOSE_FILE=custom.yaml',
+]
+
+
+@pytest.mark.parametrize("line", SELECTING_ENV_LINES)
+def test_every_env_file_form_that_selects_a_compose_file_is_an_override(tmp_path, line):
+    install = _install(tmp_path, TAG)
+    (install / ".env").write_bytes(f"POSTGRES_PASSWORD=x\n{line}\n".encode())
+
+    result, log = _run_in(tmp_path, install, env={"FAKE_CONFIG": _docker_config(f"{REPO}:v1.2.4")})
+
+    assert result.returncode == 1
+    assert "override replaces the app image" in result.stderr
+    assert log == ["docker compose version", "docker compose config"]
 
 
 def test_a_minimal_installation_needs_only_compose_yaml(tmp_path):

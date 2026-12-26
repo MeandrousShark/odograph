@@ -22,9 +22,11 @@
 # COMPOSE_FILE set in the environment or in .env, or COMPOSE_ENV_FILES set),
 # the app service Compose renders must run the verified image and must not
 # build one. With or without an override, its pull_policy must be never or
-# missing, so that starting it cannot replace the image checked here. Without
-# an override nothing resolves compose.yaml, so an app service that takes
-# settings from a YAML merge key or `extends` is refused.
+# missing, so that starting it cannot replace the image checked here. An app
+# service with unresolved settings (`extends` or a YAML merge key) is refused.
+#
+# Without an override this reads compose.yaml itself, and refuses a file it
+# cannot read with certainty; read_base_app states what it accepts.
 #
 # Compose frontends differ in which files they pick up by default. Unless
 # COMPOSE_FILE is set in the environment, any other default Compose file
@@ -75,8 +77,9 @@ COMPOSE_ENV_FILES set, it also asks Compose for the app image it will run
 (this needs .env) and refuses when that image is not the verified one or the
 app is built. It always refuses an app pull_policy other than never or
 missing, and, unless COMPOSE_FILE is exported, any other default Compose file
-beside compose.yaml. Without an override it also refuses an app service that
-uses a YAML merge key or extends.
+beside compose.yaml. It refuses an app service that takes settings from extends
+or a YAML merge key. Without an override it also refuses an app that is built,
+and a compose.yaml whose YAML it cannot read with certainty.
 
 Set CONTAINER_RUNTIME to choose the engine; otherwise docker is used when
 present, else podman. Set COMPOSE_CMD to choose the Compose command.
@@ -109,20 +112,6 @@ if [ "$TRACK_SET" -eq 1 ]; then
     [ -z "$VERSION" ] || { echo "error: --track and --version cannot be combined" >&2; usage; }
 fi
 
-app_image() {
-    # Mirrors scripts/check_release_contract.py: the first "image:" line of
-    # the "app:" service, two levels of indentation in.
-    awk '
-        /^  [A-Za-z0-9_-]+:$/ { in_app = ($0 == "  app:"); next }
-        in_app && /^    image:[[:space:]]*[^[:space:]]+[[:space:]]*$/ {
-            sub(/^    image:[[:space:]]*/, "")
-            sub(/[[:space:]]+$/, "")
-            print
-            exit
-        }
-    ' "$BASE_FILE"
-}
-
 detect_engine() {
     if [ -n "${CONTAINER_RUNTIME:-}" ]; then
         echo "$CONTAINER_RUNTIME"
@@ -152,12 +141,17 @@ detect_compose_cmd() {
     exit 1
 }
 
-# Both Compose frontends also read COMPOSE_FILE from .env.
+# Docker Compose also reads COMPOSE_FILE from .env, as `KEY=value` or
+# `KEY: value`, with or without `export` and in more spellings than are worth
+# listing. Any mention outside a plain comment counts: too many only means that
+# Compose is asked. A `#` line with a quote or carriage return may be the end of
+# a value that began earlier, so it is no plain comment.
 env_sets_compose_file() {
     local line
     [ -f .env ] || return 1
     while IFS= read -r line || [ -n "$line" ]; do
-        [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?COMPOSE_FILE[[:space:]]*= ]] && return 0
+        [[ "$line" == *COMPOSE_FILE* ]] || continue
+        [[ "$line" =~ ^[[:space:]]*# && "$line" != *[\"\'$'\r']* ]] || return 0
     done < .env
     return 1
 }
@@ -192,10 +186,11 @@ override_in_effect() {
     return 1
 }
 
-# Reads the app service from compose.yaml or from full `config` output, which
-# both Compose frontends print (podman-compose 1.3.0 has no `config --images`).
-# Prints "image <ref>", "pull_policy <value>", "build" for any build key, and
-# "inherits" for a merge key or `extends`, which this does not follow.
+# Both readers print, for the app service, "image <ref>", "pull_policy <value>",
+# "build" for any build key, and "inherits" for a merge key or `extends`.
+#
+# This one reads full `config` output, which both Compose frontends print in one
+# regular layout (podman-compose 1.3.0 has no `config --images`).
 rendered_app() {
     awk -v q="'" '
         function unquote(value,   first) {
@@ -215,7 +210,7 @@ rendered_app() {
         depth == 0 { top = text; service_depth = -1; in_app = 0; next }
         top !~ /^["\047]?services["\047]?:[[:space:]]*(#.*)?$/ { next }
         service_depth < 0 { service_depth = depth }
-        depth <= service_depth { in_app = (depth == service_depth && text == "app:"); key_depth = -1; next }
+        depth <= service_depth { in_app = (depth == service_depth && text ~ /^app:[[:space:]]*(#.*)?$/); key_depth = -1; next }
         !in_app { next }
         key_depth < 0 { key_depth = depth }
         depth != key_depth { next }
@@ -224,6 +219,192 @@ rendered_app() {
         text ~ /^["\047]?pull_policy["\047]?[[:space:]]*:/ { print "pull_policy " unquote(text) }
         text ~ /^["\047]?(<<|extends)["\047]?[[:space:]]*:/ { print "inherits" }
     '
+}
+
+# Reads compose.yaml when no frontend resolves it. It accepts only YAML in which
+# each line shows by itself what it is, and otherwise prints "unclear <reason>":
+#
+# - one document whose top level is a block mapping at column 0; no `include`
+# - every line is a comment, `key:`, `key: value`, or either after one or more
+#   `- `, or `- value`; a key is plain or quoted, with no spaces or escapes
+# - a value ends on its line: plain, quoted, or a balanced [...] or {...}
+# - block scalars (`|` and `>`) may hold anything, anchors, aliases and tags may
+#   start a value, and merge keys may sit outside the services and app mappings
+# - one `services` key, one `app` in it, neither with a value on its line, and
+#   no key twice in either or in app
+# - no tabs or other line breaks than a newline
+read_base_app() {
+    LC_ALL=C awk '
+        function unclear(why) {
+            print "unclear line " NR ": " why
+            stopped = 1
+            exit
+        }
+        # Whether a flow value closes on this line, with nothing after it.
+        function flow_closes(v,   level, start) {
+            level = 0
+            start = 1
+            while (v != "") {
+                if (match(v, /^ +/)) {
+                    v = substr(v, RLENGTH + 1)
+                    if (v ~ /^#/) return 0
+                } else if (v ~ /^["\047]/) {
+                    if (!start || !(match(v, /^"([^"\\]|\\.)*"/) || match(v, /^\047([^\047]|\047\047)*\047/))) return 0
+                    v = substr(v, RLENGTH + 1)
+                    start = 0
+                } else if (v ~ /^[[{]/) {
+                    level++
+                    v = substr(v, 2)
+                    start = 1
+                } else if (v ~ /^[]}]/) {
+                    v = substr(v, 2)
+                    start = 0
+                    if (--level == 0) return v ~ /^ *$/ || v ~ /^ +#/
+                } else if (v ~ /^,/) {
+                    v = substr(v, 2)
+                    start = 1
+                } else {
+                    match(v, /^[^][{}, ]+/)
+                    start = (substr(v, RLENGTH, 1) == ":")
+                    v = substr(v, RLENGTH + 1)
+                }
+            }
+            return 0
+        }
+        # Sets kind to "open" (nothing on this line), "block" or "whole".
+        function classify(v) {
+            while (v ~ /^[&!]/) sub(/^[^ ]+ */, "", v)
+            if (v == "" || v ~ /^#/) kind = "open"
+            else if (v ~ /^[|>][-+0-9]*( +#.*)?$/) kind = "block"
+            else if (v ~ /^["\047]/) {
+                if (v !~ /^"([^"\\]|\\.)*"( +#.*)?$/ && v !~ /^\047([^\047]|\047\047)*\047( +#.*)?$/)
+                    unclear("a quoted value does not end on its line")
+                kind = "whole"
+            } else if (v ~ /^[[{]/) {
+                if (!flow_closes(v)) unclear("a [...] or {...} value does not end on its line")
+                kind = "whole"
+            } else if (v ~ /^[?]( |$)/ || v ~ /^[]}|>%@`,]/) unclear("unsupported YAML syntax")
+            else kind = "whole"
+        }
+        # A plain or quoted value of an app key, without quotes or a comment.
+        function bare(v) {
+            if (v ~ /^#/) return ""
+            sub(/ +#.*$/, "", v)
+            if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)
+            return v
+        }
+        BEGIN { block = -1; done = -1; service_depth = key_depth = -1 }
+        index($0, "\r") || index($0, "\302\205") || index($0, "\342\200\250") || index($0, "\342\200\251") {
+            unclear("a line break other than a newline")
+        }
+        /^ *$/ { next }
+        {
+            match($0, /^ */)
+            depth = RLENGTH
+            text = substr($0, depth + 1)
+        }
+        block >= 0 && depth > block { next }
+        { block = -1 }
+        text ~ /^#/ { next }
+        index($0, "\t") { unclear("a tab") }
+        !begun && /^--- *$/ { begun = 1; next }
+        { begun = 1 }
+        !rooted && depth > 0 { unclear("the first key is indented") }
+        { rooted = 1 }
+        done >= 0 && depth > done { unclear("a value continues on another line") }
+        {
+            sub(/ +$/, "", text)
+            column = depth
+            items = 0
+            while (text ~ /^-( |$)/) {
+                items++
+                match(text, /^- */)
+                column += RLENGTH
+                text = substr(text, RLENGTH + 1)
+            }
+            key = ""
+            value = text
+            if (match(text, /^([A-Za-z0-9_.\/][A-Za-z0-9_.\/-]*|"[A-Za-z0-9_.\/ -]+"|\047[A-Za-z0-9_.\/ -]+\047|<<|"<<"|\047<<\047) *:( |$)/)) {
+                key = substr(text, 1, RLENGTH)
+                # Some awks also read the class above as holding a backslash.
+                if (index(key, "\\")) unclear("an escape in a key")
+                value = substr(text, RLENGTH + 1)
+                sub(/^ +/, "", value)
+                sub(/ *: ?$/, "", key)
+                gsub(/["\047]/, "", key)
+            } else if (!items) unclear("not a plain `key:` line")
+            classify(value)
+            # A nested key holds its value at its own column, an item at its dash.
+            if (key == "" && items) column = depth
+            block = (kind == "block") ? column : -1
+            done = (kind == "whole") ? column : -1
+        }
+        depth == 0 {
+            in_services = in_app = 0
+            if (items) next
+            if (key == "<<" || key == "include") unclear("`" key "` at the top level")
+            if (key != "services") next
+            if (services++) unclear("a second `services` key")
+            if (value !~ /^(#.*)?$/) unclear("`services` has a value on its line")
+            in_services = 1
+            next
+        }
+        !in_services { next }
+        service_depth < 0 { service_depth = depth }
+        depth < service_depth { unclear("uneven indentation") }
+        depth == service_depth {
+            in_app = 0
+            if (items) unclear("`services` is not a plain mapping")
+            if (key == "<<") unclear("a merge key among the services")
+            if (key != "app") next
+            if (apps++) unclear("a second `app` service")
+            if (value !~ /^(#.*)?$/) unclear("`app` has a value on its line")
+            in_app = 1
+            next
+        }
+        !in_app { next }
+        key_depth < 0 { key_depth = depth }
+        depth < key_depth { unclear("uneven indentation") }
+        depth > key_depth || items { next }
+        seen[key]++ { unclear("`" key "` twice in the app service") }
+        key == "<<" || key == "extends" { print "inherits" }
+        key == "build" { print "build" }
+        key == "image" || key == "pull_policy" { print key " " bare(value) }
+        END { if (!stopped && !apps) print "unclear no app service" }
+    ' "$BASE_FILE"
+}
+
+# Dies unless compose.yaml is one that read_base_app can read.
+base_app() {
+    local parsed line
+    parsed="$(read_base_app)" || die "could not read $BASE_FILE."
+    while IFS= read -r line; do
+        case "$line" in
+            unclear*) die "cannot tell for certain what $BASE_FILE runs (${line#unclear }). Rewrite it as the release has it and re-run." ;;
+        esac
+    done <<< "$parsed"
+    printf '%s\n' "$parsed"
+}
+
+# The image that compose.yaml itself names. With an override, Compose's own
+# output is checked against it.
+app_image() {
+    local parsed line image=""
+    if override_in_effect; then
+        parsed="$(rendered_app < "$BASE_FILE")"
+    else
+        parsed="$(base_app)" || exit 1
+    fi
+    while IFS= read -r line; do
+        case "$line" in "image "*) image="${line#image }" ;; esac
+    done <<< "$parsed"
+    printf '%s\n' "$image"
+}
+
+# Refuses an app service whose other settings this cannot see.
+check_inherits() {
+    [[ $'\n'"$1"$'\n' != *$'\ninherits\n'* ]] \
+        || die "the app service takes settings from elsewhere ('extends' or a '<<' merge key), and $2. Write them out in the app service and re-run."
 }
 
 # Refuses a pull_policy that lets a later `up` fetch or build another image.
@@ -242,13 +423,13 @@ check_pull_policy() {
 check_run_image() {
     local expected="$1" compose_cmd config parsed line running="" build=0
     if ! override_in_effect; then
-        running="$(app_image)"
+        running="$(app_image)" || exit 1
         [ "$running" = "$expected" ] \
             || die "compose.yaml runs '${running:-no app image}', not $expected; add the compose.override.yaml that names $expected first."
-        parsed="$(rendered_app < "$BASE_FILE")"
-        [[ $'\n'"$parsed" == *$'\nimage '* ]] || die "could not read the app service in $BASE_FILE."
-        [[ $'\n'"$parsed"$'\n' != *$'\ninherits\n'* ]] \
-            || die "the app service in $BASE_FILE takes settings from elsewhere (a '<<' merge key or 'extends'), which this script does not follow. Write them out in the app service and re-run."
+        parsed="$(base_app)" || exit 1
+        check_inherits "$parsed" "this script does not follow them"
+        [[ $'\n'"$parsed"$'\n' != *$'\nbuild\n'* ]] \
+            || die "$BASE_FILE builds the app image; a built image carries no release signature. Remove the build key and re-run."
         check_pull_policy "$parsed"
         return 0
     fi
@@ -268,6 +449,7 @@ check_run_image() {
     [ -n "$running" ] || die "could not read the app image from $compose_cmd config."
     [ "$running" = "$expected" ] \
         || die "an override replaces the app image: Compose will run '$running', not the verified $expected. Remove the override or make it name $expected."
+    check_inherits "$parsed" "$compose_cmd config does not resolve them"
     check_pull_policy "$parsed"
 }
 
@@ -333,7 +515,7 @@ if [ "$TRACK_SET" -eq 1 ]; then
     track_v1
     exit 0
 fi
-ref="$(app_image)"
+ref="$(app_image)" || exit 1
 [ -n "$ref" ] || die "could not find the app image in $BASE_FILE."
 
 # Split the reference into repository and either a tag or a digest.
