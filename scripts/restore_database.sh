@@ -4,7 +4,8 @@
 # Run from the directory containing compose.yaml. The db service must
 # already be running (it supplies the pinned pg_restore/psql build); a
 # full restore additionally refuses to run while the app service is up,
-# and refuses any target database that already holds application data.
+# and refuses any target database that already holds application data. It
+# also refuses an archive newer than the app image, before changing anything.
 #
 # Usage:
 #   scripts/restore_database.sh [--skip-checksum] ARCHIVE
@@ -25,8 +26,8 @@ usage: scripts/restore_database.sh [--skip-checksum] ARCHIVE
 
 Restores ARCHIVE (a scripts/backup_database.sh custom-format dump) into a
 fresh "mileage" database on the running db service, or with --verify-only
-checks the archive's checksum and structure without connecting to or
-changing a database. Both modes require the db service already running.
+checks the archive's checksum and structure and prints its schema version,
+without connecting to or changing a database. Both modes require the db service already running.
 A full restore additionally refuses to run while the app service is up.
 EOF
     exit "${1:-1}"
@@ -115,18 +116,79 @@ verify_checksum() {
     fi
 }
 
+# The container prints this only after pg_restore succeeded, so output that was
+# cut off on its way here cannot pass for a complete answer.
+COMPLETE_MARKER="; odograph-output-complete"
+
+read_toc() {
+    local output
+    # shellcheck disable=SC2016 # Expanded by the container's shell.
+    output="$($compose_cmd exec -T db sh -c 'pg_restore --list && echo "$1"' sh "$COMPLETE_MARKER" < "$ARCHIVE")" || return 1
+    awk -v marker="$COMPLETE_MARKER" '
+        $0 == marker { complete = 1; next }
+        { print }
+        END { exit !complete }
+    ' <<< "$output"
+}
+
+toc_has_ledger() {
+    awk '$4 == "TABLE" && $5 == "public" && $6 == "schema_migrations" { found = 1 } END { exit !found }' <<< "$toc"
+}
+
+# Prints the highest version in the archive's own migration ledger, 0 for an
+# empty one. Fails on anything but one complete table of whole numbers.
+read_archive_version() {
+    local output
+    # shellcheck disable=SC2016 # Expanded by the container's shell.
+    output="$($compose_cmd exec -T db sh -c 'pg_restore --file=- --data-only --schema=public --table=schema_migrations && echo "$1"' sh "$COMPLETE_MARKER" < "$ARCHIVE")" || return 1
+    awk -F '\t' -v marker="$COMPLETE_MARKER" '
+        $0 == marker { complete = 1; next }
+        !copying && /^COPY public\.schema_migrations \(.*\) FROM stdin;$/ {
+            copying = 1
+            tables++
+            header = $0
+            sub(/^[^(]*\(/, "", header)
+            sub(/\).*$/, "", header)
+            count = split(header, columns, /, */)
+            for (i = 1; i <= count; i++) if (columns[i] == "version") column = i
+            next
+        }
+        copying && $0 == "\\." { copying = 0; ended = 1; next }
+        copying {
+            if (!column || $column !~ /^[0-9]+$/ || length($column) > 9) bad = 1
+            else if ($column + 0 > newest) newest = $column + 0
+        }
+        END {
+            if (!complete || tables != 1 || !ended || !column || bad) exit 1
+            print newest + 0
+        }
+    ' <<< "$output"
+}
+
+# Sets archive_version, empty when the archive predates the migration ledger.
+load_archive_version() {
+    archive_version=""
+    toc_has_ledger || return 0
+    if ! archive_version="$(read_archive_version)"; then
+        echo "error: could not read the schema version from $ARCHIVE; nothing was changed. The archive may be damaged." >&2
+        exit 1
+    fi
+}
+
 if [ "$VERIFY_ONLY" -eq 1 ]; then
     verify_checksum "$ARCHIVE"
     echo "Checksum OK: $ARCHIVE matches its .sha256 sidecar."
 
     # No -d/--dbname anywhere here: --verify-only must never connect to or
     # change a database, only read the archive's own table of contents.
-    toc="$($compose_cmd exec -T db pg_restore --list < "$ARCHIVE")" || {
+    toc="$(read_toc)" || {
         echo "error: pg_restore --list failed. Either the archive is corrupt / not a compatible custom-format dump, or the db service is not running (start it with: $compose_cmd up -d db)." >&2
         exit 1
     }
     member_count="$(printf '%s\n' "$toc" | wc -l | tr -d '[:space:]')"
     echo "Archive structure OK: $member_count line(s) in the table of contents."
+    load_archive_version
+    echo "Archive schema version: ${archive_version:-none, it predates any migration}"
     exit 0
 fi
 
@@ -284,14 +346,24 @@ fi
 # spatial_ref_sys, so this excludes anything pg_depend marks as
 # extension-owned (deptype 'e'); everything else, including
 # schema_migrations, means the target already has application data.
-EMPTY_TARGET_SQL="SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND c.relkind IN ('r','p','v','m','S','f') AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e') LIMIT 5;"
-offending="$($compose_cmd exec -T db psql -U mileage -d mileage -Atc "$EMPTY_TARGET_SQL")"
-if [ -n "$offending" ]; then
-    echo "error: the mileage database is not empty; refusing to restore over existing data. Found relation(s):" >&2
-    printf '%s\n' "$offending" >&2
-    echo "Restore into a fresh database volume/Compose project instead." >&2
-    exit 1
-fi
+# The answer is always a word, so a lost one is never read as "empty".
+EMPTY_TARGET_SQL="SELECT COALESCE('found: ' || string_agg(t.relname::text, ' '), 'empty') FROM (SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND c.relkind IN ('r','p','v','m','S','f') AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e') LIMIT 5) t;"
+target_state() {
+    $compose_cmd exec -T db psql -X -U mileage -d mileage -Atc "$EMPTY_TARGET_SQL"
+}
+target="$(target_state)" || target=""
+case "$target" in
+    empty) ;;
+    "found: "*)
+        echo "error: the mileage database is not empty; refusing to restore over existing data. Found relation(s): ${target#found: }" >&2
+        echo "Restore into a fresh database volume/Compose project instead." >&2
+        exit 1
+        ;;
+    *)
+        echo "error: could not tell whether the mileage database is empty; refusing to restore." >&2
+        exit 1
+        ;;
+esac
 
 if [ "$SKIP_CHECKSUM" -eq 1 ]; then
     echo "WARNING: --skip-checksum given; skipping checksum verification. Proceeding only because you have separately verified this archive's integrity." >&2
@@ -301,8 +373,11 @@ else
 fi
 
 restore_tmp=""
-# Render first, then feed one complete SQL file to psql so legacy schema
-# bootstrap and archive restore share the same transaction.
+load_pid=""
+load_result=""
+stage="checking"
+load_name="odograph-restore-$$-$RANDOM"
+
 cleanup_restore_tmp() {
     local exit_code=$?
     trap - EXIT HUP INT TERM
@@ -311,19 +386,84 @@ cleanup_restore_tmp() {
     fi
     exit "$exit_code"
 }
+
+report_unfinished_restore() {
+    echo "error: data restored, but restricted-role reconstruction or security validation failed or did not finish. Keep the app stopped; restore into a fresh target with the matching application image." >&2
+}
+
+# The load runs in its own process group, so this also stops the runtime
+# client that podman-compose starts.
+stop_load() {
+    local _ pid
+    # The load is the only background job, so $! covers a signal that arrives
+    # before load_pid is set.
+    pid="${load_pid:-${!:-}}"
+    [ -n "$pid" ] || return 0
+    kill -TERM -- "-$pid" 2>/dev/null || return 0
+    for _ in 1 2 3 4 5; do
+        kill -0 -- "-$pid" 2>/dev/null || return 0
+        sleep 1
+    done
+    kill -KILL -- "-$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+}
+
+# pg_restore's own exit status, printed by the container once it has exited.
+read_load_result() {
+    awk '$1 == "odograph-restore-exit" && NF == 2 && $2 ~ /^[0-9]+$/ { result = $2 } END { print result }' "$load_output"
+}
+
+# pg_restore has exited, but the server may still be ending its session, and
+# until then the load could still commit.
+load_session_ended() {
+    local answer _
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+        answer="$($compose_cmd exec -T db psql -X -U mileage -d mileage -Atc \
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = '$load_name') THEN 'open' ELSE 'ended' END;")" || answer=""
+        [ "$answer" != "ended" ] || return 0
+        sleep 1
+    done
+    return 1
+}
+
+# Says that nothing was restored only when that has been checked.
+report_failed_load() {
+    # Anything else the Compose frontend printed may explain the failure.
+    awk '$1 != "odograph-restore-exit"' "$load_output" >&2 || true
+    if [ -n "$load_result" ] && [ "$load_result" != "0" ] && load_session_ended && [ "$(target_state)" = "empty" ]; then
+        echo "error: the restore failed and nothing was restored. Fix the problem shown above, then run the same command again." >&2
+        return
+    fi
+    echo "error: the restore did not finish and its result is unclear. Keep the app stopped." >&2
+    echo "Restart the database ($compose_cmd restart db), which ends any leftover load, then run the same command again." >&2
+    echo "If it then refuses because the database is not empty, restore into a new Compose project." >&2
+}
+
+on_signal() {
+    # A second signal stops the script without waiting for these checks.
+    trap - HUP INT TERM
+    case "$stage" in
+        loading)
+            stop_load
+            load_result="$(read_load_result)" || load_result=""
+            report_failed_load
+            ;;
+        loaded) report_unfinished_restore ;;
+    esac
+    exit "$1"
+}
+
 trap cleanup_restore_tmp EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'on_signal 129' HUP
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
 
 umask 077
 restore_tmp="$(mktemp -d "${TMPDIR:-/tmp}/odograph-restore.XXXXXX")"
-chmod 700 "$restore_tmp"
-toc_file="$restore_tmp/archive.toc"
-rendered_sql="$restore_tmp/archive.sql"
-restore_input="$restore_tmp/restore.sql"
+load_output="$restore_tmp/load.out"
+: > "$load_output"
 
-if ! $compose_cmd exec -T db pg_restore --list < "$ARCHIVE" > "$toc_file"; then
+if ! toc="$(read_toc)"; then
     echo "error: pg_restore --list failed against $ARCHIVE; archive appears corrupt or is not a compatible custom-format dump." >&2
     exit 1
 fi
@@ -331,12 +471,12 @@ echo "Archive structure OK."
 
 toc_has_extension() {
     local extension="$1"
-    awk -v extension="$extension" '$4 == "EXTENSION" && $6 == extension { found = 1 } END { exit !found }' "$toc_file"
+    awk -v extension="$extension" '$4 == "EXTENSION" && $6 == extension { found = 1 } END { exit !found }' <<< "$toc"
 }
 
 toc_has_schema() {
     local schema="$1"
-    awk -v schema="$schema" '$4 == "SCHEMA" && $6 == schema { found = 1 } END { exit !found }' "$toc_file"
+    awk -v schema="$schema" '$4 == "SCHEMA" && $6 == schema { found = 1 } END { exit !found }' <<< "$toc"
 }
 
 bootstrap_sql=""
@@ -348,21 +488,28 @@ if toc_has_extension postgis_topology && ! toc_has_schema topology; then
     bootstrap_sql+=$'CREATE SCHEMA IF NOT EXISTS topology;\n'
 fi
 
-echo "Rendering $ARCHIVE into a temporary SQL file before opening a database transaction."
-if ! $compose_cmd exec -T db pg_restore --file=- --no-owner --no-privileges < "$ARCHIVE" > "$rendered_sql" 2> "$restore_tmp/render.log"; then
-    echo "error: pg_restore could not render $ARCHIVE; no SQL was sent to the database." >&2
-    exit 1
-fi
-chmod 600 "$rendered_sql"
+# Only marked output counts, since a Compose frontend may add lines of its own.
+read_image_version() {
+    local output
+    output="$($compose_cmd run --rm --no-deps -T app python -c 'from app.db import MIGRATIONS_DIR; print("odograph-newest-migration", max(int(p.name.split("_", 1)[0]) for p in MIGRATIONS_DIR.glob("*.sql")))')" || return 1
+    awk '
+        $1 == "odograph-newest-migration" { answers++; version = $2; if (NF != 2 || $2 !~ /^[0-9]+$/) bad = 1 }
+        END { if (answers != 1 || bad) exit 1; print version }
+    ' <<< "$output"
+}
 
-if ! {
-    printf '%s' "$bootstrap_sql"
-    cat -- "$rendered_sql"
-} > "$restore_input"; then
-    echo "error: could not prepare the transactional restore input; no SQL was sent to the database." >&2
-    exit 1
+load_archive_version
+if [ -n "$archive_version" ]; then
+    if ! image_version="$(read_image_version)"; then
+        echo "error: could not read the newest migration from the app image; nothing was changed. Check that the image is present." >&2
+        exit 1
+    fi
+    if [ "$archive_version" -gt "$image_version" ]; then
+        echo "error: this archive has schema version $archive_version, but the installed release only knows versions up to $image_version. Nothing was changed. Use the release that made the backup, or a later one." >&2
+        exit 1
+    fi
+    echo "Archive schema version $archive_version is supported by the app image (newest $image_version)."
 fi
-chmod 600 "$restore_input"
 
 owned_archive=0
 if toc_has_schema odograph_service; then
@@ -375,18 +522,41 @@ if toc_has_schema odograph_service; then
     fi
 fi
 
-echo "Restoring $ARCHIVE into the mileage database in one transaction via: $compose_cmd exec -T db psql ..."
-if ! $compose_cmd exec -T db psql -X --single-transaction -v ON_ERROR_STOP=1 -U mileage -d mileage -f - < "$restore_input"; then
-    echo "error: transactional restore failed; schema bootstrap and archive restore were rolled back. Fix the underlying issue and retry." >&2
-    exit 1
-fi
-
-if [ "$owned_archive" -eq 1 ]; then
-    if ! $compose_cmd run --rm --no-deps -T app python -m app.application_roles finalize-restore; then
-        echo "error: data restored, but restricted-role reconstruction or security validation failed. Keep the app stopped; restore into a fresh target with the matching application image." >&2
+# Old archives install these extensions into schemas they do not create. Left
+# behind by a failed load, the empty schemas do not stop a retry.
+if [ -n "$bootstrap_sql" ]; then
+    if ! $compose_cmd exec -T db psql -X -q -v ON_ERROR_STOP=1 -U mileage -d mileage -c "$bootstrap_sql"; then
+        echo "error: could not create the extension schemas this archive needs; nothing was restored." >&2
         exit 1
     fi
 fi
+
+echo "Restoring $ARCHIVE into the mileage database in one transaction via: $compose_cmd exec -T db pg_restore ..."
+# pg_restore owns the transaction and commits only after reading the whole
+# archive. A pipe into psql could commit part of one that was cut short.
+stage="loading"
+set -m
+# shellcheck disable=SC2016 # Expanded by the container's shell.
+$compose_cmd exec -T db sh -c 'PGAPPNAME="$1" pg_restore --username=mileage --dbname=mileage --single-transaction --exit-on-error --no-owner --no-privileges; status=$?; echo "odograph-restore-exit $status"; exit "$status"' sh "$load_name" < "$ARCHIVE" > "$load_output" &
+load_pid=$!
+set +m
+load_status=0
+wait "$load_pid" || load_status=$?
+load_pid=""
+load_result="$(read_load_result)"
+if [ "$load_status" -ne 0 ] || [ "$load_result" != "0" ]; then
+    report_failed_load
+    exit 1
+fi
+stage="loaded"
+
+if [ "$owned_archive" -eq 1 ]; then
+    if ! $compose_cmd run --rm --no-deps -T app python -m app.application_roles finalize-restore; then
+        report_unfinished_restore
+        exit 1
+    fi
+fi
+stage="done"
 
 $compose_cmd exec -T db psql -U mileage -d mileage -v ON_ERROR_STOP=1 -c "ANALYZE;" > /dev/null
 
