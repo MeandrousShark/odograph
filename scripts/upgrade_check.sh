@@ -989,6 +989,68 @@ session_state() {
     esac
 }
 
+# API credentials exist from schema 48 on.
+issues_api_credentials() { [ "$BASE_SCHEMA_VERSION" -ge 48 ]; }
+
+# Signs a synthetic app in with the base release's own code and refreshes it
+# once, then keeps the usable pair for curl in $1.header and $1.json.
+issue_api_credentials() {
+    (
+        umask 077
+        compose_base exec -T app python - api-credentials "$ADMIN_EMAIL" > "$1" <<'PYEOF'
+import asyncio
+import json
+import os
+import sys
+
+from app.account_context import control_connection
+from app.accounts import get_account_by_email
+from app.api_grants import create_grant, refresh_grant
+from app.application_roles import application_role_pools
+
+async def main():
+    async with application_role_pools(os.environ["DATABASE_URL"]) as pools:
+        async with control_connection(pools.control) as conn:
+            account = await get_account_by_email(conn, sys.argv[2])
+            issued = await create_grant(conn, account["id"], account["auth_version"], "upgrade drill")
+            tokens = (await refresh_grant(conn, issued.refresh_token)).tokens
+    print("Authorization: Bearer " + tokens.access_token)
+    print(json.dumps({"grant_type": "refresh_token", "refresh_token": tokens.refresh_token}))
+
+asyncio.run(main())
+PYEOF
+        sed -n 1p "$1" > "$1.header"
+        sed -n 2p "$1" > "$1.json"
+        rm -f -- "$1"
+        [ -s "$1.header" ] && [ -s "$1.json" ]
+    )
+}
+
+# Prints accepted, refused or the unexpected status of an API access token.
+api_access_state() {
+    local status
+    status="$(curl -sS -m 8 -H "@$1.header" -o /dev/null -w '%{http_code}' "${BASE_URL}/api/v1/me")" || return 1
+    case "$status" in
+        200) echo accepted ;;
+        401) echo refused ;;
+        *) echo "HTTP $status" ;;
+    esac
+}
+
+# The same for its refresh token. An accepted one is spent by the check. An
+# access token expires within minutes, a refresh token does not, so only this
+# shows that a restore ended the sign-in.
+api_refresh_state() {
+    local status
+    status="$(curl -sS -m 8 -H 'Content-Type: application/json' --data "@$1.json" \
+        -o /dev/null -w '%{http_code}' "${BASE_URL}/api/v1/auth/token")" || return 1
+    case "$status" in
+        200) echo accepted ;;
+        400) echo refused ;;
+        *) echo "HTTP $status" ;;
+    esac
+}
+
 login_page_offers_oidc() {
     local html
     html="$(mktemp "$SCRATCH/http/login-oidc.XXXXXX")"
@@ -1424,6 +1486,12 @@ step3_manifest_before() {
         [ "$(session_state "$SCRATCH/http/session-before-backup")" = accepted ] \
             || step_fail "step 3: the session signed in before the backup does not work"
     fi
+    if issues_api_credentials; then
+        issue_api_credentials "$SCRATCH/http/api-before-backup" \
+            || step_fail "step 3: could not issue API credentials before the backup"
+        [ "$(api_access_state "$SCRATCH/http/api-before-backup")" = accepted ] \
+            || step_fail "step 3: the API credentials issued before the backup do not work"
+    fi
 }
 
 step4_backup_and_verify() {
@@ -1477,6 +1545,17 @@ step6_post_restore_check() {
         [ "$(session_state "$SCRATCH/http/session-between-restores")" = accepted ] \
             || step_fail "step 6: the session signed in between the restores does not work"
         step_pass "step 6: the restore advanced every account version and ended the session from before the backup"
+    fi
+    if issues_api_credentials; then
+        [ "$(api_access_state "$SCRATCH/http/api-before-backup")" = refused ] \
+            || step_fail "step 6: an API access token from before the backup was not refused after the restore"
+        [ "$(api_refresh_state "$SCRATCH/http/api-before-backup")" = refused ] \
+            || step_fail "step 6: an API refresh token from before the backup was not refused after the restore"
+        issue_api_credentials "$SCRATCH/http/api-between-restores" \
+            || step_fail "step 6: could not issue API credentials between the restores"
+        [ "$(api_access_state "$SCRATCH/http/api-between-restores")" = accepted ] \
+            || step_fail "step 6: the API credentials issued between the restores do not work"
+        step_pass "step 6: the restore ended the API credentials from before the backup"
     fi
 
     before="$(count_points "$BASE_DIR" "$POSTRESTORE_DEVICE")"
@@ -1715,7 +1794,7 @@ step7_upgrade() {
 }
 
 step8_rollback() {
-    local v mig has_accounts oidc_relation local_admin_relation local_admin_count session
+    local v mig has_accounts oidc_relation local_admin_relation local_admin_count session credentials
     local base_image candidate_image
     if [ "$DATABASE_IMAGE_MODE" = swap ]; then
         step8_database_image_swap_back
@@ -1754,6 +1833,15 @@ step8_rollback() {
                 || step_fail "step 8: $session was not refused after the second restore"
         done
         step_pass "step 8: the second restore gave every account another version and ended every earlier session"
+    fi
+    if issues_api_credentials; then
+        for credentials in api-before-backup api-between-restores; do
+            [ "$(api_access_state "$SCRATCH/http/$credentials")" = refused ] \
+                || step_fail "step 8: the $credentials access token was not refused after the second restore"
+            [ "$(api_refresh_state "$SCRATCH/http/$credentials")" = refused ] \
+                || step_fail "step 8: the $credentials refresh token was not refused after the second restore"
+        done
+        step_pass "step 8: the second restore ended all earlier API credentials"
     fi
 
     v="$(schema_version "$BASE_DIR")"

@@ -51,6 +51,7 @@ def _install_repo(
     modern_auth: bool = False,
     no_bootstrap: bool = False,
     owned_schema: bool = False,
+    schema: int = 26,
     example_signup: str = "1",
     candidate_detector_version: int = 2,
 ) -> tuple[Path, str, str]:
@@ -108,7 +109,7 @@ def _install_repo(
     runner.parent.mkdir(parents=True)
     runner.write_text("DETECTOR_VERSION = 2  # v2: fixture\n")
     if owned_schema:
-        for version in range(2, 27):
+        for version in range(2, schema + 1):
             (migrations_dir / f"{version:03d}_fixture.sql").write_text("SELECT 1;\n")
         (scripts_dir / "dev_seed.py").write_text(
             "import os, pathlib\n"
@@ -253,6 +254,14 @@ case "${1-}" in
                 [ "${FAKE_AUTH_FAULT:-}" != issuance-failed ] || exit 96
                 printf '%s\n' '[["odograph_test", "synthetic-track-secret"], ["odograph_restore", "synthetic-restore-secret"]]'
                 printf 'tracking|issued\n' >> "$FAKE_LOG"
+                exit 0
+                ;;
+            *"exec -T app python - api-credentials "*)
+                cat > "$FAKE_ISSUANCE_SCRIPT.api"
+                [ "${FAKE_AUTH_FAULT:-}" != api-issuance-failed ] || exit 96
+                # Tokens name the versions in force when they were issued.
+                printf 'Authorization: Bearer issued-at-%s\n' "$(cat "$FAKE_VERSION_READS")"
+                printf '{"refresh_token": "issued-at-%s"}\n' "$(cat "$FAKE_VERSION_READS")"
                 exit 0
                 ;;
             *"python -m app.application_roles verify"*) exit 0 ;;
@@ -525,6 +534,14 @@ def _run(
         "        [ \"${FAKE_AUTH_FAULT:-}\" != page-error ] || status=500\n"
         "        ;;\n"
         "    esac\n"
+        "    ;;\n"
+        "  */api/v1/*)\n"
+        "    kind=access; refused=401\n"
+        "    case \"$url\" in */auth/token) kind=refresh; refused=400;; esac\n"
+        "    tokens=$(printf '%s\\n' \"$args\" | sed -E 's/.*@([^ ]+\\.(header|json)).*/\\1/')\n"
+        "    grep -Eq \"issued-at-$(cat \"$FAKE_VERSION_READS\")(\\\"|\\$)\" \"$tokens\" "
+        "|| [ \"${FAKE_AUTH_FAULT:-}\" = \"api-$kind-survives\" ] || status=$refused\n"
+        "    [ \"${FAKE_AUTH_FAULT:-}\" != \"api-$kind-error\" ] || status=503\n"
         "    ;;\n"
         "  */setup)\n"
         "    case \"$args\" in *--data-urlencode*) status=303; printf '%s' \"$password\" > \"$FAKE_ORIGINAL_PASSWORD\";; esac\n"
@@ -1909,6 +1926,53 @@ def test_drill_fails_when_a_restore_leaves_an_earlier_session_usable(tmp_path, f
         repo, ["--base", base_ref, "--candidate", candidate_ref], tmp_path,
         fail_up=False, modern_auth=True, owned_schema=True, auth_fault=fault,
     )
+
+    assert result.returncode != 0
+    assert f"[FAIL] {message}" in result.stderr
+
+
+def _run_with_api_credentials(tmp_path, *, fault: str = "", schema: int = 48):
+    repo, base_ref, candidate_ref = _install_repo(
+        tmp_path, modern_auth=True, owned_schema=True, schema=schema)
+    return _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref], tmp_path,
+        fail_up=False, modern_auth=True, owned_schema=True, auth_fault=fault,
+        extra_env={"FAKE_SCHEMA_VERSION": str(schema)},
+    )
+
+
+def test_drill_requires_each_restore_to_end_every_earlier_api_credential(tmp_path):
+    result, log, _, _ = _run_with_api_credentials(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "step 6: the restore ended the API credentials from before the backup" in result.stdout
+    assert "step 8: the second restore ended all earlier API credentials" in result.stdout
+    requests = [line for line in log.read_text().splitlines() if "/api/v1/" in line]
+    me, token = "http|http://127.0.0.1:8077/api/v1/me", "http|http://127.0.0.1:8077/api/v1/auth/token"
+    assert requests == [me, me, token, me, me, token, me, token]
+    assert "issued-at-" not in result.stdout + result.stderr + log.read_text()
+
+
+def test_drill_skips_api_credentials_for_a_base_without_them(tmp_path):
+    result, log, _, _ = _run_with_api_credentials(tmp_path, schema=47)
+
+    assert result.returncode == 0, result.stderr
+    assert "API credentials" not in result.stdout
+    assert "/api/v1/" not in log.read_text()
+
+
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        ("api-issuance-failed", "step 3: could not issue API credentials before the backup"),
+        ("api-access-error", "step 3: the API credentials issued before the backup do not work"),
+        ("api-access-survives", "step 6: an API access token from before the backup was not refused"),
+        ("api-refresh-survives", "step 6: an API refresh token from before the backup was not refused"),
+        ("api-refresh-error", "step 6: an API refresh token from before the backup was not refused"),
+    ],
+)
+def test_drill_fails_when_a_restore_leaves_an_api_credential_usable(tmp_path, fault, message):
+    result, _, _, _ = _run_with_api_credentials(tmp_path, fault=fault)
 
     assert result.returncode != 0
     assert f"[FAIL] {message}" in result.stderr
