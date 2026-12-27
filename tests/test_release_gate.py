@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +20,8 @@ import check_release_gate as gate
 import check_release_preflight
 
 COMMIT = "99c97985f0aa5b6e6768b81c98318fe71aa65e36"
+# The recorded commit's own scripts/upgrade_drill_bases.json.
+BASES = FIXTURES["full_push"]["bases"]
 
 
 def recorded(label: str) -> tuple[dict, list[dict]]:
@@ -28,13 +31,13 @@ def recorded(label: str) -> tuple[dict, list[dict]]:
 
 def choose(*recordings: tuple[dict, list[dict]], commit: str = COMMIT) -> int:
     jobs = {run["id"]: run_jobs for run, run_jobs in recordings}
-    return gate.choose_preflight_run([run for run, _ in recordings], jobs.__getitem__, commit)
+    return gate.choose_preflight_run([run for run, _ in recordings], jobs.__getitem__, commit, BASES)
 
 
 def test_recorded_full_source_run_proves_its_commit():
     run, jobs = recorded("full_push")
 
-    assert gate.run_failures(run, jobs, COMMIT) == []
+    assert gate.run_failures(run, jobs, COMMIT, BASES) == []
     assert choose((run, jobs)) == run["id"]
 
 
@@ -49,7 +52,7 @@ def test_recorded_run_skipped_for_an_unchanged_version_does_not_count():
     run, jobs = recorded("skipped_push")
     assert run["conclusion"] == "success"
 
-    problems = gate.run_failures(run, jobs, run["head_sha"])
+    problems = gate.run_failures(run, jobs, run["head_sha"], FIXTURES["skipped_push"]["bases"])
 
     assert "quality=skipped" in problems
     assert "expected two native-images jobs, found 0" in problems
@@ -77,7 +80,7 @@ def test_pull_request_runs_are_ignored_even_on_the_head_commit(label):
     with pytest.raises(gate.GateError, match="no push or dispatched"):
         choose((run, full_jobs))
     assert "event is 'pull_request', not push or workflow_dispatch" in gate.run_failures(
-        run, full_jobs, COMMIT
+        run, full_jobs, COMMIT, BASES
     )
     assert choose((run, full_jobs), (full_run, full_jobs)) == full_run["id"]
 
@@ -102,10 +105,57 @@ def test_drill_needs_its_bases_job_and_at_least_one_base_drill():
     ]
 
     assert "no 'source-upgrade-drill / bases' job" in gate.run_failures(
-        run, without_bases, COMMIT
+        run, without_bases, COMMIT, BASES
     )
     assert "no source upgrade drill ran from a base release" in gate.run_failures(
-        run, only_bases, COMMIT
+        run, only_bases, COMMIT, BASES
+    )
+
+
+def test_the_recorded_run_is_checked_against_its_own_base_list():
+    run, jobs = recorded("full_push")
+
+    assert len(BASES) == 11
+    assert "expected one 'source-upgrade-drill / Drill from v1.7.0' job, found 0" in (
+        gate.run_failures(run, jobs, COMMIT, [*BASES, "v1.7.0"])
+    )
+
+
+@pytest.mark.parametrize("label", [*BASES, "v1.0.0 (image only)"])
+def test_every_base_and_the_image_only_drill_are_required_by_name(label):
+    run, jobs = recorded("full_push")
+    name = f"source-upgrade-drill / Drill from {label}"
+    without = [job for job in jobs if job["name"] != name]
+    assert len(without) == len(jobs) - 1
+
+    assert gate.run_failures(run, without, COMMIT, BASES) == [
+        f"expected one {name!r} job, found 0"
+    ]
+    with pytest.raises(gate.GateError, match="no release-preflight.yml run proves"):
+        choose((run, without))
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "{", "null", "{}", "[]", '"v1.0.0"', "[1]", '["v1.0.0", null]', '[""]', '["v1"]',
+     '["v1.0.0\\n"]', '["v1.0.0 (image only)"]', '["v1.0.0", "v1.0.0"]'],
+)
+def test_a_malformed_base_list_is_refused(text):
+    with pytest.raises(gate.GateError, match="upgrade_drill_bases.json is not"):
+        gate.parse_drill_bases(text)
+
+
+def test_the_shipped_base_list_and_image_only_job_match_the_drill_workflow():
+    text = (ROOT / gate.DRILL_BASES_FILE).read_text()
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "upgrade-drill.yml").read_text())
+    drill = workflow["jobs"]["drill"]
+    [extra] = drill["strategy"]["matrix"]["include"]
+
+    assert gate.parse_drill_bases(text) == json.loads(text)
+    assert drill["name"].startswith("Drill from ${{ matrix.base }}")
+    assert extra == {"base": "v1.0.0", "mode": "image-only"}
+    assert gate.DRILL_IMAGE_ONLY_JOB == (
+        f"{gate.DRILL_PREFIX}Drill from {extra['base']} (image only)"
     )
 
 
@@ -114,7 +164,7 @@ def test_both_native_image_jobs_are_required(platform):
     run, jobs = recorded("full_push")
     jobs = [job for job in jobs if platform not in job["name"]]
 
-    problems = gate.run_failures(run, jobs, COMMIT)
+    problems = gate.run_failures(run, jobs, COMMIT, BASES)
 
     assert "expected two native-images jobs, found 1" in problems
     assert f"no native-images job for {platform}" in problems
@@ -125,7 +175,7 @@ def test_prepare_and_quality_must_succeed(name):
     run, jobs = recorded("full_push")
     next(job for job in jobs if job["name"] == name)["conclusion"] = "cancelled"
 
-    assert f"{name}=cancelled" in gate.run_failures(run, jobs, COMMIT)
+    assert f"{name}=cancelled" in gate.run_failures(run, jobs, COMMIT, BASES)
 
 
 def test_a_failed_run_conclusion_fails_even_with_passing_jobs():
@@ -133,7 +183,7 @@ def test_a_failed_run_conclusion_fails_even_with_passing_jobs():
     run["conclusion"] = "failure"
 
     assert "run is 'completed' with conclusion 'failure'" in gate.run_failures(
-        run, jobs, COMMIT
+        run, jobs, COMMIT, BASES
     )
 
 
@@ -142,7 +192,7 @@ def test_a_run_on_another_commit_does_not_count():
 
     with pytest.raises(gate.GateError, match="no push or dispatched"):
         choose((run, jobs), commit="0" * 40)
-    assert f"head_sha is {COMMIT!r}" in gate.run_failures(run, jobs, "0" * 40)
+    assert f"head_sha is {COMMIT!r}" in gate.run_failures(run, jobs, "0" * 40, BASES)
 
 
 def test_another_workflows_run_does_not_count():
@@ -150,7 +200,7 @@ def test_another_workflows_run_does_not_count():
     run["path"] = ".github/workflows/test.yml"
 
     assert "workflow is '.github/workflows/test.yml'" in gate.run_failures(
-        run, jobs, COMMIT
+        run, jobs, COMMIT, BASES
     )
 
 
@@ -181,7 +231,7 @@ def test_listing_pages_until_the_total_and_refuses_errors(monkeypatch):
 
     monkeypatch.setattr(gate, "_github_resource", github_resource)
 
-    assert gate.check_preflight("Example/Odograph", COMMIT, "token") == run["id"]
+    assert gate.check_preflight("Example/Odograph", COMMIT, "token", BASES) == run["id"]
     assert calls[0] == (
         "actions/workflows/release-preflight.yml/runs?"
         f"head_sha={COMMIT}&exclude_pull_requests=true&per_page=100&page=1"
@@ -193,9 +243,9 @@ def test_listing_pages_until_the_total_and_refuses_errors(monkeypatch):
 
     monkeypatch.setattr(gate, "_github_resource", lambda *args: (404, b"{}"))
     with pytest.raises(gate.GateError, match="HTTP 404"):
-        gate.check_preflight("Example/Odograph", COMMIT, "token")
+        gate.check_preflight("Example/Odograph", COMMIT, "token", BASES)
     with pytest.raises(gate.GateError, match="GITHUB_TOKEN"):
-        gate.check_preflight("Example/Odograph", COMMIT, "")
+        gate.check_preflight("Example/Odograph", COMMIT, "", BASES)
 
 
 def test_absent_requires_an_explicit_not_found(monkeypatch):
@@ -282,13 +332,49 @@ def test_release_commit_check_refuses_an_unknown_commit(history):
         gate.containing_branch(root, "f" * 40)
 
 
+def test_the_base_list_is_read_at_the_checked_commit(history):
+    root, commits = history
+    bases = root / gate.DRILL_BASES_FILE
+    bases.parent.mkdir()
+    bases.write_text('["v1.0.0"]')
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "bases")
+    listed = git(root, "rev-parse", "HEAD")
+    bases.write_text('["v1.0.0", "v1.1.0"]')
+
+    assert gate.drill_bases(root, listed) == ["v1.0.0"]
+    with pytest.raises(gate.GateError, match="could not read scripts/upgrade_drill_bases.json"):
+        gate.drill_bases(root, commits["main"])
+
+
+def test_the_commit_command_requires_the_commit_own_bases(history, monkeypatch, capsys):
+    root, commits = history
+    seen = []
+
+    def check_preflight(repository, commit, token, bases):
+        seen.append((commit, bases))
+        return 7
+
+    monkeypatch.setattr(gate, "check_preflight", check_preflight)
+    monkeypatch.setattr(gate, "drill_bases", lambda root, commit: [f"bases of {commit}"])
+    monkeypatch.setattr(sys, "argv", [
+        "check_release_gate.py", "commit", "--root", str(root),
+        "--repository", "Example/Odograph", "--commit", commits["main"],
+    ])
+
+    gate.main()
+
+    assert seen == [(commits["main"], [f"bases of {commits['main']}"])]
+    assert "release preflight run 7 passed" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("conclusion", ["failure", "skipped"])
 def test_both_native_image_jobs_present_but_one_not_passing_fails(conclusion):
     run, jobs = recorded("full_push")
     arm64 = next(job for job in jobs if "linux/arm64" in job["name"])
     arm64["conclusion"] = conclusion
 
-    problems = gate.run_failures(run, jobs, COMMIT)
+    problems = gate.run_failures(run, jobs, COMMIT, BASES)
 
     assert f"{arm64['name']}={conclusion}" in problems
     assert not any(problem.startswith("expected two native-images") for problem in problems)
@@ -314,7 +400,7 @@ def test_a_truncated_job_listing_fails_closed(monkeypatch):
     )
 
     with pytest.raises(gate.GateError, match=f"returned {len(jobs)} of {len(jobs) + 1} items"):
-        gate.check_preflight("Example/Odograph", COMMIT, "token")
+        gate.check_preflight("Example/Odograph", COMMIT, "token", BASES)
 
 
 def test_a_short_run_listing_is_accepted(monkeypatch):
@@ -325,7 +411,7 @@ def test_a_short_run_listing_is_accepted(monkeypatch):
         paged_resource({"runs": [(2, [run]), (2, [])], "jobs": [(len(jobs), jobs)]}),
     )
 
-    assert gate.check_preflight("Example/Odograph", COMMIT, "token") == run["id"]
+    assert gate.check_preflight("Example/Odograph", COMMIT, "token", BASES) == run["id"]
 
 
 @pytest.mark.parametrize("payload", [{"total_count": 1, "jobs": {"name": "prepare"}}, {"total_count": 1, "jobs": None}])

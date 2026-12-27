@@ -239,6 +239,11 @@ case "$cmd" in
                         fi
                         exit 0
                         ;;
+                    *odograph-signed-out*)
+                        [ -z "${FAKE_SIGNAL_AT_SIGN_OUT:-}" ] || kill -TERM "$PPID"
+                        printf '%s\n' "${FAKE_SIGN_OUT_ANSWER-odograph-signed-out}"
+                        exit "${FAKE_SIGN_OUT_EXIT:-0}"
+                        ;;
                     *pg_stat_activity*)
                         printf '%s\n' "${FAKE_SESSION_STATE-ended}"
                         exit 0
@@ -1338,6 +1343,7 @@ def test_restore_owned_archive_rebuilds_roles_around_transaction(tmp_path):
         "run --rm --no-deps -T app python -m app.application_roles prepare-restore",
         "--single-transaction",
         "run --rm --no-deps -T app python -m app.application_roles finalize-restore",
+        "odograph-signed-out",
         "ANALYZE;",
     ]
     positions = [next(i for i, line in enumerate(log) if marker in line) for marker in ordered]
@@ -1942,7 +1948,7 @@ def test_restore_missing_schema_migrations_after_restore_is_warning_not_failure(
     assert "Restored schema version: 0" in result.stdout
 
 
-def _restore_case(tmp_path: Path, **overrides: str):
+def _restore_case(tmp_path: Path, *, tools: dict[str, str] | None = None, **overrides: str):
     """One restore of an owned archive; returns the result, log and temp dir."""
     _, restore_script = install_scripts(tmp_path)
     bin_dir = tmp_path / "bin"
@@ -1955,6 +1961,8 @@ def _restore_case(tmp_path: Path, **overrides: str):
     env = restore_env(
         bin_dir, log_path, **{"FAKE_TOC_CONTENT": OWNED_TOC, "TMPDIR": str(temp_dir), **overrides}
     )
+    for name, content in (tools or {}).items():
+        _write_executable(bin_dir / name, content)
     result = run_script(restore_script, [str(archive)], tmp_path, env)
     assert list(temp_dir.iterdir()) == []
     return result, read_log(log_path)
@@ -2043,6 +2051,167 @@ def test_restore_signal_before_finalizing_says_the_restore_is_unfinished(tmp_pat
     assert "data restored" in result.stderr
     assert "Keep the app stopped" in result.stderr
     assert not any("ANALYZE" in line for line in log)
+
+
+# ---------------------------------------------------------------------------
+# Signing every account out, and a changing archive
+# ---------------------------------------------------------------------------
+
+
+def _version_step(log: list[str]) -> int:
+    [statement] = [line for line in log if "odograph-signed-out" in line]
+    [step] = re.findall(r"SET auth_version = auth_version \+ ([0-9]+);", statement)
+    return int(step)
+
+
+@pytest.mark.parametrize("toc", [OWNED_TOC, LEDGER_TOC], ids=["owned", "no-service-schema"])
+def test_restore_signs_accounts_out_with_a_new_amount_each_time(tmp_path, toc):
+    steps = []
+    for name in ("first", "second"):
+        case = tmp_path / name
+        case.mkdir()
+        result, log = _restore_case(case, FAKE_TOC_CONTENT=toc)
+        assert result.returncode == 0, result.stderr
+        steps.append(_version_step(log))
+
+    assert steps[0] != steps[1]
+    assert all(1_000_000_000 <= step < 1_000_000_000 + 2**48 for step in steps)
+
+
+@pytest.mark.parametrize(
+    ("bytes_drawn", "expected"),
+    [("0 0 0 0 0 0", 0), ("255 255 255 255 255 255", 2**48 - 1), (" 1   0  0 0 8 9", 2**40 + 8 * 256 + 9)],
+)
+def test_restore_version_step_uses_every_random_byte(tmp_path, bytes_drawn, expected):
+    result, log = _restore_case(tmp_path, tools={"od": f"#!/bin/sh\necho '{bytes_drawn}'"})
+
+    assert result.returncode == 0, result.stderr
+    assert _version_step(log) == 1_000_000_000 + expected
+
+
+@pytest.mark.parametrize(
+    "od", ["exit 1", "exit 0", "echo 1 2 3 4 5", "echo 1 2 3 4 5 256", "echo 1 2 3 4 5 x"],
+    ids=["failed", "silent", "short", "out-of-range", "malformed"],
+)
+def test_restore_without_random_bytes_is_unfinished(tmp_path, od):
+    result, log = _restore_case(tmp_path, tools={"od": f"#!/bin/sh\n{od}"})
+
+    assert result.returncode == 1
+    assert "could not read random bytes" in result.stderr
+    assert "data restored" in result.stderr
+    assert "Keep the app stopped; restore into a fresh database" in result.stderr
+    assert not any("odograph-signed-out" in line or "ANALYZE" in line for line in log)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "returncode"),
+    [
+        ({"FAKE_SIGN_OUT_EXIT": "1"}, 1),
+        ({"FAKE_SIGN_OUT_ANSWER": ""}, 1),
+        ({"FAKE_SIGNAL_AT_SIGN_OUT": "1"}, 143),
+    ],
+    ids=["failed-statement", "no-answer", "interrupted"],
+)
+def test_restore_that_cannot_sign_accounts_out_is_unfinished(tmp_path, overrides, returncode):
+    result, log = _restore_case(tmp_path, **overrides)
+
+    assert result.returncode == returncode
+    assert "data restored" in result.stderr
+    assert "Keep the app stopped; restore into a fresh database" in result.stderr
+    assert "Restore complete" not in result.stdout
+    assert not any("ANALYZE" in line for line in log)
+
+
+# Changes the archive from inside a tool the restore runs at a known point.
+ARCHIVE_CHANGES = {
+    "rewritten": 'printf changed > "$ARCHIVE_TARGET"',
+    "same-size": 'cp "$ARCHIVE_TARGET" "$ARCHIVE_TARGET.new"; mv "$ARCHIVE_TARGET.new" "$ARCHIVE_TARGET"',
+    "touched": 'touch -t 200101010000 "$ARCHIVE_TARGET"',
+    "symlink-swapped": 'ln -s other.dump "$ARCHIVE_LINK.new"; mv "$ARCHIVE_LINK.new" "$ARCHIVE_LINK"',
+    "removed": 'rm "$ARCHIVE_TARGET"',
+}
+
+
+def _change_during(tmp_path: Path, change: str, stage: str):
+    """Restore through a symlink while something changes the archive."""
+    _, restore_script = install_scripts(tmp_path)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log_path = tmp_path / "fake.log"
+    archive, _ = write_archive_with_sidecar(tmp_path / "d", "real.dump", FAKE_ARCHIVE_BYTES)
+    write_archive_with_sidecar(tmp_path / "d", "other.dump", FAKE_ARCHIVE_BYTES)
+    link = tmp_path / "d" / "latest.dump"
+    link.symlink_to("real.dump")
+    env = restore_env(bin_dir, log_path, FAKE_TOC_CONTENT=OWNED_TOC)
+    env.update(ARCHIVE_TARGET=str(archive), ARCHIVE_LINK=str(link))
+    marker = "--list" if stage == "checks" else "--single-transaction"
+    _write_executable(
+        bin_dir / "pg_restore",
+        "#!/usr/bin/env bash\n"
+        f'case "$*" in *{marker}*) {change} ;; esac\n'
+        'exec "$FAKE_SELF" exec -T db pg_restore "$@"',
+    )
+    result = run_script(restore_script, ["--skip-checksum", str(link)], tmp_path, env)
+    return result, read_log(log_path)
+
+
+# A removed archive already fails the next read.
+@pytest.mark.parametrize("change", [name for name in ARCHIVE_CHANGES if name != "removed"])
+def test_restore_refuses_an_archive_that_changed_after_the_checks(tmp_path, change):
+    result, log = _change_during(tmp_path, ARCHIVE_CHANGES[change], "checks")
+
+    assert result.returncode == 1
+    assert "latest.dump changed after it was checked; nothing was restored" in result.stderr
+    assert not any("--single-transaction" in line for line in log)
+
+
+@pytest.mark.parametrize("change", ARCHIVE_CHANGES.values(), ids=ARCHIVE_CHANGES.keys())
+def test_restore_does_not_trust_an_archive_that_changed_during_the_load(tmp_path, change):
+    result, log = _change_during(tmp_path, change, "load")
+
+    assert result.returncode == 1
+    assert "latest.dump changed while it was loading" in result.stderr
+    assert "cannot be trusted" in result.stderr
+    assert "Keep the app stopped; restore into a fresh database" in result.stderr
+    assert "Restore complete" not in result.stdout
+    assert not any("finalize-restore" in line or "ANALYZE" in line for line in log)
+
+
+# Stand-ins that accept only one form of stat, as the real ones do.
+_BSD_STAT = r"""#!/usr/bin/env bash
+[ "$1 $2 $3" = "-L -f %d:%i:%z:%Fm" ] || { echo "stat: illegal option -- c" >&2; exit 1; }
+exec "$REAL_STAT" -L -c '%d:%i:%s:%.9Y' "$4"
+"""
+_GNU_STAT = r"""#!/usr/bin/env bash
+[ "$1 $2" = "-L -c" ] || exit 64
+exec "$REAL_STAT" "$@"
+"""
+
+
+@pytest.mark.parametrize("stat", [_BSD_STAT, _GNU_STAT], ids=["bsd", "gnu"])
+@pytest.mark.parametrize("changes", [False, True], ids=["steady", "changing"])
+def test_restore_watches_the_archive_with_either_stat(tmp_path, stat, changes):
+    tools = {"stat": stat}
+    if changes:
+        tools["pg_restore"] = (
+            '#!/usr/bin/env bash\ncase "$*" in *--single-transaction*) touch -t 200101010000 d/mileage-x.dump ;; esac\n'
+            'exec "$FAKE_SELF" exec -T db pg_restore "$@"'
+        )
+    result, _ = _restore_case(tmp_path, tools=tools, REAL_STAT=shutil.which("stat"))
+
+    assert result.returncode == (1 if changes else 0), result.stderr
+    assert ("changed while it was loading" in result.stderr) == changes
+
+
+@pytest.mark.parametrize("stat", ["exit 1", "exit 0", "echo unknown", "echo '1:2::'"])
+def test_restore_stops_when_it_cannot_read_the_archive_details(tmp_path, stat):
+    result, log = _restore_case(tmp_path, tools={"stat": f"#!/bin/sh\n{stat}"})
+
+    assert result.returncode == 1
+    assert "could not read the file details" in result.stderr
+    assert "nothing was changed" in result.stderr
+    assert not any("pg_restore" in line for line in log)
+    _assert_nothing_touched(log)
 
 
 @pytest.mark.parametrize("target", ["", "psql noise"])

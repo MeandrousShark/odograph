@@ -29,6 +29,11 @@ MAINTENANCE_BRANCH_RE = re.compile(r"^release/[0-9]")
 REMOTE = "origin"
 DRILL_PREFIX = "source-upgrade-drill / "
 DRILL_BASES_JOB = "source-upgrade-drill / bases"
+# upgrade-drill.yml runs one job for each base in this file, and one that
+# changes only the app image on the oldest 1.x install.
+DRILL_BASES_FILE = "scripts/upgrade_drill_bases.json"
+DRILL_IMAGE_ONLY_JOB = "source-upgrade-drill / Drill from v1.0.0 (image only)"
+BASE_TAG_RE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?")
 NATIVE_PREFIX = "native-images ("
 NATIVE_PLATFORMS = ("linux/amd64", "linux/arm64")
 MAX_PAGES = 20
@@ -79,7 +84,34 @@ def containing_branch(root: Path, commit: str) -> str:
     )
 
 
-def run_failures(run: Mapping, jobs: Iterable[Mapping], commit: str) -> list[str]:
+def parse_drill_bases(text: str) -> list[str]:
+    try:
+        bases = json.loads(text)
+    except ValueError as exc:
+        raise GateError(f"{DRILL_BASES_FILE} is not valid JSON: {exc}") from exc
+    if (
+        not isinstance(bases, list)
+        or not bases
+        or not all(isinstance(base, str) and BASE_TAG_RE.fullmatch(base) for base in bases)
+        or len(set(bases)) != len(bases)
+    ):
+        raise GateError(f"{DRILL_BASES_FILE} is not a nonempty list of distinct release tags")
+    return bases
+
+
+def drill_bases(root: Path, commit: str) -> list[str]:
+    """The upgrade drill's base releases, as the commit itself lists them."""
+    result = _git(root, "show", f"{commit}:{DRILL_BASES_FILE}")
+    if result.returncode != 0:
+        raise GateError(
+            f"could not read {DRILL_BASES_FILE} at {commit}: {result.stderr.strip()}"
+        )
+    return parse_drill_bases(result.stdout)
+
+
+def run_failures(
+    run: Mapping, jobs: Iterable[Mapping], commit: str, bases: Iterable[str]
+) -> list[str]:
     """Why a preflight run does not prove the commit; empty when it does."""
     problems = []
     if not str(run.get("path", "")).endswith(f".github/workflows/{PREFLIGHT_WORKFLOW}"):
@@ -121,6 +153,10 @@ def run_failures(run: Mapping, jobs: Iterable[Mapping], commit: str) -> list[str
         problems.append(f"no {DRILL_BASES_JOB!r} job")
     if not any(job.get("name") != DRILL_BASES_JOB for job in drill):
         problems.append("no source upgrade drill ran from a base release")
+    for name in [f"{DRILL_PREFIX}Drill from {base}" for base in bases] + [DRILL_IMAGE_ONLY_JOB]:
+        found = sum(job.get("name") == name for job in drill)
+        if found != 1:
+            problems.append(f"expected one {name!r} job, found {found}")
     problems.extend(failed(drill))
     return problems
 
@@ -129,14 +165,16 @@ def choose_preflight_run(
     runs: Iterable[Mapping],
     jobs_for_run: Callable[[int], list[Mapping]],
     commit: str,
+    bases: Iterable[str],
 ) -> int:
     """Return the id of a run that proves the commit, or explain why none does."""
+    bases = list(bases)
     reasons = []
     for run in runs:
         if run.get("head_sha") != commit or run.get("event") not in SOURCE_EVENTS:
             continue
         run_id = run["id"]
-        problems = run_failures(run, jobs_for_run(run_id), commit)
+        problems = run_failures(run, jobs_for_run(run_id), commit, bases)
         if not problems:
             return run_id
         reasons.append(f"run {run_id}: " + "; ".join(problems))
@@ -183,7 +221,7 @@ def _paged(
     raise GateError(f"{path} has more than {MAX_PAGES} pages; refusing to guess")
 
 
-def check_preflight(repository: str, commit: str, token: str) -> int:
+def check_preflight(repository: str, commit: str, token: str, bases: Iterable[str]) -> int:
     if not token:
         raise GateError("GITHUB_TOKEN is required to read preflight runs")
     query = urllib.parse.urlencode({"head_sha": commit, "exclude_pull_requests": "true"})
@@ -200,6 +238,7 @@ def check_preflight(repository: str, commit: str, token: str) -> int:
             repository, f"actions/runs/{run_id}/jobs", "jobs", token, require_complete=True
         ),
         commit,
+        bases,
     )
 
 
@@ -251,7 +290,8 @@ def main() -> None:
     try:
         if args.command == "commit":
             branch = containing_branch(args.root.resolve(), args.commit)
-            run_id = check_preflight(args.repository, args.commit, token)
+            bases = drill_bases(args.root.resolve(), args.commit)
+            run_id = check_preflight(args.repository, args.commit, token, bases)
             print(
                 f"{args.commit} is on {REMOTE}/{branch}; "
                 f"release preflight run {run_id} passed on it"

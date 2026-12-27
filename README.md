@@ -136,26 +136,21 @@ INITIAL_ADMIN_SIGNUP=0
 
 ### Start Odograph
 
-Pull the release image and verify its signature. This stops with an error if
-the check fails. It uses `docker` when installed; set
-`CONTAINER_RUNTIME=podman` for Podman:
+Pull the release image, verify its signature, and start the services only if
+the check passes:
 
 ```sh
-scripts/verify_image.sh
+scripts/verify_image.sh && docker compose up -d
+# or: CONTAINER_RUNTIME=podman COMPOSE_CMD=podman-compose scripts/verify_image.sh && podman-compose up -d
 ```
 
-With an override file beside `compose.yaml`, it also asks Compose which app
-image it will run, and stops if the override replaces that image or builds
-one. Then start the services:
-
-```sh
-docker compose up -d
-# or: podman-compose up -d
-```
+With an override file beside `compose.yaml`, the script also asks Compose which
+app image it will run, and stops if the override replaces that image or builds
+one.
 
 The app image is the exact release tag pinned by the checked-out release, and
-Compose starts only the verified local image. When `docker compose ps` shows
-both services `healthy`, check that the app answers:
+Compose starts only the verified local image. When `docker compose ps` (or
+`podman-compose ps`) shows both services `healthy`, check that the app answers:
 
 ```sh
 curl -fsS http://127.0.0.1:8077/healthz
@@ -204,8 +199,8 @@ Set `APP_URL` to the same HTTPS address so reminder and email links point at it.
 
 ## After you install
 
-- **Backups:** run `scripts/backup_database.sh --output backups/first-install.dump`,
-  then keep the archive and an encrypted copy of `.env` off this host. Your data
+- **Backups:** run `scripts/backup_database.sh --output backups/first-install.dump`
+  (with `COMPOSE_CMD=podman-compose` before it for Podman), then keep the archive and an encrypted copy of `.env` off this host. Your data
   lives in the `dbdata` volume, and `docker compose down -v` erases it. See
   [Backups and disaster recovery](docs/backups.md).
 - **Security:** there is one administrator and invited members, with no open

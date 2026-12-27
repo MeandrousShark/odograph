@@ -51,6 +51,7 @@ def _install_repo(
     modern_auth: bool = False,
     no_bootstrap: bool = False,
     owned_schema: bool = False,
+    schema: int = 26,
     example_signup: str = "1",
     candidate_detector_version: int = 2,
 ) -> tuple[Path, str, str]:
@@ -108,7 +109,7 @@ def _install_repo(
     runner.parent.mkdir(parents=True)
     runner.write_text("DETECTOR_VERSION = 2  # v2: fixture\n")
     if owned_schema:
-        for version in range(2, 27):
+        for version in range(2, schema + 1):
             (migrations_dir / f"{version:03d}_fixture.sql").write_text("SELECT 1;\n")
         (scripts_dir / "dev_seed.py").write_text(
             "import os, pathlib\n"
@@ -255,6 +256,14 @@ case "${1-}" in
                 printf 'tracking|issued\n' >> "$FAKE_LOG"
                 exit 0
                 ;;
+            *"exec -T app python - api-credentials "*)
+                cat > "$FAKE_ISSUANCE_SCRIPT.api"
+                [ "${FAKE_AUTH_FAULT:-}" != api-issuance-failed ] || exit 96
+                # Tokens name the versions in force when they were issued.
+                printf 'Authorization: Bearer issued-at-%s\n' "$(cat "$FAKE_VERSION_READS")"
+                printf '{"refresh_token": "issued-at-%s"}\n' "$(cat "$FAKE_VERSION_READS")"
+                exit 0
+                ;;
             *"python -m app.application_roles verify"*) exit 0 ;;
             *"AS detector_settled"*)
                 if [ "${FAKE_DETECTOR_UNSETTLED:-}" = 1 ]; then printf '%s\n' f; else printf '%s\n' t; fi
@@ -336,6 +345,19 @@ case "${1-}" in
                 else
                     printf '%s\n' f
                 fi
+                exit 0
+                ;;
+            *"SELECT id, auth_version FROM accounts"*)
+                # Read once for the archive and once after each restore.
+                reads=$(( $(cat "$FAKE_VERSION_READS" 2>/dev/null || echo 0) + 1 ))
+                echo "$reads" > "$FAKE_VERSION_READS"
+                case "$reads:${FAKE_AUTH_FAULT:-}" in
+                    1:*) echo '7|1' ;;
+                    *:small-step) echo '7|1000000000' ;;
+                    *:same-versions) echo '7|1000000001' ;;
+                    *:lost-account) echo '8|1000000001' ;;
+                    *) echo "7|$((1000000000 + reads))" ;;
+                esac
                 exit 0
                 ;;
             *"count(*) FROM accounts WHERE email"*) printf '%s\n' 1; exit 0 ;;
@@ -459,12 +481,16 @@ def _run(
         "outfile=\"\"\n"
         "headerfile=\"\"\n"
         "password=\"\"\n"
+        "jar=\"\"\n"
+        "sent=\"\"\n"
         "email=\"\"\n"
         "basic=\"\"\n"
         "previous=\"\"\n"
         "for arg in \"$@\"; do\n"
         "  if [ \"$previous\" = -o ]; then outfile=\"$arg\"; fi\n"
         "  if [ \"$previous\" = -D ]; then headerfile=\"$arg\"; fi\n"
+        "  if [ \"$previous\" = -c ]; then jar=\"$arg\"; fi\n"
+        "  if [ \"$previous\" = -b ]; then sent=\"$arg\"; fi\n"
         "  if [ \"$previous\" = -u ]; then basic=\"$arg\"; fi\n"
         "  case \"$arg\" in password=*) password=\"${arg#password=}\";; esac\n"
         "  case \"$arg\" in email=*) email=\"${arg#email=}\";; esac\n"
@@ -498,6 +524,28 @@ def _run(
         "&& [ \"$active\" = candidate ] && [ \"$password\" = \"$original\" ]; then status=303; fi\n"
         "    if [ \"${FAKE_AUTH_FAULT:-}\" = accept-rotated-after-rollback ] "
         "&& [ \"$active\" = base ] && [ -n \"$rotated\" ] && [ \"$password\" = \"$rotated\" ]; then status=303; fi\n"
+        # A session belongs to the versions in force when it was issued.
+        "    if [ -n \"$jar\" ]; then cat \"$FAKE_VERSION_READS\" > \"$jar\" 2>/dev/null || true; fi\n"
+        "    ;;\n"
+        "  http://127.0.0.1:8077/)\n"
+        "    case \"$sent\" in\n"
+        "      */session-*)\n"
+        "        cmp -s \"$sent\" \"$FAKE_VERSION_READS\" || [ \"${FAKE_AUTH_FAULT:-}\" = session-survives ] || status=303\n"
+        "        [ \"${FAKE_AUTH_FAULT:-}\" != page-error ] || status=500\n"
+        "        ;;\n"
+        "    esac\n"
+        "    ;;\n"
+        "  */api/v1/*)\n"
+        "    kind=access; refused=401\n"
+        "    case \"$url\" in */auth/token) kind=refresh; refused=400;; esac\n"
+        "    tokens=$(printf '%s\\n' \"$args\" | sed -E 's/.*@([^ ]+\\.(header|json)).*/\\1/')\n"
+        "    grep -Eq \"issued-at-$(cat \"$FAKE_VERSION_READS\")(\\\"|\\$)\" \"$tokens\" "
+        "|| [ \"${FAKE_AUTH_FAULT:-}\" = \"api-$kind-survives\" ] "
+        "|| [ \"${FAKE_AUTH_FAULT:-}\" = \"api-$kind-survives-$(cat \"$FAKE_VERSION_READS\")\" ] || status=$refused\n"
+        "    [ \"${FAKE_AUTH_FAULT:-}\" != \"api-$kind-always-refused\" ] || status=$refused\n"
+        # A refresh error starts after the first restore, past the control.
+        "    if [ \"${FAKE_AUTH_FAULT:-}\" = \"api-$kind-error\" ] "
+        "&& { [ \"$kind\" = access ] || [ \"$(cat \"$FAKE_VERSION_READS\")\" -gt 1 ]; }; then status=503; fi\n"
         "    ;;\n"
         "  */setup)\n"
         "    case \"$args\" in *--data-urlencode*) status=303; printf '%s' \"$password\" > \"$FAKE_ORIGINAL_PASSWORD\";; esac\n"
@@ -563,6 +611,7 @@ def _run(
         "FAKE_SCHEMA_VERSION": "26" if owned_schema else "1",
         "FAKE_DETECTOR_UNSETTLED": "1" if detector_unsettled else "",
         "FAKE_SIGNUP_EMAIL": str(tmp_path / "signup-email"),
+        "FAKE_VERSION_READS": str(tmp_path / "version-reads"),
         "FAKE_ISSUANCE_SCRIPT": str(tmp_path / "issuance.py"),
         "FAKE_DB_EVENTS": str(tmp_path / "db-events"),
         "FAKE_ACTIVE_DB": str(tmp_path / "active-db"),
@@ -1850,6 +1899,90 @@ def test_drill_pins_the_project_name_for_compose_calls_and_children(tmp_path, fr
     assert compose_names and len(child_names) == 7
     assert set(compose_names) == set(child_names) == {stamped}
     assert "unrelated" not in log.read_text()
+
+
+def test_drill_requires_each_restore_to_end_every_earlier_session(tmp_path):
+    repo, base_ref, candidate_ref = _install_repo(tmp_path, modern_auth=True, owned_schema=True)
+    result, _, _, _ = _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref], tmp_path,
+        fail_up=False, modern_auth=True, owned_schema=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "version-reads").read_text() == "3\n"
+    assert "step 6: the restore advanced every account version" in result.stdout
+    assert "step 8: the second restore gave every account another version" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        ("page-error", "step 3: the session signed in before the backup does not work"),
+        ("small-step", "step 5: the restore did not advance every account version"),
+        ("lost-account", "step 5: the restore did not advance every account version"),
+        ("session-survives", "step 6: a session from before the backup was not refused"),
+        ("same-versions", "step 8: two restores of one archive gave an account the same version"),
+    ],
+)
+def test_drill_fails_when_a_restore_leaves_an_earlier_session_usable(tmp_path, fault, message):
+    repo, base_ref, candidate_ref = _install_repo(tmp_path, modern_auth=True, owned_schema=True)
+    result, _, _, _ = _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref], tmp_path,
+        fail_up=False, modern_auth=True, owned_schema=True, auth_fault=fault,
+    )
+
+    assert result.returncode != 0
+    assert f"[FAIL] {message}" in result.stderr
+
+
+def _run_with_api_credentials(tmp_path, *, fault: str = "", schema: int = 48):
+    repo, base_ref, candidate_ref = _install_repo(
+        tmp_path, modern_auth=True, owned_schema=True, schema=schema)
+    return _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref], tmp_path,
+        fail_up=False, modern_auth=True, owned_schema=True, auth_fault=fault,
+        extra_env={"FAKE_SCHEMA_VERSION": str(schema)},
+    )
+
+
+def test_drill_requires_each_restore_to_end_every_earlier_api_credential(tmp_path):
+    result, log, _, _ = _run_with_api_credentials(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "step 6: the restore ended the API credentials from before the backup" in result.stdout
+    assert "step 8: the second restore ended all earlier API credentials" in result.stdout
+    requests = [line for line in log.read_text().splitlines() if "/api/v1/" in line]
+    me, token = "http|http://127.0.0.1:8077/api/v1/me", "http|http://127.0.0.1:8077/api/v1/auth/token"
+    assert requests == [me, token, me, token, me, me, token, me, token]
+    assert "issued-at-" not in result.stdout + result.stderr + log.read_text()
+
+
+def test_drill_skips_api_credentials_for_a_base_without_them(tmp_path):
+    result, log, _, _ = _run_with_api_credentials(tmp_path, schema=47)
+
+    assert result.returncode == 0, result.stderr
+    assert "API credentials" not in result.stdout
+    assert "/api/v1/" not in log.read_text()
+
+
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        ("api-issuance-failed", "step 3: could not issue API credentials before the backup"),
+        ("api-access-error", "step 3: the API credentials issued before the backup do not work"),
+        ("api-refresh-always-refused", "step 3: a live API refresh token was not accepted"),
+        ("api-access-survives", "step 6: an API access token from before the backup was not refused"),
+        ("api-refresh-survives", "step 6: an API refresh token from before the backup was not refused"),
+        ("api-refresh-error", "step 6: an API refresh token from before the backup was not refused"),
+        ("api-access-survives-3", "step 8: the api-before-backup access token was not refused"),
+        ("api-refresh-survives-3", "step 8: the api-before-backup refresh token was not refused"),
+    ],
+)
+def test_drill_fails_when_a_restore_leaves_an_api_credential_usable(tmp_path, fault, message):
+    result, _, _, _ = _run_with_api_credentials(tmp_path, fault=fault)
+
+    assert result.returncode != 0
+    assert f"[FAIL] {message}" in result.stderr
 
 
 def test_drill_exports_the_project_name_right_after_defining_it():
