@@ -26,7 +26,7 @@ case "$1 $2" in
     "pull "*) exit "${FAKE_PULL_EXIT:-0}" ;;
     "tag "*) exit "${FAKE_TAG_EXIT:-0}" ;;
     "image inspect") printf '%b' "$FAKE_INSPECT"; exit "${FAKE_INSPECT_EXIT:-0}" ;;
-    "compose version") exit 0 ;;
+    "compose version") exit "${FAKE_COMPOSE_VERSION_EXIT:-0}" ;;
     "compose config") printf '%b' "$FAKE_CONFIG"; exit "${FAKE_CONFIG_EXIT:-0}" ;;
 esac
 exit 0
@@ -918,6 +918,37 @@ def test_inheritance_of_another_service_in_the_rendered_config_is_not_refused(tm
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize(("engines", "runtime", "asked"), [
+    (("docker", "podman", "podman-compose"), None, "docker compose"),
+    (("docker", "podman", "podman-compose"), "docker", "docker compose"),
+    (("docker", "podman", "podman-compose"), "podman", "podman-compose"),
+    (("podman", "podman-compose"), None, "podman-compose"),
+])
+def test_compose_is_asked_through_the_frontend_of_the_engine(tmp_path, engines, runtime, asked):
+    env = {"FAKE_CONFIG": _docker_config(TAG), **({"CONTAINER_RUNTIME": runtime} if runtime else {})}
+
+    result, log = _run(tmp_path, TAG, engines=engines, env=env,
+                       files={"compose.override.yaml": "services: {}\n", **ENV_FILE})
+
+    assert result.returncode == 0, result.stderr
+    assert [line for line in log if line.endswith(" config")] == [f"{asked} config"]
+
+
+@pytest.mark.parametrize(("engines", "env", "message"), [
+    (("docker", "podman"), {"CONTAINER_RUNTIME": "podman"}, "podman-compose not found on PATH"),
+    (("podman", "podman-compose", "nerdctl"), {"CONTAINER_RUNTIME": "nerdctl"}, "no Compose command is known for nerdctl"),
+    (("docker", "podman-compose"), {"FAKE_COMPOSE_VERSION_EXIT": "1"}, "'docker compose' does not work"),
+])
+def test_a_missing_frontend_is_not_replaced_by_the_other_one(tmp_path, engines, env, message):
+    result, log = _run(tmp_path, TAG, engines=engines, env={"FAKE_CONFIG": _docker_config(TAG), **env},
+                       files={"compose.override.yaml": "services: {}\n", **ENV_FILE})
+
+    assert result.returncode == 1
+    assert message in result.stderr
+    assert "set COMPOSE_CMD to the command you start the app with" in result.stderr
+    assert not any(line.endswith(" config") or " pull " in line for line in log)
+
+
 # --- compose.yaml read without an override -----------------------------------
 
 
@@ -960,6 +991,18 @@ UNCLEAR = {
     "next line": _APP + "    # note\u0085    pull_policy: always\n",
     "line separator": _APP + "    # note\u2028    pull_policy: always\n",
     "indented root": "  x-note: 1\n" + _APP,
+    "form feed in a comment": _APP + "    # a\fb\n",
+    "control character in a block scalar": _APP + "    x-note: |\n      a\x07b\n",
+    "C1 control character": _APP + "    # a\u0090b\n",
+    "profiles": _APP + "    profiles: [extra]\n",
+    "anchored image": _APP.replace("image: ", "image: &image "),
+    "tagged image": _APP.replace("image: ", "image: !!str "),
+    "interpolated image": _APP.replace(TAG, "${IMAGE:-" + TAG + "}"),
+    "image in a block scalar": _APP.replace(f"image: {TAG}", f"image: |-\n      {TAG}"),
+    "image as a list": _APP.replace(TAG, f"[{TAG}]"),
+    "aliased pull_policy": _APP + "    pull_policy: *policy\n",
+    "escaped pull_policy": _APP + '    pull_policy: "\\x6eever"\n',
+    "comment sign inside quotes": _APP + '    pull_policy: "never # x"\n',
     "no app": f"services:\n  web:\n    image: {TAG}\n",
 }
 

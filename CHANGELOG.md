@@ -32,7 +32,9 @@ reproduced here.
   override it also refuses an app that is built, and a `compose.yaml` it cannot
   read with certainty, such as one with a second `app` service. With
   `COMPOSE_ENV_FILES` set, or `COMPOSE_FILE` in any form Docker Compose reads
-  from `.env`, it asks Compose what will run.
+  from `.env`, it asks Compose what will run. It asks the Compose command that
+  goes with the engine, so `CONTAINER_RUNTIME=podman` uses `podman-compose` also
+  where Docker is installed; set `COMPOSE_CMD` if you start the app another way.
 - Going back to an earlier release is now a pinned, verified restore on every
   install, also one that follows `v1`, and uses the newest release's scripts.
   Record the running image before you upgrade

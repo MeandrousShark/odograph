@@ -34,8 +34,9 @@
 #
 # Env vars:
 #   CONTAINER_RUNTIME   override engine autodetection (docker, else podman)
-#   COMPOSE_CMD         override compose command autodetection, e.g.
-#                       "podman-compose"; used only when an override is in effect
+#   COMPOSE_CMD         the command you start the app with, when it is not the
+#                       engine's own (docker: "docker compose", podman:
+#                       "podman-compose"); used only when an override is in effect
 set -euo pipefail
 
 IMAGE_REPO="ghcr.io/meandrousshark/odograph"
@@ -82,7 +83,9 @@ or a YAML merge key. Without an override it also refuses an app that is built,
 and a compose.yaml whose YAML it cannot read with certainty.
 
 Set CONTAINER_RUNTIME to choose the engine; otherwise docker is used when
-present, else podman. Set COMPOSE_CMD to choose the Compose command.
+present, else podman. Compose is asked through "docker compose" for docker and
+podman-compose for podman. An explicit COMPOSE_CMD must be the same command you
+start the app with, since another one may read the files differently.
 USAGE
     exit "${1:-2}"
 }
@@ -124,21 +127,24 @@ detect_engine() {
     fi
 }
 
+# The frontend that goes with the engine. The other one may merge other files or
+# print other settings than the one that starts the app.
 detect_compose_cmd() {
     if [ -n "${COMPOSE_CMD:-}" ]; then
         echo "$COMPOSE_CMD"
         return
     fi
-    if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
-        echo "docker compose"
-        return
-    fi
-    if command -v podman-compose >/dev/null 2>&1; then
-        echo "podman-compose"
-        return
-    fi
-    echo "error: neither 'docker compose' nor 'podman-compose' found on PATH; set COMPOSE_CMD to override." >&2
-    exit 1
+    case "${engine##*/}" in
+        docker)
+            docker compose version >/dev/null 2>&1 \
+                || die "'docker compose' does not work, and it is what goes with $engine; install it, or set COMPOSE_CMD to the command you start the app with."
+            echo "docker compose" ;;
+        podman)
+            command -v podman-compose >/dev/null 2>&1 \
+                || die "podman-compose not found on PATH, and it is what goes with $engine; install it, or set COMPOSE_CMD to the command you start the app with."
+            echo podman-compose ;;
+        *) die "no Compose command is known for $engine; set COMPOSE_CMD to the command you start the app with." ;;
+    esac
 }
 
 # Docker Compose also reads COMPOSE_FILE from .env, as `KEY=value` or
@@ -232,7 +238,13 @@ rendered_app() {
 #   start a value, and merge keys may sit outside the services and app mappings
 # - one `services` key, one `app` in it, neither with a value on its line, and
 #   no key twice in either or in app
-# - no tabs or other line breaks than a newline
+# - in app no `profiles`, and `image` and `pull_policy` only as a plain word,
+#   with or without quotes
+# - no control characters, no tabs outside block scalars and comments, and no
+#   other line breaks than a newline
+#
+# This does not validate the rest: brackets in a flow value are only counted, so
+# `[a}` passes. Compose rejects such a file, and then nothing starts.
 read_base_app() {
     LC_ALL=C awk '
         function unclear(why) {
@@ -286,16 +298,19 @@ read_base_app() {
             } else if (v ~ /^[?]( |$)/ || v ~ /^[]}|>%@`,]/) unclear("unsupported YAML syntax")
             else kind = "whole"
         }
-        # A plain or quoted value of an app key, without quotes or a comment.
-        function bare(v) {
-            if (v ~ /^#/) return ""
-            sub(/ +#.*$/, "", v)
+        # The word an app key holds, without quotes or a comment.
+        function word(name, v) {
+            sub(/(^| +)#.*$/, "", v)
             if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)
+            if (v !~ "^([A-Za-z0-9][A-Za-z0-9._/:@-]*)?$") unclear("`" name "` is not a plain word")
             return v
         }
         BEGIN { block = -1; done = -1; service_depth = key_depth = -1 }
-        index($0, "\r") || index($0, "\302\205") || index($0, "\342\200\250") || index($0, "\342\200\251") {
-            unclear("a line break other than a newline")
+        {
+            text = $0
+            gsub(/\t/, "", text)
+            if (text ~ /[[:cntrl:]]|\302[\200-\237]|\342\200[\250\251]/)
+                unclear("a control character or a line break other than a newline")
         }
         /^ *$/ { next }
         {
@@ -369,7 +384,11 @@ read_base_app() {
         seen[key]++ { unclear("`" key "` twice in the app service") }
         key == "<<" || key == "extends" { print "inherits" }
         key == "build" { print "build" }
-        key == "image" || key == "pull_policy" { print key " " bare(value) }
+        key == "profiles" { unclear("`profiles` can leave the app service out") }
+        key == "image" || key == "pull_policy" {
+            value = word(key, value)
+            print key " " value
+        }
         END { if (!stopped && !apps) print "unclear no app service" }
     ' "$BASE_FILE"
 }
