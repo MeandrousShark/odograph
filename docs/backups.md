@@ -3,7 +3,9 @@
 How to back up the database, check and restore a backup, and keep `.env`
 safe. Run the commands from the installation directory, the one holding
 `compose.yaml`. The scripts use `docker compose`, or `podman-compose` when
-Docker is absent; set `COMPOSE_CMD` to choose.
+Docker is absent; set `COMPOSE_CMD` to choose. On a host with both Docker and
+Podman, a Podman operator sets `COMPOSE_CMD=podman-compose` for the backup and
+restore scripts, matching the command the app is started with.
 
 ## What the archive covers, and what it doesn't
 
@@ -72,18 +74,25 @@ A restore needs an empty database: a new install, or a fresh Compose project
 as in [Disaster recovery](#disaster-recovery). Use the checkout of the
 release that made the backup, or of the release you are upgrading to.
 Compose never pulls the app image, and the restore runs it, so verify it
-first:
+first. Each command runs only if the one before it succeeded:
 
 ```sh
-docker compose stop app
-docker compose up -d db
-scripts/verify_image.sh
-scripts/restore_database.sh backups/mileage-20260719T030000Z.dump && docker compose up -d app
+docker compose stop app &&
+  docker compose up -d db &&
+  scripts/verify_image.sh &&
+  scripts/restore_database.sh backups/mileage-20260719T030000Z.dump &&
+  docker compose up -d app
 ```
 
-A [minimal Compose installation](install-compose.md#add-these-later) skips
-`verify_image.sh`, since its `compose.yaml` pulls the pinned image, and runs
-`./restore_database.sh`.
+An install that [follows `v1`](upgrading.md#track-v1) adds `--track v1` to
+`verify_image.sh`, which also moves it to the newest 1.x release. A
+[minimal Compose installation](install-compose.md#add-these-later) runs its
+downloaded `./restore_database.sh`, and `./verify_image.sh --track v1` if it
+follows `v1`. Without an override it leaves out the verify line, since its
+`compose.yaml` pulls an image pinned by digest. Going back to an earlier
+release is different for all of them: follow
+[Rollback](upgrading.md#rollback), where every install pins and verifies that
+release.
 
 The script refuses to run while the app is running or its state is unclear,
 and refuses a database that already holds application data. It checks the
@@ -91,8 +100,9 @@ archive's `.sha256` first, which must sit beside it. It refuses an archive
 newer than the installed release before changing anything; use the release that
 made the backup, or a later one. The data loads in one transaction. It then
 recreates the restricted roles and validates the security contract, and prints
-the restored schema version. Starting the app runs any migrations the release
-adds.
+the restored schema version. Do not let a backup job write the same file
+meanwhile: the script refuses an archive that changed after it was checked.
+Starting the app runs any migrations the release adds.
 
 If the load fails, the script checks the database and says which applies:
 
@@ -102,10 +112,11 @@ If the load fails, the script checks the database and says which applies:
   again. If it refuses because the database is not empty, restore into a new
   project as in [Disaster recovery](#disaster-recovery).
 
-If the script reports that data was restored but security validation failed,
-the restore did not succeed. Keep the app stopped and restore into another
-fresh database with the matching release. Do not loosen permissions or
-row-level security to get past it.
+If the script reports that data was restored but security validation or signing
+out old sessions failed, or that the archive changed while it was loading, the
+restore did not succeed. Keep the app stopped and restore into another fresh
+database with the matching release. Do not loosen permissions or row-level
+security to get past it.
 
 A restore signs out every browser and signed-in app and revokes open
 invitations, email confirmations and password reset links. Passwords and
@@ -182,7 +193,9 @@ leave the old volume untouched until the new one checks out.
    to a new unused value, such as `odograph-recovery` (replace the line, or
    add one if there is none), then run `unset COMPOSE_PROJECT_NAME`.
    Scheduled backups and every later Compose command use the new project.
-3. Restore into it as in [Restoring](#restoring).
+3. Restore into it as in [Restoring](#restoring). To go back to an earlier
+   release instead, do step 1 of [Rollback](upgrading.md#rollback), which
+   downloads the scripts it uses, then continue from its step 3.
 4. Check `curl -fsS http://127.0.0.1:8077/healthz`, sign in, look over
    recent trips, and send a test point
    ([Verify your setup](owntracks.md#verify-your-setup)).

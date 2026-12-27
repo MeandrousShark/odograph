@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import subprocess
+import textwrap
 import unicodedata
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -321,6 +323,186 @@ def test_certificate_identity_regexp_scanner_rejects_loose_patterns(tmp_path):
     errors = _identity_regexp_errors(tmp_path, [*loose, "exact.md"])
 
     assert [error.split(":", 1)[0] for error in errors] == list(loose)
+
+
+def _section(relative: str, heading: str) -> str:
+    text = (ROOT / relative).read_text(encoding="utf-8")
+    level = heading.split(" ", 1)[0]
+    body = text.split(f"\n{heading}\n", 1)[1]
+    return re.split(rf"^#{{1,{len(level)}}} ", body, maxsplit=1, flags=re.MULTILINE)[0]
+
+
+@pytest.mark.parametrize("heading", [
+    "### Database image security rebuilds", "### Upgrading the PostGIS database image",
+])
+def test_database_image_changes_record_the_running_image_before_the_app_stops(heading):
+    before_stop = _section("docs/upgrading.md", heading).split("docker compose stop app", 1)[0]
+    assert "Record the running app image as [above](#before-any-upgrade)" in " ".join(before_stop.split())
+
+
+def _sh_blocks(text: str) -> list[str]:
+    return [textwrap.dedent(block) for block in re.findall(r"^ *```sh\n(.*?)^ *```$", text, re.MULTILINE | re.DOTALL)]
+
+
+def _unchained_starts(block: str) -> list[str]:
+    """Starts of the app that a failed image check before them would not stop."""
+    if re.search(r"^\($\n\s+set -e", block, re.MULTILINE):
+        return []
+    checked = False
+    offenders = []
+    for command in re.split(r"(?<!&&)(?<!\\)\n", block):
+        if command.lstrip().startswith("#"):
+            continue
+        # Within one `&&` chain a failed check stops the rest.
+        if checked and re.search(r"compose up -d(?! db\b)", command):
+            offenders.append(command.strip())
+        checked = checked or bool(re.search(r"verify_image\.sh(\s|$)|docker pull \S*odograph:v1\b", command))
+    return offenders
+
+
+def test_guides_start_the_app_only_if_the_image_check_passed():
+    checking = 0
+    for relative in PUBLIC_MARKDOWN:
+        for block in _sh_blocks((ROOT / relative).read_text(encoding="utf-8")):
+            assert _unchained_starts(block) == [], relative
+            checking += "verify_image.sh" in block and "up -d" in block
+    assert checking >= 4
+
+
+@pytest.mark.parametrize(("block", "chained"), [
+    ("scripts/verify_image.sh &&\n  docker compose up -d\n", True),
+    ("(\n    set -e\n    scripts/verify_image.sh\n    docker compose up -d\n)\n", True),
+    ("scripts/verify_image.sh\ndocker compose up -d db\n", True),
+    ("scripts/verify_image.sh\ndocker compose up -d\n", False),
+    ("scripts/verify_image.sh && echo ok\ndocker compose up -d\n", False),
+    ("scripts/verify_image.sh --track v1\npodman-compose up -d app\n", False),
+])
+def test_the_chaining_check_tells_a_stopped_start_from_a_free_one(block, chained):
+    assert (_unchained_starts(block) == []) is chained
+
+
+_FAKE_ENGINE = r"""#!/bin/sh
+case "$*" in
+    "compose ps -q app") printf '%s' "$FAKE_APP" ;;
+    "inspect --format "*) [ -n "$4" ] && [ -z "$FAKE_INSPECT_FAILS" ] || exit 1; echo sha256:image ;;
+    "image inspect --format "*) [ -n "$5" ] || exit 1; printf '%s\n' "$FAKE_RECORD" ;;
+    *) exit 90 ;;
+esac
+"""
+_RECORD = "v1.9.0 sha256:" + "a" * 64 + " sha256:" + "b" * 64 + ' {"Cmd":["serve"]}'
+
+
+def _record_and_compare_blocks() -> tuple[str, str]:
+    record = [block for block in _sh_blocks(_section("docs/upgrading.md", "## Before any upgrade"))
+              if "> backups/pre-upgrade.image" in block]
+    compare = [block for block in _sh_blocks(_section("docs/upgrading.md", "## Rollback")) if "same image" in block]
+    assert len(record) == len(compare) == 1
+    return record[0], compare[0]
+
+
+def _run_block(tmp_path, block: str, *, app="c1", record=_RECORD, inspect_fails=""):
+    (tmp_path / "bin").mkdir(exist_ok=True)
+    engine = tmp_path / "bin" / "docker"
+    engine.write_text(_FAKE_ENGINE)
+    engine.chmod(0o755)
+    return subprocess.run(["sh"], input=block, cwd=tmp_path, capture_output=True, text=True, timeout=30, env={
+        "PATH": f"{tmp_path / 'bin'}:/usr/bin:/bin", "FAKE_APP": app, "FAKE_RECORD": record,
+        "FAKE_INSPECT_FAILS": inspect_fails})
+
+
+BROKEN_INSPECTS = [{"app": ""}, {"app": "c1\nc2"}, {"inspect_fails": "1"}, {"record": ""}, {"record": "v1.9.0"},
+                   {"record": _RECORD.removeprefix("v1.9.0")}, {"record": _RECORD.split(" {")[0]}]
+
+
+@pytest.mark.parametrize("broken", BROKEN_INSPECTS)
+def test_recording_the_running_image_saves_a_whole_record_or_none(tmp_path, broken):
+    record, _ = _record_and_compare_blocks()
+
+    result = _run_block(tmp_path, record)
+    assert (result.returncode, result.stdout) == (0, "v1.9.0\n")
+    assert (tmp_path / "backups/pre-upgrade.image").read_text() == _RECORD + "\n"
+
+    # An older record must not pass for a new one either.
+    assert _run_block(tmp_path, record, **broken).returncode != 0
+    assert not (tmp_path / "backups/pre-upgrade.image").exists()
+
+
+def test_the_podman_lookup_finds_one_running_container_or_says_so(tmp_path):
+    record, _ = _record_and_compare_blocks()
+    lookup, = [block for block in _sh_blocks(_section("docs/upgrading.md", "## Before any upgrade"))
+               if block.startswith('app="$(podman ')]
+    block = record.replace('app="$(docker compose ps -q app)"\n', lookup)
+    assert block != record
+    (tmp_path / "bin").mkdir()
+    for name, body in {
+        "podman-compose": "echo 1a; echo 2b; echo 3c",
+        # The template prints an empty line for every other container.
+        "podman": 'printf "\\n%b\\n" "$FAKE_APP"',
+    }.items():
+        (tmp_path / "bin" / name).write_text(f"#!/bin/sh\n{body}\n")
+        (tmp_path / "bin" / name).chmod(0o755)
+
+    assert _run_block(tmp_path, block, app="2b").stdout == "v1.9.0\n"
+    for wrong in ("", "1a\\n2b"):
+        result = _run_block(tmp_path, block, app=wrong)
+        assert result.returncode == 1
+        assert result.stderr == "error: need exactly one running app container\n"
+
+
+def test_comparing_the_rolled_back_image_needs_two_equal_records(tmp_path):
+    _, compare = _record_and_compare_blocks()
+    (tmp_path / "backups/rollback").mkdir(parents=True)
+    saved = tmp_path / "backups/pre-upgrade.image"
+
+    saved.write_text(_RECORD + "\n")
+    assert _run_block(tmp_path, compare).stdout == "same image\n"
+    for wrong in (*BROKEN_INSPECTS, {"record": _RECORD.replace("v1.9.0", "v1.9.1")},
+                  {"record": _RECORD.replace("serve", "other")}):
+        result = _run_block(tmp_path, compare, **wrong)
+        assert result.returncode != 0 and "same image" not in result.stdout
+    # Two failures are not equal records.
+    saved.write_text("\n")
+    result = _run_block(tmp_path, compare, record="")
+    assert result.returncode != 0 and "same image" not in result.stdout
+
+
+def test_every_upgrade_block_stops_at_the_first_failed_command():
+    for block in _sh_blocks((ROOT / "docs/upgrading.md").read_text(encoding="utf-8")):
+        if block.startswith("(\n    set -e"):
+            assert block.endswith("\n)\n")
+            continue
+        commands = [line for line in re.split(r"(?<!&&)(?<!\\)\n", block.strip()) if not line.startswith("#")]
+        assert len(commands) == 1, block
+
+
+def test_no_guide_block_hides_a_failed_command_in_a_comparison():
+    """`set -e` sees neither a failure inside `test "$(...)"` nor one before a pipe."""
+    for relative in ("docs/upgrading.md", "docs/backups.md", "docs/install-compose.md"):
+        for block in _sh_blocks((ROOT / relative).read_text(encoding="utf-8")):
+            assert not re.search(r'\btest [^\n]*"\$\(', block), relative
+            assert not re.search(r"\| *(diff|tee)\b", block), relative
+
+
+def test_going_back_never_starts_the_old_volume_while_the_override_follows_v1():
+    """The `v1` tag has moved by then, so the old project would be migrated."""
+    section = _section("docs/upgrading.md", "### Upgrading the PostGIS database image")
+    going_back = " ".join(section.split("\nTo go back, ", 1)[1].split())
+    assert "An install that follows `v1` must not start the old project" in going_back
+    assert "[Rollback](#rollback)" in going_back
+
+    steps = _section("docs/upgrading.md", "## Rollback")
+    unpinned = steps.index("remove its `image` and")
+    verified = steps.index("backups/rollback/verify_image.sh &&")
+    assert unpinned < verified < steps.index("docker compose up -d")
+
+
+def test_disaster_recovery_downloads_the_scripts_that_rollback_runs():
+    first_step = _section("docs/upgrading.md", "## Rollback").split("\n2. ", 1)[0]
+    for script in ("verify_image.sh", "restore_database.sh"):
+        assert f"-o backups/rollback/{script} " in first_step
+    recovery = " ".join(_section("docs/backups.md", "## Disaster recovery").split())
+    assert "do step 1 of [Rollback](upgrading.md#rollback)" in recovery
+    assert "then continue from its step 3" in recovery
 
 
 def test_nginx_example_replaces_x_forwarded_for_with_the_connecting_address():

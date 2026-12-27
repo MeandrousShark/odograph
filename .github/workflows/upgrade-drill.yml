@@ -39,9 +39,12 @@ defaults:
   run:
     shell: bash
 
+# Only a pull request run is replaced by a newer one. The release gate needs
+# the drill of one exact commit, so any other run gets a group of its own, as
+# in the preflight that calls this workflow.
 concurrency:
-  group: upgrade-drill-${{ inputs.evidence-name || 'upgrade-drill' }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: upgrade-drill-${{ inputs.evidence-name || 'upgrade-drill' }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   bases:

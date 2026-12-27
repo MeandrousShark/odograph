@@ -296,7 +296,9 @@ FUNCTION_OWNERS = {spec.signature: spec.owner for spec in FUNCTION_SPECS}
 # Superseded by migration 034 but never dropped. A --no-privileges restore
 # recreates it with PostgreSQL's default PUBLIC EXECUTE.
 LEGACY_ISSUE_FUNCTION = "public.issue_member_invitation(bigint,text,text)"
+# A restore adds the minimum plus a random part below the spread.
 RESTORE_AUTH_VERSION_STEP = 1_000_000_000
+RESTORE_AUTH_VERSION_SPREAD = 2**48
 PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
 SEQUENCE_PRIVILEGES = ("USAGE", "SELECT", "UPDATE")
 STATE_TABLES = ("managed_role_state", "recovery_metadata")
@@ -589,10 +591,13 @@ async def _revoke_restored_security_state(conn) -> None:
 
     Versions issued after the backup may already be higher than the restored
     value, so one increment could revive a later-revoked cookie. The large
-    step moves past any version a real account could have reached since.
+    step moves past any version a real account could have reached since. Its
+    random part gives two restores of one archive different versions, so a
+    session from one does not work after the other.
     """
+    step = RESTORE_AUTH_VERSION_STEP + secrets.randbelow(RESTORE_AUTH_VERSION_SPREAD)
     await conn.execute(
-        "UPDATE public.accounts SET auth_version = auth_version + %s", (RESTORE_AUTH_VERSION_STEP,))
+        "UPDATE public.accounts SET auth_version = auth_version + %s", (step,))
     for table in ("invitations", "email_challenges"):
         cur = await conn.execute("SELECT to_regclass(%s)", ("public." + table,))
         if (await cur.fetchone())[0] is not None:

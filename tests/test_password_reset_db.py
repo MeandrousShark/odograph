@@ -455,6 +455,14 @@ def test_restore_finalization_ends_sessions_and_revokes_lifecycle_tokens():
         # is left behind.
         for account_id, version in before.items():
             assert after[account_id] >= version + 1_000_000_000
+        # A second restore of the same data moves on by a different amount.
+        await finalize_application_restore(TEST_DB)
+        async with owner.connection() as conn:
+            cur = await conn.execute("SELECT id,auth_version FROM accounts ORDER BY id")
+            again = dict(await cur.fetchall())
+        for account_id, version in before.items():
+            assert again[account_id] - after[account_id] >= 1_000_000_000
+            assert again[account_id] - after[account_id] != after[account_id] - version
         async with application_role_pools(TEST_DB) as restored:
             async with restored.control.connection() as conn:
                 assert not await password_reset_usable(conn, reset_token)

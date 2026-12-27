@@ -929,10 +929,11 @@ setup_local_admin() {
     [ "$status" = "303" ]
 }
 
+# The optional third argument is the cookie jar that keeps the new session.
 login_local_admin() {
-    local email="$1" password="$2"
-    local jar html csrf status
-    jar="$(mktemp "$SCRATCH/http/login-cookies.XXXXXX")"
+    local email="$1" password="$2" jar="${3:-}"
+    local html csrf status
+    [ -n "$jar" ] || jar="$(mktemp "$SCRATCH/http/login-cookies.XXXXXX")"
     html="$(mktemp "$SCRATCH/http/login-get.XXXXXX")"
     curl -sS -m 8 -c "$jar" -o "$html" "${BASE_URL}/login"
     csrf="$(csrf_from_html "$html")"
@@ -944,6 +945,110 @@ login_local_admin() {
         --data-urlencode "csrf_token=${csrf}" \
         "${BASE_URL}/login/local")"
     [ "$status" = "303" ]
+}
+
+# The archive is restored twice, both times finalized by the base release. A
+# session signed in before the backup or between the restores must not work
+# after a later one, though the session secret never changes. Accounts and
+# their versions exist from schema 20 on.
+tracks_account_versions() { [ "$BASE_SCHEMA_VERSION" -ge 20 ]; }
+
+capture_account_versions() {
+    db_query "$1" "SELECT id, auth_version FROM accounts ORDER BY id" > "$2"
+}
+
+# Fails unless both files name the same accounts and every version in the
+# second is at least 1,000,000,000 above the first.
+account_versions_advanced() {
+    awk -F '|' '
+        NF != 2 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ { bad = 1; next }
+        FNR == NR { before[$1] = $2; expected++; next }
+        !($1 in before) || $2 - before[$1] < 1000000000 { bad = 1 }
+        { seen++ }
+        END { exit bad || !expected || seen != expected }
+    ' "$1" "$2"
+}
+
+# Fails when any account has the same version in both files.
+account_versions_differ() {
+    awk -F '|' '
+        FNR == NR { first[$1] = $2 ""; next }
+        first[$1] == $2 "" { same = 1 }
+        END { exit same }
+    ' "$1" "$2"
+}
+
+# Prints accepted, refused or the unexpected status of a signed-in page.
+session_state() {
+    local status
+    status="$(curl -sS -m 8 -b "$1" -o /dev/null -w '%{http_code}' "${BASE_URL}/")" || return 1
+    case "$status" in
+        200) echo accepted ;;
+        302|303|307|401) echo refused ;;
+        *) echo "HTTP $status" ;;
+    esac
+}
+
+# API credentials exist from schema 48 on.
+issues_api_credentials() { [ "$BASE_SCHEMA_VERSION" -ge 48 ]; }
+
+# Signs a synthetic app in with the base release's own code and refreshes it
+# once, then keeps the usable pair for curl in $1.header and $1.json.
+issue_api_credentials() {
+    (
+        umask 077
+        compose_base exec -T app python - api-credentials "$ADMIN_EMAIL" > "$1" <<'PYEOF'
+import asyncio
+import json
+import os
+import sys
+
+from app.account_context import control_connection
+from app.accounts import get_account_by_email
+from app.api_grants import create_grant, refresh_grant
+from app.application_roles import application_role_pools
+
+async def main():
+    async with application_role_pools(os.environ["DATABASE_URL"]) as pools:
+        async with control_connection(pools.control) as conn:
+            account = await get_account_by_email(conn, sys.argv[2])
+            issued = await create_grant(conn, account["id"], account["auth_version"], "upgrade drill")
+            tokens = (await refresh_grant(conn, issued.refresh_token)).tokens
+    print("Authorization: Bearer " + tokens.access_token)
+    print(json.dumps({"grant_type": "refresh_token", "refresh_token": tokens.refresh_token}))
+
+asyncio.run(main())
+PYEOF
+        sed -n 1p "$1" > "$1.header"
+        sed -n 2p "$1" > "$1.json"
+        rm -f -- "$1"
+        [ -s "$1.header" ] && [ -s "$1.json" ]
+    )
+}
+
+# Prints accepted, refused or the unexpected status of an API access token.
+api_access_state() {
+    local status
+    status="$(curl -sS -m 8 -H "@$1.header" -o /dev/null -w '%{http_code}' "${BASE_URL}/api/v1/me")" || return 1
+    case "$status" in
+        200) echo accepted ;;
+        401) echo refused ;;
+        *) echo "HTTP $status" ;;
+    esac
+}
+
+# The same for its refresh token. An accepted one is spent by the check. An
+# access token expires within minutes, a refresh token does not, so only this
+# shows that a restore ended the sign-in.
+api_refresh_state() {
+    local status
+    status="$(curl -sS -m 8 -H 'Content-Type: application/json' --data "@$1.json" \
+        -o /dev/null -w '%{http_code}' "${BASE_URL}/api/v1/auth/token")" || return 1
+    case "$status" in
+        200) echo accepted ;;
+        400) echo refused ;;
+        *) echo "HTTP $status" ;;
+    esac
 }
 
 login_page_offers_oidc() {
@@ -1374,6 +1479,25 @@ step3_manifest_before() {
     print_detector_watermark "$BASE_DIR" "step 3"
     capture_manifest "$BASE_DIR" "$SCRATCH/manifest-before.txt"
     step_pass "step 3: captured the semantic manifest before backup"
+    if tracks_account_versions; then
+        capture_account_versions "$BASE_DIR" "$SCRATCH/versions-archived.txt"
+        login_local_admin "$ADMIN_EMAIL" "$ADMIN_PASSWORD" "$SCRATCH/http/session-before-backup" \
+            || step_fail "step 3: local admin sign-in before the backup failed"
+        [ "$(session_state "$SCRATCH/http/session-before-backup")" = accepted ] \
+            || step_fail "step 3: the session signed in before the backup does not work"
+    fi
+    if issues_api_credentials; then
+        issue_api_credentials "$SCRATCH/http/api-before-backup" \
+            || step_fail "step 3: could not issue API credentials before the backup"
+        [ "$(api_access_state "$SCRATCH/http/api-before-backup")" = accepted ] \
+            || step_fail "step 3: the API credentials issued before the backup do not work"
+        # Shows that the refresh request itself works, so that a later refusal
+        # means something. The check spends the token, hence a separate pair.
+        issue_api_credentials "$SCRATCH/http/api-control" \
+            || step_fail "step 3: could not issue the control API credentials"
+        [ "$(api_refresh_state "$SCRATCH/http/api-control")" = accepted ] \
+            || step_fail "step 3: a live API refresh token was not accepted"
+    fi
 }
 
 step4_backup_and_verify() {
@@ -1401,6 +1525,11 @@ step5_destroy_and_restore() {
     capture_manifest "$BASE_DIR" "$SCRATCH/manifest-after-restore.txt"
     assert_manifests_equal "$SCRATCH/manifest-before.txt" "$SCRATCH/manifest-after-restore.txt" \
         "step 5: semantic manifest matches after destroy + fresh-volume restore"
+    if tracks_account_versions; then
+        capture_account_versions "$BASE_DIR" "$SCRATCH/versions-first-restore.txt"
+        account_versions_advanced "$SCRATCH/versions-archived.txt" "$SCRATCH/versions-first-restore.txt" \
+            || step_fail "step 5: the restore did not advance every account version by at least 1,000,000,000"
+    fi
 }
 
 step6_post_restore_check() {
@@ -1414,6 +1543,26 @@ step6_post_restore_check() {
 
     login_local_admin "$ADMIN_EMAIL" "$ADMIN_PASSWORD" \
         || step_fail "step 6: local admin sign-in failed after restore"
+    if tracks_account_versions; then
+        [ "$(session_state "$SCRATCH/http/session-before-backup")" = refused ] \
+            || step_fail "step 6: a session from before the backup was not refused after the restore"
+        login_local_admin "$ADMIN_EMAIL" "$ADMIN_PASSWORD" "$SCRATCH/http/session-between-restores" \
+            || step_fail "step 6: local admin sign-in between the restores failed"
+        [ "$(session_state "$SCRATCH/http/session-between-restores")" = accepted ] \
+            || step_fail "step 6: the session signed in between the restores does not work"
+        step_pass "step 6: the restore advanced every account version and ended the session from before the backup"
+    fi
+    if issues_api_credentials; then
+        [ "$(api_access_state "$SCRATCH/http/api-before-backup")" = refused ] \
+            || step_fail "step 6: an API access token from before the backup was not refused after the restore"
+        [ "$(api_refresh_state "$SCRATCH/http/api-before-backup")" = refused ] \
+            || step_fail "step 6: an API refresh token from before the backup was not refused after the restore"
+        issue_api_credentials "$SCRATCH/http/api-between-restores" \
+            || step_fail "step 6: could not issue API credentials between the restores"
+        [ "$(api_access_state "$SCRATCH/http/api-between-restores")" = accepted ] \
+            || step_fail "step 6: the API credentials issued between the restores do not work"
+        step_pass "step 6: the restore ended the API credentials from before the backup"
+    fi
 
     before="$(count_points "$BASE_DIR" "$POSTRESTORE_DEVICE")"
     ingest_one_point "$INGEST_PASSWORD" "$POSTRESTORE_DEVICE" \
@@ -1651,7 +1800,7 @@ step7_upgrade() {
 }
 
 step8_rollback() {
-    local v mig has_accounts oidc_relation local_admin_relation local_admin_count
+    local v mig has_accounts oidc_relation local_admin_relation local_admin_count session credentials
     local base_image candidate_image
     if [ "$DATABASE_IMAGE_MODE" = swap ]; then
         step8_database_image_swap_back
@@ -1674,9 +1823,32 @@ step8_rollback() {
     fi
     run_install_script "$BASE_DIR" "$CAND_DIR/scripts/restore_database.sh" "$BACKUP_ARCHIVE" \
         || step_fail "step 8: restore_database.sh failed restoring the pre-upgrade archive"
+    if tracks_account_versions; then
+        capture_account_versions "$BASE_DIR" "$SCRATCH/versions-second-restore.txt"
+        account_versions_advanced "$SCRATCH/versions-archived.txt" "$SCRATCH/versions-second-restore.txt" \
+            || step_fail "step 8: the restore did not advance every account version by at least 1,000,000,000"
+        account_versions_differ "$SCRATCH/versions-first-restore.txt" "$SCRATCH/versions-second-restore.txt" \
+            || step_fail "step 8: two restores of one archive gave an account the same version"
+    fi
 
     start_base_app app
     wait_for_healthz 120 || step_fail "step 8: rolled-back base app did not become healthy"
+    if tracks_account_versions; then
+        for session in session-before-backup session-between-restores; do
+            [ "$(session_state "$SCRATCH/http/$session")" = refused ] \
+                || step_fail "step 8: $session was not refused after the second restore"
+        done
+        step_pass "step 8: the second restore gave every account another version and ended every earlier session"
+    fi
+    if issues_api_credentials; then
+        for credentials in api-before-backup api-between-restores; do
+            [ "$(api_access_state "$SCRATCH/http/$credentials")" = refused ] \
+                || step_fail "step 8: the $credentials access token was not refused after the second restore"
+            [ "$(api_refresh_state "$SCRATCH/http/$credentials")" = refused ] \
+                || step_fail "step 8: the $credentials refresh token was not refused after the second restore"
+        done
+        step_pass "step 8: the second restore ended all earlier API credentials"
+    fi
 
     v="$(schema_version "$BASE_DIR")"
     mig="$(migration_count "$BASE_DIR")"
