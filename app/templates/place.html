@@ -32,42 +32,7 @@
 
   <div id="place-map" class="place-map"></div>
 
-  <div class="summary-tiles place-summary">
-    <div class="summary-tile"><span>Trips</span><strong>{{ totals.trip_count }}</strong></div>
-    <div class="summary-tile"><span>Arrivals</span><strong>{{ totals.arrivals }}</strong></div>
-    <div class="summary-tile"><span>Departures</span><strong>{{ totals.departures }}</strong></div>
-    <div class="summary-tile summary-tile-total"><span>Miles</span><strong>{{ totals.total_m | mi }} mi</strong></div>
-    {% if totals.unclassified_m %}
-    <div class="summary-tile"><span>Unclassified miles</span><strong>{{ totals.unclassified_m | mi }} mi</strong></div>
-    {% endif %}
-  </div>
-  <p class="muted">Trips in {{ year }} that start or end here, all categories, without trips marked Not one of my vehicles. A trip from and to {{ place.name }} counts once, as one arrival and one departure.</p>
-
-  {% if report.trip_count %}
-  <section class="place-report" aria-labelledby="place-report-heading">
-    <h2 id="place-report-heading">Report for these trips</h2>
-    {% include "_report_summary.html" %}
-    {% include "_report_notes.html" %}
-  </section>
-  {% endif %}
-
-  <section class="place-rules" aria-labelledby="place-rules-heading">
-    <h2 id="place-rules-heading">Auto-tag rules</h2>
-    {% if rules %}
-    <div class="settings-table-scroll">
-    <table class="settings-table">
-      <thead><tr><th>Side A</th><th>Side B</th><th>Category</th></tr></thead>
-      <tbody>
-        {% for rule in rules %}
-        <tr><td>{{ rule.a_desc }}</td><td>{{ rule.b_desc }}</td><td>{{ rule.category | capitalize }}</td></tr>
-        {% endfor %}
-      </tbody>
-    </table>
-    </div>
-    {% else %}
-    <p class="muted">No auto-tag rule names {{ place.name }} or the {{ place.kind | capitalize }} kind.</p>
-    {% endif %}
-  </section>
+  {% include "_place_year_summary.html" %}
 
   <section class="place-trips" aria-labelledby="place-trips-heading">
     <div class="place-trips-header">
@@ -75,7 +40,9 @@
       <a class="control control-secondary" href="{{ archive_url }}">Open in Trips</a>
     </div>
     {% if trips %}
-    <div class="trip-archive-row-list">
+    {# Every row action inherits these, so its answer can carry this page's
+       figures too. The names differ from fields the row's own requests use. #}
+    <div class="trip-archive-row-list" hx-vals='{"place_page": {{ place.id }}, "place_page_year": {{ year }}}'>
       <div class="trip-archive-row-header" aria-hidden="true">
         <span class="trip-archive-row-header-select"></span>
         <span class="trip-archive-row-header-time">Date &amp; time</span>

@@ -183,6 +183,39 @@ def test_time_mode_clips_stays_to_the_range_and_ignores_trip_filters():
     _run(check)
 
 
+def test_overlapping_stays_from_two_devices_count_the_elapsed_time_once():
+    async def check(state):
+        async with state.pools[state.owner].connection() as conn:
+            phone, tablet = await _device(conn, "heat phone"), await _device(conn, "heat tablet")
+            # Overlap: 9:00 to 11:00 and 10:00 to 12:00 is 3 h, in one cell.
+            await _stay(conn, phone, _local(2025, 3, 10, 9), _local(2025, 3, 10, 11), C1)
+            await _stay(conn, tablet, _local(2025, 3, 10, 10), _local(2025, 3, 10, 12), C2)
+            # Apart from those, so it adds: 1 h.
+            await _stay(conn, tablet, _local(2025, 3, 10, 14), _local(2025, 3, 10, 15), C1)
+            # Both parked across the start of the range: 2 h inside, once.
+            await _stay(conn, phone, _local(2025, 2, 28, 20), _local(2025, 3, 1, 1), A)
+            await _stay(conn, tablet, _local(2025, 2, 28, 22), _local(2025, 3, 1, 2), A)
+            # The same hours in another cell are that cell's own.
+            await _stay(conn, tablet, _local(2025, 3, 10, 9), _local(2025, 3, 10, 11), B)
+            # Rounded after the merge: 0.4 s twice, apart, is 1 s.
+            for hour in (9, 10):
+                await _stay(conn, phone, _local(2025, 3, 12, hour), _local(2025, 3, 12, hour, 0, 0, 400000), D)
+        body = await _heat(state, **MARCH, mode="time")
+        assert body["cells"] == _cells([_C_LAT, _C_LON, 4 * 3600], _cell(A, 7200), _cell(B, 7200), _cell(D, 1))
+    _run(check)
+
+
+def test_a_stay_that_ends_before_it_starts_is_left_out():
+    async def check(state):
+        async with state.pools[state.owner].connection() as conn:
+            device = await _device(conn, "heat phone")
+            await _stay(conn, device, _local(2025, 3, 10, 11), _local(2025, 3, 10, 10), A)
+            await _stay(conn, device, _local(2025, 3, 10, 11), _local(2025, 3, 10, 10), B)
+            await _stay(conn, device, _local(2025, 3, 11, 9), _local(2025, 3, 11, 10), A)
+        assert (await _heat(state, **MARCH, mode="time"))["cells"] == [_cell(A, 3600)]
+    _run(check)
+
+
 def test_defaults_validation_and_the_places_context(monkeypatch):
     contexts = []
     original = app.ui.places.render_page

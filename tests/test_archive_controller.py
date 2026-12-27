@@ -398,6 +398,11 @@ const htmx = {
   ajax(method, url, options) { requests.push({ method, url, options }); },
 };
 const bulkFetchCalls = [];
+// The Review count the archive reads from each bulk response.
+const reviewCounts = [];
+if (scenario.reviewCount !== undefined) {
+  window.ReviewCount = { update: (header) => { reviewCounts.push(header("X-Review-Count")); } };
+}
 let resolveBulkFetch = null;
 let resolveCategoryErrorJson = null;
 let categoryPostCount = 0;
@@ -506,7 +511,10 @@ const context = {
   queueMicrotask,
   setTimeout: window.setTimeout,
   clearTimeout: window.clearTimeout,
-  fetch,
+  fetch: scenario.reviewCount === undefined ? fetch : async (...args) => ({
+    headers: { get: (name) => (name === "X-Review-Count" ? scenario.reviewCount : null) },
+    ...await fetch(...args),
+  }),
 };
 window.window = window;
 vm.createContext(context);
@@ -1011,6 +1019,7 @@ function completeCategoryRefresh() {
     result.controlsRestored = selectionBar.child === selectionActionControls;
     result.focusLog = focusLog.slice();
   }
+  result.reviewCounts = reviewCounts;
   process.stdout.write(JSON.stringify(result));
 })().catch((error) => {
   process.stderr.write(error.stack || String(error));
@@ -1484,3 +1493,9 @@ def test_navigation_cancels_a_queued_sheet_to_action_dialog_transition():
     assert result["actionDialogOpen"] is False
     assert result["controlsRestored"] is True
     assert result["focusLog"][-1] == "header"
+
+
+@pytest.mark.parametrize("action", ["bulk-delete", "category-action"])
+@pytest.mark.parametrize("count", ["0", None])
+def test_a_bulk_response_reaches_the_review_count_once(action, count):
+    assert _run(action, reviewCount=count)["reviewCounts"] == [count]

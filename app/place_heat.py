@@ -119,18 +119,24 @@ async def _visit_cells(conn, start: datetime, end: datetime, category: str, vehi
 
 
 async def _time_cells(conn, start: datetime, end: datetime) -> list[tuple]:
-    # A cell whose stays round to no whole second is dropped.
+    # Stays are per device, so overlapping ones in a cell are merged before
+    # they are summed. A cell whose stays round to no whole second is dropped.
     cur = await conn.execute(
-        "SELECT cell.lat_idx, cell.lon_idx, round(sum(EXTRACT(EPOCH FROM "
-        " LEAST(stays.ended_at, %s) - GREATEST(stays.started_at, %s))))::bigint AS seconds "
+        "SELECT merged.lat_idx, merged.lon_idx, "
+        " round(sum(EXTRACT(EPOCH FROM upper(span) - lower(span))))::bigint AS seconds "
+        "FROM (SELECT cell.lat_idx, cell.lon_idx, range_agg(tstzrange("
+        " GREATEST(stays.started_at, %s), LEAST(stays.ended_at, %s))) "
+        # A range that ends before it starts is an error, not an empty one.
+        " FILTER (WHERE stays.ended_at >= stays.started_at) AS spans "
         "FROM stays "
         "CROSS JOIN LATERAL (SELECT ST_Y(stays.centroid::geometry) AS lat, "
         " ST_X(stays.centroid::geometry) AS lon) pt "
         f"{_cell_sql('pt.lat', 'pt.lon')} "
         "WHERE stays.account_id = %s AND stays.started_at < %s AND stays.ended_at > %s "
-        "GROUP BY cell.lat_idx, cell.lon_idx HAVING round(sum(EXTRACT(EPOCH FROM "
-        " LEAST(stays.ended_at, %s) - GREATEST(stays.started_at, %s)))) > 0",
-        (end, start, account_id(conn), end, start, end, start),
+        "GROUP BY cell.lat_idx, cell.lon_idx) merged CROSS JOIN LATERAL unnest(merged.spans) AS span "
+        "GROUP BY merged.lat_idx, merged.lon_idx "
+        "HAVING round(sum(EXTRACT(EPOCH FROM upper(span) - lower(span)))) > 0",
+        (start, end, account_id(conn), end, start),
     )
     return await cur.fetchall()
 

@@ -144,13 +144,15 @@ A trip from and to the same place counts once, as one arrival and one
 departure; the trip and mile totals leave out **Not one of my vehicles** and
 include unclassified miles, which the report summary does not. Places and
 rules are edited in **Settings**. **Open in Trips** shows the year's trips in
-the archive, filtered by the place.
+the archive, filtered by the place. The trips can be tagged, edited and
+deleted there as in Trips, and the totals follow.
 
 Above the list, a heatmap shows where you go for the chosen dates.
 **Visits** counts trip starts and ends, filtered by category and vehicle as
 in Trips, and leaves out **Not one of my vehicles**. **Time spent** adds up
 the time you stayed in each spot, by dates only, since stays carry no
-vehicle or category. What the heatmap reveals is in the
+vehicle or category. Time when two of your devices were there together
+counts once. What the heatmap reveals is in the
 [privacy guide](privacy.md).
 
 ## Settings

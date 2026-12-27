@@ -70,11 +70,15 @@ def _undo(monkeypatch, kind: str):
     async def no_rows(conn):
         return []
 
+    async def review_count(conn):
+        return 1
+
     monkeypatch.setattr(review, "_trip_position", position)
     monkeypatch.setattr(review, "_apply_human_tag", apply_human_tag)
     monkeypatch.setattr(review, "_fetch_review_card", card)
     monkeypatch.setattr(review, "list_vehicles", no_rows)
     monkeypatch.setattr(review, "_fetch_recent_purposes", no_rows)
+    monkeypatch.setattr(review, "_fetch_review_count", review_count)
     request = SimpleNamespace(
         state=SimpleNamespace(account_pool=_Pool(), config=SimpleNamespace(display_tz=TZ)),
         app=SimpleNamespace(state=SimpleNamespace(

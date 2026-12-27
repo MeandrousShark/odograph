@@ -7,7 +7,7 @@ from starlette.responses import Response
 
 from app.auth import require_csrf, require_user
 from app.capacity_routes import mark_committed_write
-from app.page import render_page, render_template
+from app.page import _fetch_review_count, render_page, render_template
 from app.review_queue import next_review_trip, review_filter
 from app.trip_queries import TripFilter
 from app.trip_reads import fetch_route_geojson
@@ -28,6 +28,7 @@ from app.ui._common import (
     _place_param,
     _url_with_filters,
     parse_date_range,
+    set_review_count,
 )
 from app.ui.trips import _apply_human_tag, _delete_trip_in, _trip_position
 
@@ -290,9 +291,11 @@ def register(router: APIRouter) -> None:
                 except ManualTripValidationError:
                     raise HTTPException(status_code=400, detail="No such vehicle")
                 card = await _fetch_review_card(conn, filters, cursor=position)
-                return await _render_review_card(
+                response = await _render_review_card(
                     request, conn, "_review_card.html", card, from_, to, vehicle, q, place,
                 )
+                review_count = await _fetch_review_count(conn)
+            return set_review_count(response, review_count)
 
         @router.post("/review/{trip_id}/exclusion", dependencies=[Depends(require_csrf)])
         async def review_exclude_trip(
@@ -366,10 +369,12 @@ def register(router: APIRouter) -> None:
                 card = await _fetch_review_card(
                     conn, filters, cursor=position, inclusive=True,
                 )
-                return await _render_review_card(
+                response = await _render_review_card(
                     request, conn, "_review_card.html", card, from_, to, vehicle, q, place,
                     undo_notice=_UNDO_NOTICES[kind],
                 )
+                review_count = await _fetch_review_count(conn) if kind == "tag" else None
+            return set_review_count(response, review_count)
 
         @router.post("/review/{trip_id}/delete", dependencies=[Depends(require_csrf)])
         async def review_delete_trip(
@@ -393,6 +398,8 @@ def register(router: APIRouter) -> None:
             async with request.state.account_pool.connection() as conn:
                 position = await _delete_trip_in(conn, trip_id)
                 card = await _fetch_review_card(conn, filters, cursor=position)
-                return await _render_review_card(
+                response = await _render_review_card(
                     request, conn, "_review_card.html", card, from_, to, vehicle, q, place,
                 )
+                review_count = await _fetch_review_count(conn)
+            return set_review_count(response, review_count)

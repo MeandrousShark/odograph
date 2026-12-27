@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, Form, HTTPException, Path, Query, Request
 from psycopg import errors
 from psycopg.rows import dict_row
-from starlette.responses import JSONResponse, RedirectResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from app.account_context import account_id
 from app.capacity import owned_thread
@@ -68,6 +68,7 @@ from app.ui._common import (
     _url_with_filters,
     normalize_trip_label,
     parse_date_range,
+    set_review_count,
 )
 from app.ui.manual import (
     MANUAL_ROUTE_UNAVAILABLE_NOTICE,
@@ -76,6 +77,7 @@ from app.ui.manual import (
     parse_manual_trip_times,
 )
 from app.ui.expenses import _parse_expense_input
+from app.ui.places import PlacePageId, PlacePageYear, parse_place_page, read_after_write
 
 
 def _normalize_dashboard_week(request: Request, dashboard_week: str) -> str:
@@ -360,6 +362,11 @@ def _mark_archive_write(response: Response) -> Response:
     """
     response.headers["X-Archive-Write"] = "success"
     return response
+
+
+def _with_fragment(response: Response, fragment: str) -> Response:
+    """The rendered row, followed by an out-of-band fragment."""
+    return HTMLResponse(response.body + fragment.encode()) if fragment else response
 
 
 def _parse_archive_loaded_depth(raw: str, page_size: int) -> dict[tuple[int, int], int]:
@@ -886,7 +893,10 @@ def register(router: APIRouter) -> None:
             start_label: str | None = Form(None),
             end_label: str | None = Form(None),
             dashboard_week: Annotated[str, Form()] = "",
+            place_page: PlacePageId = None,
+            place_page_year: PlacePageYear = None,
         ):
+            page = await parse_place_page(request, place_page, place_page_year)
             dashboard_week = _normalize_dashboard_week(request, dashboard_week)
             exclusion = exclusion if isinstance(exclusion, str) else ""
             start_label, end_label = await _submitted_label_fields(
@@ -979,11 +989,11 @@ def register(router: APIRouter) -> None:
                 )
                 response.headers["HX-Refresh"] = "true"
                 return response
-            return _mark_archive_write(
-                await render_template(
-                    request, "_trip_archive_row.html", ctx
-                )
+            review_count, fragment = await read_after_write(
+                request, page, count=category != stored["category"],
             )
+            row = await render_template(request, "_trip_archive_row.html", ctx)
+            return set_review_count(_mark_archive_write(_with_fragment(row, fragment)), review_count)
 
         @router.post("/trips/{trip_id}/exclusion", dependencies=[Depends(require_csrf)])
         async def set_trip_exclusion(
@@ -1189,7 +1199,10 @@ def register(router: APIRouter) -> None:
             category: str = Form(...),
             user: dict = Depends(require_user),
             dashboard_week: Annotated[str, Form()] = "",
+            place_page: PlacePageId = None,
+            place_page_year: PlacePageYear = None,
         ):
+            page = await parse_place_page(request, place_page, place_page_year)
             if category not in CATEGORIES:
                 raise HTTPException(status_code=400, detail="Unknown category")
             pool = request.state.account_pool
@@ -1216,12 +1229,12 @@ def register(router: APIRouter) -> None:
                 # bypasses.
                 async with pool.connection() as conn:
                     review_count = await _fetch_review_count(conn)
-                return await render_template(
+                return set_review_count(await render_template(
                     request,
                     "_dashboard_tag_response.html",
                     {**ctx, **dashboard_context, "review_count": review_count,
                      "dashboard_oob": True},
-                )
+                ), review_count)
 
             ctx = await _fetch_trip_card_context(pool, trip_id)
 
@@ -1237,17 +1250,17 @@ def register(router: APIRouter) -> None:
                 # A reclassified trip may no longer belong to a category- or
                 # exclusion-filtered set. The archive coordinator will fetch
                 # the canonical filtered list after this committed write.
-                return _mark_archive_write(Response(status_code=204))
+                review_count, _ = await read_after_write(request, None)
+                return set_review_count(_mark_archive_write(Response(status_code=204)), review_count)
 
             if page_filters is None:
                 # No usable page context (e.g. a non-htmx caller): fall back
                 # to the plain row swap rather than guess at figures this
-                # handler cannot otherwise recompute correctly.
-                return _mark_archive_write(
-                    await render_template(
-                        request, "_trip_archive_row.html", ctx
-                    )
-                )
+                # handler cannot otherwise recompute correctly. A place page
+                # says which figures it shows, so those follow the row.
+                review_count, fragment = await read_after_write(request, page)
+                row = await render_template(request, "_trip_archive_row.html", ctx)
+                return set_review_count(_mark_archive_write(_with_fragment(row, fragment)), review_count)
 
             tz = request.state.config.display_tz
             async with request.state.account_pool.connection() as conn:
@@ -1263,7 +1276,8 @@ def register(router: APIRouter) -> None:
                 )
                 ytd_year, ytd_deduction = await _fetch_ytd_deduction(conn, tz, rates)
 
-            return _mark_archive_write(
+            review_count, _ = await read_after_write(request, None)
+            return set_review_count(_mark_archive_write(
                 await render_template(
                     request,
                     "_trip_tag_response.html",
@@ -1274,7 +1288,7 @@ def register(router: APIRouter) -> None:
                         "ytd_carried": carried_rate(rates, ytd_year),
                     },
                 )
-            )
+            ), review_count)
 
         @router.post("/trips/{trip_id}/warnings/acknowledge", dependencies=[Depends(require_csrf)])
         async def acknowledge_trip_warnings(
@@ -1403,14 +1417,22 @@ def register_delete(router: APIRouter) -> None:
             user: dict = Depends(require_user),
             fragment: Annotated[bool, Form()] = False,
             dashboard_week: Annotated[str, Form()] = "",
+            place_page: PlacePageId = None,
+            place_page_year: PlacePageYear = None,
         ):
+            page = await parse_place_page(request, place_page, place_page_year)
             async with request.state.account_pool.connection() as conn:
                 await _delete_trip_in(conn, trip_id)
             mark_committed_write(request)
             if dashboard_week:
                 return Response(status_code=200, headers={"HX-Refresh": "true"})
             if fragment:
-                return _mark_archive_write(Response(status_code=200))
+                # The swap removes the row, so the body is free for the
+                # place page's figures.
+                review_count, summary = await read_after_write(request, page)
+                return set_review_count(
+                    _mark_archive_write(_with_fragment(Response(status_code=200), summary)), review_count,
+                )
             return Response(status_code=204, headers={"HX-Redirect": "/trips"})
 
 
@@ -1482,8 +1504,11 @@ def register_batch_and_points(router: APIRouter) -> None:
                         status_code=400,
                         detail="One or more selected trips no longer exist",
                     )
+                # Before the commit: the page's fetch cannot act on the
+                # refresh that a busy read after it would answer with.
+                review_count = None if category == "keep" else await _fetch_review_count(conn)
             request.state._capacity_mutation_committed = True
-            return JSONResponse({"updated": cur.rowcount})
+            return set_review_count(JSONResponse({"updated": cur.rowcount}), review_count)
 
         @router.post("/trips/batch_delete", dependencies=[Depends(require_csrf)])
         async def batch_delete_trips(
@@ -1509,8 +1534,9 @@ def register_batch_and_points(router: APIRouter) -> None:
                     )
                 for trip_id in trip_ids:
                     await _delete_trip_in(conn, trip_id)
+                review_count = await _fetch_review_count(conn)
             request.state._capacity_mutation_committed = True
-            return JSONResponse({"deleted": len(trip_ids)})
+            return set_review_count(JSONResponse({"deleted": len(trip_ids)}), review_count)
 
         @router.get("/trips/{trip_id}/points")
         async def trip_points(request: Request, trip_id: int, user: dict = Depends(require_user)):
