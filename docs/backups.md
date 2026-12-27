@@ -64,6 +64,10 @@ Cron does not see what you exported in your shell. With Podman, use:
 0 3 * * * cd /opt/odograph && COMPOSE_CMD=podman-compose scripts/backup_database.sh >> "$HOME/odograph-backup.log" 2>&1
 ```
 
+Cron also runs with a short `PATH`. If `podman-compose` is installed in your
+home directory, such as `~/.local/bin`, set `PATH` at the top of the crontab
+to include that directory.
+
 ## Verifying an archive
 
 ```sh

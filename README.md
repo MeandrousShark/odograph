@@ -141,7 +141,7 @@ the check passes:
 
 ```sh
 scripts/verify_image.sh && docker compose up -d
-# or: CONTAINER_RUNTIME=podman scripts/verify_image.sh && podman-compose up -d
+# or: CONTAINER_RUNTIME=podman COMPOSE_CMD=podman-compose scripts/verify_image.sh && podman-compose up -d
 ```
 
 With an override file beside `compose.yaml`, the script also asks Compose which
