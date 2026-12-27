@@ -62,6 +62,17 @@ case "$1" in
                 fi
                 ;;
         esac
+        if [ -n "${DROP_IF_INPUT_LEFT:-}" ] && [[ "$*" == *pg_restore* ]]; then
+            exec podman exec -i "$CONTAINER" sh -c '
+                output="$(mktemp)"
+                "$@" > "$output"
+                status=$?
+                [ "$(head -c 1 | wc -c)" -ne 0 ] || cat "$output"
+                cat > /dev/null
+                rm "$output"
+                exit "$status"
+            ' sh "$@"
+        fi
         exec podman exec -i "$CONTAINER" "$@"
         ;;
     *) exit 1 ;;
@@ -181,6 +192,27 @@ def _restore(tmp_path: Path, database: _Database, archive: bytes, **overrides: s
     return subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=50)
 
 
+def _wait_for_load(process: subprocess.Popen, ready, problem: str) -> None:
+    """Fails with the script's output as soon as it exits before it is ready."""
+    deadline = time.monotonic() + 30
+    while not ready():
+        exited = process.poll() is not None
+        if exited or time.monotonic() >= deadline:
+            if not exited:
+                # SIGTERM lets the script stop the load, which holds its output.
+                process.terminate()
+            try:
+                stdout, stderr = process.communicate(timeout=10)
+            except subprocess.TimeoutExpired as error:
+                # A command that hangs keeps the pipes open and the signal waiting.
+                process.kill()
+                process.wait()
+                stdout, stderr = ((part or b"").decode() for part in (error.stdout, error.stderr))
+            state = f"exited with {process.returncode}" if exited else "was still running after 30 s"
+            pytest.fail(f"{problem}: the script {state}\nstdout:\n{stdout}\nstderr:\n{stderr}")
+        time.sleep(0.1)
+
+
 def _assert_empty_then_retry(tmp_path: Path, database: _Database, dump: bytes) -> None:
     assert database.relations() == "0"
     assert database.load_sessions() == "0"
@@ -195,6 +227,26 @@ def test_complete_archive_restores_everything(tmp_path, database, dump):
     assert result.returncode == 0, result.stderr
     assert "Restored schema version: 52" in result.stdout
     assert database.contents() == COMPLETE
+
+
+def test_restore_works_when_output_is_lost_with_input_left_unread(tmp_path, database, dump):
+    # Podman does this now and then, and still reports success.
+    result = _restore(tmp_path, database, dump, DROP_IF_INPUT_LEFT="1")
+
+    assert result.returncode == 0, result.stderr
+    assert database.contents() == COMPLETE
+
+
+def test_early_load_failure_is_reported_when_output_is_lost_with_input_left_unread(
+    tmp_path, database, dump
+):
+    # Not a relation that makes the target look used, but it stops the first table.
+    database.sql("CREATE TYPE points AS (id int)")
+
+    result = _restore(tmp_path, database, dump, DROP_IF_INPUT_LEFT="1")
+
+    assert result.returncode == 1
+    assert "nothing was restored" in result.stderr
 
 
 @pytest.mark.parametrize("missing", ["quarter", "last-byte"])
@@ -227,10 +279,11 @@ def test_interrupted_load_restores_nothing_and_can_be_retried(tmp_path, database
         command, cwd=tmp_path, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
     try:
-        deadline = time.monotonic() + 30
-        while not (paused.exists() and database.load_sessions() == "1"):
-            assert time.monotonic() < deadline, "the load never opened its session"
-            time.sleep(0.1)
+        _wait_for_load(
+            process,
+            lambda: paused.exists() and database.load_sessions() == "1",
+            "the load never opened its session",
+        )
         if victim == "pg_restore":
             _podman(
                 "exec", database.container, "sh", "-c",
@@ -274,10 +327,7 @@ def test_archive_rewritten_during_the_load_is_reported(tmp_path, database, dump)
         command, cwd=tmp_path, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
     try:
-        deadline = time.monotonic() + 30
-        while not paused.exists():
-            assert time.monotonic() < deadline, "the load never started"
-            time.sleep(0.1)
+        _wait_for_load(process, paused.exists, "the load never started")
         # As a backup job that writes the same name does. The load keeps the
         # file it opened, so it succeeds.
         (tmp_path / "next.dump").write_bytes(dump)

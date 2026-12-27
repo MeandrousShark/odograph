@@ -119,13 +119,15 @@ verify_checksum() {
 }
 
 # The container prints this only after pg_restore succeeded, so output that was
-# cut off on its way here cannot pass for a complete answer.
+# cut off on its way here cannot pass for a complete answer. It reads the rest
+# of the archive first: Podman can drop the output of a command that ends
+# with input left, and still report success.
 COMPLETE_MARKER="; odograph-output-complete"
 
 read_toc() {
     local output
     # shellcheck disable=SC2016 # Expanded by the container's shell.
-    output="$($compose_cmd exec -T db sh -c 'pg_restore --list && echo "$1"' sh "$COMPLETE_MARKER" < "$ARCHIVE")" || return 1
+    output="$($compose_cmd exec -T db sh -c 'pg_restore --list && cat > /dev/null && echo "$1"' sh "$COMPLETE_MARKER" < "$ARCHIVE")" || return 1
     awk -v marker="$COMPLETE_MARKER" '
         $0 == marker { complete = 1; next }
         { print }
@@ -163,7 +165,7 @@ toc_has() {
 read_archive_version() {
     local output
     # shellcheck disable=SC2016 # Expanded by the container's shell.
-    output="$($compose_cmd exec -T db sh -c 'pg_restore --file=- --data-only --schema=public --table=schema_migrations && echo "$1"' sh "$COMPLETE_MARKER" < "$ARCHIVE")" || return 1
+    output="$($compose_cmd exec -T db sh -c 'pg_restore --file=- --data-only --schema=public --table=schema_migrations && cat > /dev/null && echo "$1"' sh "$COMPLETE_MARKER" < "$ARCHIVE")" || return 1
     awk -F '\t' -v marker="$COMPLETE_MARKER" '
         $0 == marker { complete = 1; next }
         !copying && /^COPY public\.schema_migrations \(.*\) FROM stdin;$/ {
@@ -605,11 +607,12 @@ fi
 
 echo "Restoring $ARCHIVE into the mileage database in one transaction via: $compose_cmd exec -T db pg_restore ..."
 # pg_restore owns the transaction and commits only after reading the whole
-# archive. A pipe into psql could commit part of one that was cut short.
+# archive. A pipe into psql could commit part of one that was cut short. After
+# a failure the rest is read too, so that the output is not lost.
 stage="loading"
 set -m
 # shellcheck disable=SC2016 # Expanded by the container's shell.
-$compose_cmd exec -T db sh -c 'PGAPPNAME="$1" pg_restore --username=mileage --dbname=mileage --single-transaction --exit-on-error --no-owner --no-privileges; status=$?; echo "odograph-restore-exit $status"; exit "$status"' sh "$load_name" < "$ARCHIVE" > "$load_output" &
+$compose_cmd exec -T db sh -c 'PGAPPNAME="$1" pg_restore --username=mileage --dbname=mileage --single-transaction --exit-on-error --no-owner --no-privileges; status=$?; cat > /dev/null; echo "odograph-restore-exit $status"; exit "$status"' sh "$load_name" < "$ARCHIVE" > "$load_output" &
 load_pid=$!
 set +m
 load_status=0
