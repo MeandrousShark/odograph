@@ -485,3 +485,56 @@ def test_the_count_goes_to_none_and_back_in_every_kind_of_answer():
                 assert response.headers.get("x-review-count") == count, (path, data, response.text)
                 assert (_badge(await _page(state, place)) or "0") == count
     _run(check)
+
+
+async def _fail_review_count(*args):
+    raise CapacityBusy("synthetic")
+
+
+def test_a_failed_count_undoes_the_writes_that_read_it_before_the_commit(monkeypatch):
+    """Review and the bulk actions cannot act on an answer that says saved
+    but reload, so for them a count that cannot be read must save nothing."""
+    async def check(state):
+        place = await _place(state)
+        trip = await _trip(state, place, _at(3, 4, 9))
+        tagged = await _trip(state, place, _at(3, 5, 9), "business")
+        headers = {"X-CSRF-Token": _token(await _page(state, place)), "HX-Request": "true"}
+
+        async def stored():
+            return await _value(state, "SELECT array_agg(trips::text ORDER BY id) FROM trips WHERE account_id = %s",
+                                state.owner)
+        before = await stored()
+        writes = (
+            (f"/review/{trip}/tag", {"category": "business"}),
+            (f"/review/{tagged}/undo", {"kind": "tag"}),
+            (f"/review/{trip}/delete", {}),
+            ("/trips/batch_update", {"trip_ids": [trip, tagged], "category": "personal"}),
+            ("/trips/batch_delete", {"trip_ids": [trip, tagged]}),
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr("app.ui.review._fetch_review_count", _fail_review_count)
+            patch.setattr("app.ui.trips._fetch_review_count", _fail_review_count)
+            for path, data in writes:
+                response = await state.client.post(path, data=data, headers=headers)
+                assert response.status_code == 503, (path, response.text)
+                assert "x-review-count" not in response.headers and "hx-refresh" not in response.headers
+                assert await stored() == before, path
+        # The same requests do write once the count can be read.
+        for path, data in writes[:2]:
+            assert (await state.client.post(path, data=data, headers=headers)).status_code == 200
+            assert await stored() != before
+    _run(check)
+
+
+def test_a_dashboard_tag_is_saved_when_the_count_after_it_fails(monkeypatch):
+    async def check(state):
+        place = await _place(state)
+        trip = await _trip(state, place, _at(3, 4, 9))
+        headers = {"X-CSRF-Token": _token(await _page(state, place)), "HX-Request": "true"}
+        monkeypatch.setattr("app.ui.trips._fetch_review_count", _fail_review_count)
+        response = await state.client.post(f"/trips/{trip}/tag", headers=headers, data={
+            "category": "business", "dashboard_week": "2025-03-03"})
+        # Saved, and the reload renders the count.
+        assert response.status_code == 204 and response.headers["hx-refresh"] == "true"
+        assert await _value(state, "SELECT category::text FROM trips WHERE id = %s", trip) == "business"
+    _run(check)
