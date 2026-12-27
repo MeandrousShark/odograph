@@ -111,6 +111,8 @@ class ExpenseComparison:
     # An Odometer-backed share whose span was estimated or anchored at a
     # first or last reading inside the year.
     interpolated: bool = False
+    # Shown on the annual report page only.
+    provisional_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -267,6 +269,121 @@ def odometer_span(
     return OdometerSpan(start_m, end_m, first_used, last_used, interpolated)
 
 
+def _elapsed(first: datetime, second: datetime) -> timedelta:
+    """Real time between two moments. Unlike converting both to UTC, this
+    cannot overflow at the ends of the calendar."""
+    wall = first.replace(tzinfo=None) - second.replace(tzinfo=None)
+    none = timedelta(0)
+    return abs(wall - ((first.utcoffset() or none) - (second.utcoffset() or none)))
+
+
+def _missing_anchor_reason(
+    boundary: datetime, before: dict | None, after: dict | None,
+    stand_in: dict | None, trips_beyond: bool,
+) -> str | None:
+    """Why odometer_span has no value at a boundary, or None when it has one.
+
+    Follows its rules from the reading times alone, never their values.
+    stand_in is the only reading when it lies inside the year, and
+    trips_beyond says trips on its far side keep it from being used.
+    """
+    rows = [row for row in (before, after) if row is not None]
+    if not rows or any(row["recorded_at"] == boundary for row in rows):
+        return None
+
+    def away(row: dict) -> timedelta:
+        return _elapsed(row["recorded_at"], boundary)
+
+    nearest = min(rows, key=away)
+    if len(rows) == 2:
+        if away(nearest) <= ANCHOR_WINDOW:
+            return None
+        detail = ""
+    elif stand_in is not None:
+        if not trips_beyond:
+            return None
+        detail = f", with trips {'after' if after is None else 'before'} it"
+    else:
+        detail = f", with none {'after' if after is None else 'before'} that date"
+    if not away(nearest):
+        # Python never finds a time in another zone equal to one the clocks
+        # repeat or skip, so the rule treats this as a reading beside the
+        # boundary and needs one on the other side.
+        return (
+            f"No odometer value for January 1, {boundary.year}: the clocks changed around "
+            f"midnight, so the reading at that time needs one {'after' if after is None else 'before'} it too."
+        )
+    side = "before" if nearest is before else "after"
+    # Never rounded up or down: a reading minutes past the anchor window must
+    # not read as inside it.
+    days, rest = divmod(away(nearest), timedelta(days=1))
+    if days == 0:
+        distance = "less than a day"
+    else:
+        distance = f"{'more than ' if rest else ''}{days} {'day' if days == 1 else 'days'}"
+    return (
+        f"No odometer value for January 1, {boundary.year}: the nearest reading is "
+        f"{distance} {side}{detail}."
+    )
+
+
+def _provisional_reason(
+    span: OdometerSpan | None,
+    rollback: bool,
+    year_start: datetime,
+    next_year_start: datetime,
+    start_before: dict | None,
+    start_after: dict | None,
+    end_before: dict | None,
+    end_after: dict | None,
+    first_trip: datetime | None,
+    last_trip: datetime | None,
+) -> str | None:
+    if span is not None:
+        if rollback:
+            return "An odometer reading is lower than the one before it."
+        if span.start_m.is_nan() or span.end_m.is_nan():
+            return "The odometer readings cannot be compared."
+        if span.end_m <= span.start_m:
+            return "The calculated odometer span shows no increase."
+        return "The calculated odometer span is smaller than the recorded business miles."
+    if start_before is None and start_after is None:
+        return None
+    first = last = None
+    if start_before is None and start_after["recorded_at"] < next_year_start:
+        first = start_after
+    if end_after is None and end_before is not None and end_before["recorded_at"] >= year_start:
+        last = end_before
+    reasons = [
+        _missing_anchor_reason(
+            year_start, start_before, start_after, first,
+            first is not None and first_trip is not None and first_trip < first["recorded_at"],
+        ),
+        _missing_anchor_reason(
+            next_year_start, end_before, end_after, last,
+            last is not None and last_trip is not None and last_trip > last["recorded_at"],
+        ),
+    ]
+    return (
+        " ".join(reason for reason in reasons if reason)
+        or "One odometer reading serves both ends of the year, so it measures no distance."
+    )
+
+
+def provisional_reason(span: OdometerSpan | None, rollback: bool, *span_inputs) -> str | None:
+    """Say why a Provisional comparison did not use the vehicle's readings.
+
+    span_inputs are odometer_span's arguments and span is what it returned for
+    them; a span given here is one the caller refused. None when the vehicle
+    has no readings. An explanation must never fail the report it explains, so
+    any error gives None too.
+    """
+    try:
+        return _provisional_reason(span, rollback, *span_inputs)
+    except Exception:
+        return None
+
+
 def build_expense_report(
     year: int,
     trips: list[dict],
@@ -382,10 +499,12 @@ def build_expense_report(
             elif end_after is None:
                 end_after = row
         first_trip, last_trip = trip_span.get(vehicle_id, (None, None))
-        span = odometer_span(
+        span_inputs = (
             year_start, next_year_start, start_before, start_after,
             end_before, end_after, first_trip, last_trip,
         )
+        span = odometer_span(*span_inputs)
+        has_rollback = False
         invalid_odometer = False
         interpolated = False
         denominator_source = "gps"
@@ -416,6 +535,9 @@ def build_expense_report(
                 invalid_odometer = True
 
         pct = _decimal(biz_m) / denominator_decimal if denominator_decimal > 0 else None
+        reason = None
+        if provisional and pct is not None:
+            reason = provisional_reason(span, has_rollback, *span_inputs)
         allocated = _money(allocated_by_vehicle.get(vehicle_id, Decimal("0")))
         fully = _money(fully_by_vehicle.get(vehicle_id, Decimal("0")))
         extras = _money(extras_by_vehicle.get(vehicle_id, Decimal("0")))
@@ -455,6 +577,7 @@ def build_expense_report(
             larger_estimate=leader,
             standard_extras=extras,
             interpolated=interpolated,
+            provisional_reason=reason,
         ))
 
     comparisons.sort(key=lambda line: (line.vehicle_name.casefold(), line.vehicle_id))

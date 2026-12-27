@@ -110,6 +110,9 @@
   </tbody>
 </table>
 </div>
+{% for line in expense_report.comparisons if line.provisional_reason %}
+<p class="muted report-provisional-reason">{{ line.vehicle_name }} is Provisional: {{ line.provisional_reason }}</p>
+{% endfor %}
 </section>
 {% endif %}
 

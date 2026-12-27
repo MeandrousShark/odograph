@@ -448,6 +448,36 @@ async def require_import_user(request: Request) -> dict | JSONResponse:
         return import_busy_response()
 
 
+async def _validated_session_account(request: Request, lookup_account) -> dict:
+    """The enabled account this session was issued to, at its current version.
+
+    A valid session is left as it is. One that holds account keys and fails
+    is cleared. Anything but a valid session raises AuthRedirect.
+    """
+    has_account_id = "account_id" in request.session
+    has_auth_version = "auth_version" in request.session
+    if not (has_account_id or has_auth_version):
+        raise AuthRedirect()
+    account_id = request.session.get("account_id")
+    session_version = request.session.get("auth_version")
+    if (
+        has_account_id
+        and has_auth_version
+        and _positive_session_int(account_id)
+        and _positive_session_int(session_version)
+    ):
+        async with control_connection(request.app.state.control_pool) as conn:
+            account = await lookup_account(conn, account_id)
+        if (
+            account is not None
+            and account["is_enabled"]
+            and session_version == account["auth_version"]
+        ):
+            return account
+    request.session.clear()
+    raise AuthRedirect()
+
+
 async def _require_user(request: Request, *, import_lock_timeout: bool = False,
                         report_profile: bool = False) -> dict:
     cached = getattr(getattr(request, "state", None), "_capacity_authenticated_user", None)
@@ -466,37 +496,14 @@ async def _require_user(request: Request, *, import_lock_timeout: bool = False,
             **({"import_lock_timeout": True} if import_lock_timeout else {})
         )
 
-    has_account_id = "account_id" in request.session
-    has_auth_version = "auth_version" in request.session
-    account_id = request.session.get("account_id")
-    session_version = request.session.get("auth_version")
-    if has_account_id or has_auth_version:
-        if not (
-            has_account_id
-            and has_auth_version
-            and _positive_session_int(account_id)
-            and _positive_session_int(session_version)
-        ):
-            request.session.clear()
-            raise AuthRedirect()
-        async with control_connection(request.app.state.control_pool) as conn:
-            account = await lookup_account(conn, account_id)
-        if (
-            account is not None
-            and account["is_enabled"]
-            and session_version == account["auth_version"]
-        ):
-            page_account = getattr(request, "headers", {}).get("X-Odograph-Account")
-            if page_account is not None and page_account != str(account_id):
-                raise HTTPException(status_code=409, detail="Account changed. Reload the page.")
-            return await _bind_account(
-                request, account, **({"report_profile": True} if report_profile else {}),
-                **({"import_lock_timeout": True} if import_lock_timeout else {})
-            )
-        request.session.clear()
-        raise AuthRedirect()
-
-    raise AuthRedirect()
+    account = await _validated_session_account(request, lookup_account)
+    page_account = getattr(request, "headers", {}).get("X-Odograph-Account")
+    if page_account is not None and page_account != str(account["id"]):
+        raise HTTPException(status_code=409, detail="Account changed. Reload the page.")
+    return await _bind_account(
+        request, account, **({"report_profile": True} if report_profile else {}),
+        **({"import_lock_timeout": True} if import_lock_timeout else {})
+    )
 
 
 async def require_legacy_establishment(request: Request) -> dict:
@@ -562,14 +569,7 @@ async def _oidc_authorize_redirect(request: Request):
     redirect_uri = str(request.url_for("auth_callback"))
     state = f"login.{secrets.token_urlsafe(32)}"
     nonce = secrets.token_urlsafe(32)
-    if "account_id" in request.session:
-        # A cross-site link to this route must not sign the browser out, so a
-        # signed-in session loses only its pending OIDC flow state.
-        request.session.pop(OIDC_PROTECTED_ATTEMPT_KEY, None)
-        for key in [key for key in request.session if key.startswith("_state_")]:
-            request.session.pop(key, None)
-    else:
-        request.session.clear()
+    request.session.clear()
     return await oauth.pocketid.authorize_redirect(
         request,
         redirect_uri,
@@ -1197,7 +1197,13 @@ def make_router() -> APIRouter:
     async def login_oidc(request: Request):
         if not await _oidc_login_available(request):
             raise HTTPException(status_code=404)
-        return await _oidc_authorize_redirect(request)
+        # A cross-site link to this route must not sign the browser out or
+        # switch its account, so a valid session never reaches the provider.
+        try:
+            await _validated_session_account(request, _get_report_account)
+        except AuthRedirect:
+            return await _oidc_authorize_redirect(request)
+        return RedirectResponse(await signed_in_destination(request), status_code=303)
 
     @router.get("/auth/callback", name="auth_callback")
     async def auth_callback(request: Request):

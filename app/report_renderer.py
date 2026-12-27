@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 from app.preparation_sort import CHUNK_BYTES, SortedRecords
 from app.report import AnnualReport, RangeReport, MonthLine, VehicleLine, ReportCaveats, NO_VEHICLE_LABEL, _rate_periods, sum_month_deductions, next_year_disabled, range_filename_slug, range_label
 from app.rates import YearRate, carried_rate, deduction, rate_for
-from app.expenses import ExpenseReport, ExpenseComparison, STANDARD_EXTRA_CATEGORIES, _money, _decimal, odometer_span
+from app.expenses import ExpenseReport, ExpenseComparison, STANDARD_EXTRA_CATEGORIES, _money, _decimal, odometer_span, provisional_reason
 from app.odometer import VehicleCoverage
 
 _TOKEN = re.compile(rb'__ODOGRAPH_TEXT_([0-9a-f]{16})_([0-9a-f]{16})(?:_([0-9a-f]+)_([0-9a-f]{16}))?__')
@@ -348,8 +348,9 @@ class Renderer:
         denominator_decimal = _decimal(denominator)
         invalid = False
         interpolated = False
-        span = odometer_span(datetime(self.year, 1, 1, tzinfo=self.tz), datetime(self.year + 1, 1, 1, tzinfo=self.tz),
-                             self.start_before, self.start_after, self.end_before, self.end_after, self.first_trip, self.last_trip)
+        span_inputs = (datetime(self.year, 1, 1, tzinfo=self.tz), datetime(self.year + 1, 1, 1, tzinfo=self.tz),
+                       self.start_before, self.start_after, self.end_before, self.end_after, self.first_trip, self.last_trip)
+        span = odometer_span(*span_inputs)
         if span is not None:
             delta = span.end_m - span.start_m
             if not self.rollback and delta >= _decimal(biz) and delta > 0:
@@ -358,6 +359,7 @@ class Renderer:
             else:
                 invalid = True
         pct = _decimal(biz) / denominator_decimal if denominator_decimal > 0 else None
+        reason = provisional_reason(span, self.rollback, *span_inputs) if provisional and pct is not None else None
         allocated, fully, extras = _money(self.allocated), _money(self.fully), _money(self.extras)
         standard, any_rate = Decimal('0'), False
         for month, meters in self.fold.months.items():
@@ -372,7 +374,7 @@ class Renderer:
             difference = _money(abs(actual - standard))
             leader = 'actual' if actual > standard else 'standard' if standard > actual else 'tie'
         return ExpenseComparison(self.group, self.name(ref, f'Vehicle {self.group}'), biz, denominator, source, provisional, invalid, pct, allocated, fully, standard, actual, difference, leader,
-                                 standard_extras=extras, interpolated=interpolated)
+                                 standard_extras=extras, interpolated=interpolated, provisional_reason=reason)
 
     @staticmethod
     def serial(row):
