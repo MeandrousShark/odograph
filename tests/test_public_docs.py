@@ -427,6 +427,28 @@ def test_recording_the_running_image_saves_a_whole_record_or_none(tmp_path, brok
     assert not (tmp_path / "backups/pre-upgrade.image").exists()
 
 
+def test_the_podman_lookup_finds_one_running_container_or_says_so(tmp_path):
+    record, _ = _record_and_compare_blocks()
+    lookup, = [block for block in _sh_blocks(_section("docs/upgrading.md", "## Before any upgrade"))
+               if block.startswith('app="$(podman ')]
+    block = record.replace('app="$(docker compose ps -q app)"\n', lookup)
+    assert block != record
+    (tmp_path / "bin").mkdir()
+    for name, body in {
+        "podman-compose": "echo 1a; echo 2b; echo 3c",
+        # The template prints an empty line for every other container.
+        "podman": 'printf "\\n%b\\n" "$FAKE_APP"',
+    }.items():
+        (tmp_path / "bin" / name).write_text(f"#!/bin/sh\n{body}\n")
+        (tmp_path / "bin" / name).chmod(0o755)
+
+    assert _run_block(tmp_path, block, app="2b").stdout == "v1.9.0\n"
+    for wrong in ("", "1a\\n2b"):
+        result = _run_block(tmp_path, block, app=wrong)
+        assert result.returncode == 1
+        assert result.stderr == "error: need exactly one running app container\n"
+
+
 def test_comparing_the_rolled_back_image_needs_two_equal_records(tmp_path):
     _, compare = _record_and_compare_blocks()
     (tmp_path / "backups/rollback").mkdir(parents=True)

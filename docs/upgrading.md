@@ -46,7 +46,7 @@ With Podman, use `podman inspect` and `podman image inspect`, and replace the
 `app=` line with this one, since `podman-compose ps` lists every service:
 
 ```sh
-app="$(podman inspect --format '{{if and .State.Running (eq (index .Config.Labels "com.docker.compose.service") "app")}}{{.Id}}{{end}}' $(podman-compose ps -q) | grep .)"
+app="$(podman inspect --format '{{if and .State.Running (eq (index .Config.Labels "com.docker.compose.service") "app")}}{{.Id}}{{end}}' $(podman-compose ps -q) | sed '/^$/d')"
 ```
 
 Keep the archive until the new release has run for a while. It is the only
