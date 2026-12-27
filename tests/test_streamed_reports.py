@@ -1,15 +1,16 @@
 from dataclasses import replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from io import BytesIO
 import itertools
+import math
 import time
 from zoneinfo import ZoneInfo
 
 import pytest
 from openpyxl import load_workbook
 
-from app.expenses import OdometerSpan, build_expense_report, comparison_caveat_lines, provisional_reason
+from app.expenses import OdometerSpan, build_expense_report, comparison_caveat_lines, odometer_span, provisional_reason
 from app.export import to_report_xlsx, to_range_report_xlsx
 from app.odometer import OdometerReading, vehicle_coverage_for_report
 from app.preparation_resources import SpoolReservation, ResourceBudget
@@ -419,7 +420,6 @@ def test_anchor_one_reading_in_the_year_is_provisional(tmp_path, with_trips):
 
 
 def test_anchor_boundary_is_local_midnight_in_a_non_utc_zone(tmp_path):
-    from datetime import timezone
     zone = ZoneInfo('Pacific/Auckland')
     rows = [_counted(datetime(2026, m, 15, 12, tzinfo=zone), 100, 'business' if m % 2 else 'personal') for m in range(1, 13)]
     # Stored in UTC: 11:00 on December 31 is midnight in Auckland.
@@ -464,9 +464,9 @@ JAN_26, JAN_27 = 'No odometer value for January 1, 2026: ', 'No odometer value f
     # Refused spans.
     ([((2026, 1, 1), 1000), ((2026, 6, 1), 900), ((2027, 1, 1), 9000)],
      'An odometer reading is lower than the one before it.'),
-    ([((2026, 1, 1), 1000), ((2027, 1, 1), 1000)], 'The readings used for the comparison show no increase.'),
+    ([((2026, 1, 1), 1000), ((2027, 1, 1), 1000)], 'The calculated odometer span shows no increase.'),
     ([((2026, 1, 1), 1000), ((2027, 1, 1), 1010)],
-     'The odometer distance used for the comparison is smaller than the recorded business miles.'),
+     'The calculated odometer span is smaller than the recorded business miles.'),
 ])
 def test_provisional_year_says_why_on_the_annual_page_only(tmp_path, points, reason):
     from app.api_expenses import ExpenseComparison as ApiComparison
@@ -526,7 +526,7 @@ def test_equal_readings_inside_the_year_claim_nothing_about_the_whole_year(tmp_p
     readings = [_odo(_local(2026, 3, 1), 5000), _odo(_local(2026, 9, 1), 5000)]
     line = _both(tmp_path, [_counted(_local(2026, 6, 1), 10)], [], readings)
     _provisional(line, invalid=True)
-    assert line.provisional_reason == 'The readings used for the comparison show no increase.'
+    assert line.provisional_reason == 'The calculated odometer span shows no increase.'
 
 
 @pytest.mark.parametrize('miles', [float('inf'), float('-inf'), float('nan'), 1e305])
@@ -555,6 +555,51 @@ def test_reason_for_a_reading_at_the_end_of_the_calendar_never_raises(stamp):
     early = stamp == datetime.min
     sides = (row, None, row, None) if early else (None, row, None, row)
     assert JAN_26 in provisional_reason(None, False, _local(2026, 1, 1), _local(2027, 1, 1), *sides, None, None)
+
+
+def test_rise_lost_to_rounding_is_described_as_the_calculated_span(tmp_path):
+    # The last reading is higher, but a microsecond's share of the rise is lost.
+    stamps = [_local(2026, 1, 1), _local(2027, 1, 1) - timedelta(microseconds=1), _local(2027, 12, 31)]
+    readings = [{**_odo(stamp, 0), 'odometer_m': meters}
+                for stamp, meters in zip(stamps, [1e15, 1e15, math.nextafter(1e15, math.inf)])]
+    line = _both(tmp_path, [_counted(_local(2026, 6, 1), 10, 'personal')], [], readings)
+    _provisional(line, invalid=True)
+    assert line.provisional_reason == 'The calculated odometer span shows no increase.'
+
+
+@pytest.mark.parametrize('year', [1944, 1943])
+def test_reason_for_a_reading_at_a_repeated_midnight(year):
+    # Phoenix set its clocks back just after midnight on January 1, 1944.
+    zone = ZoneInfo('America/Phoenix')
+    row = {'recorded_at': datetime(1944, 1, 1, 6, tzinfo=timezone.utc), 'odometer_m': 1.0}
+    sides = (row, None, row, None) if year == 1944 else (None, row, None, row)
+    inputs = (datetime(year, 1, 1, tzinfo=zone), datetime(year + 1, 1, 1, tzinfo=zone), *sides, None, None)
+    assert odometer_span(*inputs) is None
+    side = 'after' if year == 1944 else 'before'
+    assert ('No odometer value for January 1, 1944: the clocks changed around midnight, '
+            f'so the reading at that time needs one {side} it too.') in provisional_reason(None, False, *inputs)
+
+
+def test_reason_accepts_naive_times():
+    row = {'recorded_at': datetime(2026, 12, 31), 'odometer_m': 1.0}
+    inputs = (datetime(2026, 1, 1), datetime(2027, 1, 1), None, row, row, None, datetime(2026, 3, 1), datetime(2026, 3, 1))
+    assert odometer_span(*inputs) is None
+    assert provisional_reason(None, False, *inputs) == (
+        JAN_26 + 'the nearest reading is 364 days after, with trips before it.')
+
+
+@pytest.mark.parametrize('row', [
+    {}, {'recorded_at': None}, {'recorded_at': 'soon'}, 'row', 5,
+])
+def test_reason_for_malformed_readings_is_left_out(row):
+    inputs = (_local(2026, 1, 1), _local(2027, 1, 1), row, row, row, row, None, None)
+    assert provisional_reason(None, False, *inputs) is None
+
+
+def test_reason_for_a_malformed_span_or_missing_inputs_is_left_out():
+    assert provisional_reason('span', False, *[None] * 8) is None
+    assert provisional_reason(OdometerSpan(None, 1.0, {}, {}, False), False, *[None] * 8) is None
+    assert provisional_reason(None, False) is None
 
 
 @pytest.mark.parametrize(('points', 'status'), [

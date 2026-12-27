@@ -273,7 +273,8 @@ def _elapsed(first: datetime, second: datetime) -> timedelta:
     """Real time between two moments. Unlike converting both to UTC, this
     cannot overflow at the ends of the calendar."""
     wall = first.replace(tzinfo=None) - second.replace(tzinfo=None)
-    return abs(wall - (first.utcoffset() - second.utcoffset()))
+    none = timedelta(0)
+    return abs(wall - ((first.utcoffset() or none) - (second.utcoffset() or none)))
 
 
 def _missing_anchor_reason(
@@ -304,6 +305,14 @@ def _missing_anchor_reason(
         detail = f", with trips {'after' if after is None else 'before'} it"
     else:
         detail = f", with none {'after' if after is None else 'before'} that date"
+    if not away(nearest):
+        # Python never finds a time in another zone equal to one the clocks
+        # repeat or skip, so the rule treats this as a reading beside the
+        # boundary and needs one on the other side.
+        return (
+            f"No odometer value for January 1, {boundary.year}: the clocks changed around "
+            f"midnight, so the reading at that time needs one {'after' if after is None else 'before'} it too."
+        )
     side = "before" if nearest is before else "after"
     # Never rounded up or down: a reading minutes past the anchor window must
     # not read as inside it.
@@ -318,7 +327,7 @@ def _missing_anchor_reason(
     )
 
 
-def provisional_reason(
+def _provisional_reason(
     span: OdometerSpan | None,
     rollback: bool,
     year_start: datetime,
@@ -330,20 +339,14 @@ def provisional_reason(
     first_trip: datetime | None,
     last_trip: datetime | None,
 ) -> str | None:
-    """Say why a Provisional comparison did not use the vehicle's readings.
-
-    span is what odometer_span returned for the same inputs; a span given
-    here is one the caller refused. None when the vehicle has no readings.
-    Works for any stored reading, including one that is not a finite number.
-    """
     if span is not None:
         if rollback:
             return "An odometer reading is lower than the one before it."
         if span.start_m.is_nan() or span.end_m.is_nan():
             return "The odometer readings cannot be compared."
         if span.end_m <= span.start_m:
-            return "The readings used for the comparison show no increase."
-        return "The odometer distance used for the comparison is smaller than the recorded business miles."
+            return "The calculated odometer span shows no increase."
+        return "The calculated odometer span is smaller than the recorded business miles."
     if start_before is None and start_after is None:
         return None
     first = last = None
@@ -365,6 +368,20 @@ def provisional_reason(
         " ".join(reason for reason in reasons if reason)
         or "One odometer reading serves both ends of the year, so it measures no distance."
     )
+
+
+def provisional_reason(span: OdometerSpan | None, rollback: bool, *span_inputs) -> str | None:
+    """Say why a Provisional comparison did not use the vehicle's readings.
+
+    span_inputs are odometer_span's arguments and span is what it returned for
+    them; a span given here is one the caller refused. None when the vehicle
+    has no readings. An explanation must never fail the report it explains, so
+    any error gives None too.
+    """
+    try:
+        return _provisional_reason(span, rollback, *span_inputs)
+    except Exception:
+        return None
 
 
 def build_expense_report(
