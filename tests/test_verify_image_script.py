@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -25,7 +26,7 @@ case "$1 $2" in
     "pull "*) exit "${FAKE_PULL_EXIT:-0}" ;;
     "tag "*) exit "${FAKE_TAG_EXIT:-0}" ;;
     "image inspect") printf '%b' "$FAKE_INSPECT"; exit "${FAKE_INSPECT_EXIT:-0}" ;;
-    "compose version") exit 0 ;;
+    "compose version") exit "${FAKE_COMPOSE_VERSION_EXIT:-0}" ;;
     "compose config") printf '%b' "$FAKE_CONFIG"; exit "${FAKE_CONFIG_EXIT:-0}" ;;
 esac
 exit 0
@@ -89,8 +90,12 @@ def _install(tmp_path: Path, image: str | None, files: dict[str, str] | None = N
 
 
 def _run(tmp_path, image, *args, cosign=True, engines=("docker",), env=None, inspect=None, files=None):
-    bin_dir = _tools(tmp_path, cosign=cosign, engines=engines)
     install = _install(tmp_path, image, files)
+    return _run_in(tmp_path, install, *args, cosign=cosign, engines=engines, env=env, inspect=inspect)
+
+
+def _run_in(tmp_path, install, *args, cosign=True, engines=("docker",), env=None, inspect=None):
+    bin_dir = _tools(tmp_path, cosign=cosign, engines=engines)
     log = tmp_path / "log"
     log.touch()
     full_env = {
@@ -672,3 +677,437 @@ def test_empty_track_value_is_a_usage_error(tmp_path):
     assert result.returncode == 2
     assert "accepts only v1" in result.stderr
     assert log == []
+
+
+# --- which Compose files a frontend may pick up ------------------------------
+
+OTHER_COMPOSE_FILES = [
+    "compose.yml", "docker-compose.yaml", "docker-compose.yml",
+    "podman-compose.yaml", "podman-compose.yml",
+    "container-compose.yaml", "container-compose.yml",
+    "container-compose.override.yaml", "container-compose.override.yml",
+]
+
+
+def _run_beside(tmp_path, name, *, link=False, env_file=None, env=None):
+    """Run the verifier with one more default Compose file beside compose.yaml."""
+    install = _install(tmp_path, TAG, {} if env_file is None else {".env": env_file})
+    if link:
+        # A dangling link is refused as well; its target may appear later.
+        (install / name).symlink_to("elsewhere.yaml")
+    else:
+        (install / name).write_text("services: {}\n")
+    return _run_in(tmp_path, install, env=env)
+
+
+def _assert_other_file_refused(result, log, name):
+    assert result.returncode == 1
+    assert f"{name} is beside compose.yaml" in result.stderr
+    assert "Remove it, or export COMPOSE_FILE" in result.stderr
+    assert log == []
+
+
+@pytest.mark.parametrize("link", [False, True], ids=["file", "symlink"])
+@pytest.mark.parametrize("name", OTHER_COMPOSE_FILES)
+def test_another_default_compose_file_is_refused(tmp_path, name, link):
+    for index, (env_file, env) in enumerate([
+        (None, {}),
+        (None, {"COMPOSE_FILE": ""}),
+        # podman-compose picks its files before it reads .env.
+        ("COMPOSE_FILE=compose.yaml\n", {}),
+    ]):
+        case = tmp_path / str(index)
+        case.mkdir()
+        _assert_other_file_refused(*_run_beside(case, name, link=link, env_file=env_file, env=env), name)
+
+
+@pytest.mark.parametrize("name", OTHER_COMPOSE_FILES)
+def test_a_file_beside_the_exported_compose_files_is_not_refused(tmp_path, name):
+    result, log = _run_beside(tmp_path, name, env_file="POSTGRES_PASSWORD=x\n", env={
+        "COMPOSE_FILE": "compose.yaml", "FAKE_CONFIG": _docker_config(TAG),
+    })
+
+    assert result.returncode == 0, result.stderr
+    assert "docker compose config" in log
+
+
+def test_track_v1_refuses_another_default_compose_file(tmp_path):
+    result, log = _track(tmp_path, files={**V1_OVERRIDE, "podman-compose.yml": "services: {}\n"})
+
+    _assert_other_file_refused(result, log, "podman-compose.yml")
+
+
+def test_a_project_directory_elsewhere_is_refused(tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "compose.yaml").write_text(COMPOSE.read_text())
+
+    result, log = _run(tmp_path, TAG, env={"COMPOSE_PROJECT_DIR": str(elsewhere), "COMPOSE_FILE": "compose.yaml"})
+
+    assert result.returncode == 1
+    assert f"COMPOSE_PROJECT_DIR names another directory ({elsewhere})" in result.stderr
+    assert log == []
+
+
+@pytest.mark.parametrize("value", ["", ".", "../install", "{tmp}/link", "/nonexistent"])
+def test_a_project_directory_that_is_this_one_or_none_is_accepted(tmp_path, value):
+    (tmp_path / "link").symlink_to("install")
+
+    result, _ = _run(tmp_path, TAG, env={"COMPOSE_PROJECT_DIR": value.format(tmp=tmp_path)})
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_compose_env_files_setting_counts_as_an_override(tmp_path):
+    env = {"COMPOSE_ENV_FILES": "other.env", "FAKE_CONFIG": _docker_config(f"{REPO}:v1.2.4")}
+    result, log = _run(tmp_path, TAG, files=ENV_FILE, env=env)
+    assert result.returncode == 1
+    assert "override replaces the app image" in result.stderr
+    assert "docker compose config" in log
+    assert not any(line.startswith("docker pull") for line in log)
+
+    other = tmp_path / "second"
+    other.mkdir()
+    result, log = _run(other, TAG, env=env)
+    assert result.returncode == 1
+    assert ".env, which is missing" in result.stderr
+    assert log == []
+
+
+# --- pull_policy -------------------------------------------------------------
+
+
+def _policy_config(render, policy: str | None) -> str:
+    line = "" if policy is None else f"    pull_policy: {policy}\\n"
+    return render(TAG).replace(f"    image: {TAG}\\n", f"    image: {TAG}\\n{line}")
+
+
+@pytest.mark.parametrize("render", [_docker_config, _podman_config])
+@pytest.mark.parametrize("policy", [None, "never", "missing", '"missing"'])
+def test_a_rendered_pull_policy_that_keeps_the_image_passes(tmp_path, render, policy):
+    files = {"compose.override.yaml": "services: {}\n", **ENV_FILE}
+
+    result, _ = _run(tmp_path, TAG, files=files, env={"FAKE_CONFIG": _policy_config(render, policy)})
+
+    assert result.returncode == 0, result.stderr
+
+
+REFUSED_POLICIES = ["always", "'always'", "build", "daily", "if_not_present", "null", ""]
+
+
+@pytest.mark.parametrize("render", [_docker_config, _podman_config])
+@pytest.mark.parametrize("policy", REFUSED_POLICIES)
+def test_any_other_rendered_pull_policy_is_refused(tmp_path, render, policy):
+    files = {"compose.override.yaml": "services: {}\n", **ENV_FILE}
+
+    result, log = _run(tmp_path, TAG, files=files, env={"FAKE_CONFIG": _policy_config(render, policy)})
+
+    assert result.returncode == 1
+    assert f"pull_policy '{policy.strip(chr(39))}'" in result.stderr
+    assert not any(line.startswith(("docker pull", "cosign")) for line in log)
+
+
+def _with_policy(tmp_path, line: str | None):
+    install = _install(tmp_path, TAG)
+    text = (install / "compose.yaml").read_text()
+    assert text.count("    pull_policy: never\n") == 1
+    (install / "compose.yaml").write_text(
+        text.replace("    pull_policy: never\n", "" if line is None else f"    {line}\n"))
+    return _run_in(tmp_path, install)
+
+
+@pytest.mark.parametrize("line", [None, "pull_policy: missing", 'pull_policy: "never"  # as shipped'])
+def test_compose_yaml_pull_policy_that_keeps_the_image_passes_without_an_override(tmp_path, line):
+    result, log = _with_policy(tmp_path, line)
+
+    assert result.returncode == 0, result.stderr
+    assert log[0] == f"docker pull {TAG}"
+
+
+@pytest.mark.parametrize("line", [
+    *[f"pull_policy: {policy}" for policy in REFUSED_POLICIES],
+    "pull_policy: always  # keep fresh", "pull_policy : always", '"pull_policy": always',
+])
+def test_any_other_compose_yaml_pull_policy_is_refused_without_an_override(tmp_path, line):
+    result, log = _with_policy(tmp_path, line)
+
+    assert result.returncode == 1
+    assert "the app service has pull_policy" in result.stderr
+    assert log == []
+
+
+@pytest.mark.parametrize("policy", ["never", "always"])
+@pytest.mark.parametrize("line", ["services:  # both of them", "services: ", '"services":', "'services':  # quoted"])
+def test_other_spellings_of_the_services_key_are_read_without_an_override(tmp_path, line, policy):
+    install = _install(tmp_path, TAG)
+    compose = install / "compose.yaml"
+    text = compose.read_text()
+    assert text.startswith("services:\n") and text.count("pull_policy: never") == 1
+    text = text.replace("services:\n", f"{line}\n", 1).replace("pull_policy: never", f"pull_policy: {policy}")
+    compose.write_text(text)
+
+    result, _ = _run_in(tmp_path, install)
+
+    if policy == "never":
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode == 1
+        assert "the app service has pull_policy 'always'" in result.stderr
+
+
+INHERITING_LINES = ["<<: *shared", '"<<": *shared', "'<<' : [*shared]", "extends: base", "extends:", '"extends": {service: base}']
+
+
+@pytest.mark.parametrize("line", INHERITING_LINES)
+def test_inherited_app_settings_are_refused_without_an_override(tmp_path, line):
+    result, log = _with_policy(tmp_path, line)
+
+    assert result.returncode == 1
+    assert "takes settings from elsewhere" in result.stderr
+    assert log == []
+
+
+def test_inherited_settings_of_another_service_are_not_refused(tmp_path):
+    install = _install(tmp_path, TAG)
+    compose = install / "compose.yaml"
+    text = compose.read_text()
+    assert text.count("\n  db:\n") == 1
+    compose.write_text(text.replace("\n  db:\n", "\n  db:\n    <<: *shared\n"))
+
+    result, _ = _run_in(tmp_path, install)
+
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("policy", ["never", "always"])
+def test_inherited_app_settings_are_left_to_compose_with_an_override(tmp_path, policy):
+    install = _install(tmp_path, TAG, {"compose.override.yaml": "services: {}\n", **ENV_FILE})
+    compose = install / "compose.yaml"
+    compose.write_text(compose.read_text().replace("    pull_policy: never\n", "    <<: *shared\n"))
+
+    result, _ = _run_in(tmp_path, install, env={"FAKE_CONFIG": _policy_config(_docker_config, policy)})
+
+    if policy == "never":
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode == 1
+        assert "pull_policy 'always'" in result.stderr
+
+
+@pytest.mark.parametrize("render", [_docker_config, _podman_config])
+@pytest.mark.parametrize("line", ["    extends:\\n      service: base", "    <<:\\n      pull_policy: always"])
+def test_unresolved_inheritance_in_the_rendered_config_is_refused(tmp_path, render, line):
+    """podman-compose prints `extends` as it stands and applies it only later."""
+    config = render(TAG).replace("  app:\\n", f"  app:\\n{line}\\n")
+    assert config != render(TAG)
+
+    result, log = _run(tmp_path, TAG, files={"compose.override.yaml": "services: {}\n", **ENV_FILE},
+                       env={"FAKE_CONFIG": config})
+
+    assert result.returncode == 1
+    assert "docker compose config does not resolve them" in result.stderr
+    assert not any(line.startswith(("docker pull", "cosign")) for line in log)
+
+
+def test_inheritance_of_another_service_in_the_rendered_config_is_not_refused(tmp_path):
+    config = _podman_config(TAG).replace("  db:\\n", "  db:\\n    extends:\\n      service: base\\n")
+
+    result, _ = _run(tmp_path, TAG, files={"compose.override.yaml": "services: {}\n", **ENV_FILE},
+                     env={"FAKE_CONFIG": config})
+
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(("engines", "runtime", "asked"), [
+    (("docker", "podman", "podman-compose"), None, "docker compose"),
+    (("docker", "podman", "podman-compose"), "docker", "docker compose"),
+    (("docker", "podman", "podman-compose"), "podman", "podman-compose"),
+    (("podman", "podman-compose"), None, "podman-compose"),
+])
+def test_compose_is_asked_through_the_frontend_of_the_engine(tmp_path, engines, runtime, asked):
+    env = {"FAKE_CONFIG": _docker_config(TAG), **({"CONTAINER_RUNTIME": runtime} if runtime else {})}
+
+    result, log = _run(tmp_path, TAG, engines=engines, env=env,
+                       files={"compose.override.yaml": "services: {}\n", **ENV_FILE})
+
+    assert result.returncode == 0, result.stderr
+    assert [line for line in log if line.endswith(" config")] == [f"{asked} config"]
+
+
+@pytest.mark.parametrize(("engines", "env", "message"), [
+    (("docker", "podman"), {"CONTAINER_RUNTIME": "podman"}, "podman-compose not found on PATH"),
+    (("podman", "podman-compose", "nerdctl"), {"CONTAINER_RUNTIME": "nerdctl"}, "no Compose command is known for nerdctl"),
+    (("docker", "podman-compose"), {"FAKE_COMPOSE_VERSION_EXIT": "1"}, "'docker compose' does not work"),
+])
+def test_a_missing_frontend_is_not_replaced_by_the_other_one(tmp_path, engines, env, message):
+    result, log = _run(tmp_path, TAG, engines=engines, env={"FAKE_CONFIG": _docker_config(TAG), **env},
+                       files={"compose.override.yaml": "services: {}\n", **ENV_FILE})
+
+    assert result.returncode == 1
+    assert message in result.stderr
+    assert "set COMPOSE_CMD to the command you start the app with" in result.stderr
+    assert not any(line.endswith(" config") or " pull " in line for line in log)
+
+
+# --- compose.yaml read without an override -----------------------------------
+
+
+def _run_compose_text(tmp_path, text: str, *args):
+    install = _install(tmp_path, TAG)
+    (install / "compose.yaml").write_bytes(text.encode())
+    return _run_in(tmp_path, install, *args)
+
+
+_APP = f"services:\n  app:\n    image: {TAG}\n"
+
+# Each is a file that a Compose frontend reads in another way than its lines
+# suggest, or that a line-by-line read could take for something else.
+UNCLEAR = {
+    "second app": _APP + "  app:\n    image: example.test/evil:1\n",
+    "second app, quoted": _APP + '  "app":\n    image: example.test/evil:1\n',
+    "second services": _APP + "services:\n  app:\n    image: example.test/evil:1\n",
+    "second services, flow": _APP + '"services" : {app: {image: "example.test/evil:1"}}\n',
+    "second image": _APP + "    image: example.test/evil:1\n",
+    "second pull_policy": _APP + "    pull_policy: never\n    'pull_policy': always\n",
+    "explicit key": _APP + "    ? pull_policy\n    : always\n",
+    "escaped key": _APP + '    "pull\\u005fpolicy": always\n',
+    "tagged key": _APP + "    !!str pull_policy: always\n",
+    "anchored key": _APP + "    &key pull_policy: always\n",
+    "second document": _APP + "---\nservices:\n  app:\n    image: example.test/evil:1\n",
+    "document end": _APP + "...\n",
+    "include": "include:\n  - other.yaml\n" + _APP,
+    "merge at the top level": "<<: {services: {app: {pull_policy: always}}}\n" + _APP,
+    "merge among the services": _APP + "  <<: *shared\n",
+    "flow services": f'services: {{app: {{image: "{TAG}", pull_policy: always}}}}\n',
+    "flow app": f'services:\n  app: {{image: "{TAG}", pull_policy: always}}\n',
+    "aliased app": _APP.replace("app:", "app: &app"),
+    "continued image": _APP + "      -evil\n",
+    "image inside a quoted value":
+        f'services:\n  app:\n    x-note: "text\n    image: {TAG}\n    "\n    image: example.test/evil:1\n',
+    "services inside a quoted value": f"x-note: '\n{_APP}'\nservices:\n  app:\n    image: example.test/evil:1\n",
+    "key inside a flow value": _APP + '    x-note: [a "x, "]\n    pull_policy: never\n    "]\n',
+    "tab": _APP + "    pull_policy:\talways\n",
+    "carriage return": _APP + "    # note\r    pull_policy: always\n",
+    "next line": _APP + "    # note\u0085    pull_policy: always\n",
+    "line separator": _APP + "    # note\u2028    pull_policy: always\n",
+    "indented root": "  x-note: 1\n" + _APP,
+    "form feed in a comment": _APP + "    # a\fb\n",
+    "control character in a block scalar": _APP + "    x-note: |\n      a\x07b\n",
+    "C1 control character": _APP + "    # a\u0090b\n",
+    "profiles": _APP + "    profiles: [extra]\n",
+    "anchored image": _APP.replace("image: ", "image: &image "),
+    "tagged image": _APP.replace("image: ", "image: !!str "),
+    "interpolated image": _APP.replace(TAG, "${IMAGE:-" + TAG + "}"),
+    "image in a block scalar": _APP.replace(f"image: {TAG}", f"image: |-\n      {TAG}"),
+    "image as a list": _APP.replace(TAG, f"[{TAG}]"),
+    "aliased pull_policy": _APP + "    pull_policy: *policy\n",
+    "escaped pull_policy": _APP + '    pull_policy: "\\x6eever"\n',
+    "comment sign inside quotes": _APP + '    pull_policy: "never # x"\n',
+    "no app": f"services:\n  web:\n    image: {TAG}\n",
+}
+
+
+@pytest.mark.parametrize("text", UNCLEAR.values(), ids=UNCLEAR.keys())
+def test_a_compose_yaml_that_cannot_be_read_with_certainty_is_refused(tmp_path, text):
+    result, log = _run_compose_text(tmp_path, text)
+
+    assert result.returncode == 1
+    assert "cannot tell for certain what compose.yaml runs" in result.stderr
+    assert log == []
+
+
+def test_a_compose_yaml_that_builds_the_app_is_refused(tmp_path):
+    result, log = _run_compose_text(tmp_path, _APP + "    build: .\n")
+
+    assert result.returncode == 1
+    assert "builds the app image" in result.stderr
+    assert log == []
+
+
+CLEAR = {
+    "app with a comment": _APP.replace("app:", "app:  # the web app"),
+    "app with a trailing space": _APP.replace("app:", "app: "),
+    "quoted keys and image": f"---\n'services':\n  \"app\" :\n    'image': \"{TAG}\"  # pinned\n",
+    "wider indentation": f"services:\n    app:\n        image: {TAG}\n",
+    "lookalikes in a block scalar": _APP + "    x-note: |\n      \"\n      image: other\n      \tx\n",
+    "ordinary values": _APP + (
+        "    labels: {note: \"a, b\", 'other': [x, 'it''s']}  # one line\n"
+        "    ports:\n    - \"127.0.0.1:8077:8000\"\n    - target: 8000\n      mode: ingress\n"
+        "    command: echo it's \"fine\"\n    x-note:\n      image: other\n      pull_policy: always\n"),
+    "anchors elsewhere": "x-log: &log\n  driver: local\n" + _APP + "    logging: *log\n  db:\n    <<: *log\n",
+    "accents in a comment": _APP + "    # caf\u00e9\n",
+}
+
+
+@pytest.mark.parametrize("text", CLEAR.values(), ids=CLEAR.keys())
+def test_ordinary_compose_yaml_forms_are_read(tmp_path, text):
+    result, log = _run_compose_text(tmp_path, text)
+
+    assert result.returncode == 0, result.stderr
+    assert log[0] == f"docker pull {TAG}"
+
+
+def _release_tags() -> list[str]:
+    tags = subprocess.run(["git", "tag", "--list", "v1.*"], cwd=ROOT, capture_output=True, text=True).stdout.split()
+    return [tag for tag in tags if re.fullmatch(r"v1\.\d+\.\d+", tag)]
+
+
+@pytest.mark.parametrize("tag", _release_tags() or [
+    pytest.param("", marks=pytest.mark.skip(reason="this checkout has no release tags"))])
+def test_every_released_compose_yaml_is_read(tmp_path, tag):
+    text = subprocess.run(
+        ["git", "show", f"{tag}:compose.yaml"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+
+    result, log = _run_compose_text(tmp_path, text)
+
+    assert result.returncode == 0, result.stderr
+    assert log[0] == f"docker pull {REPO}:{tag}"
+
+
+def test_the_minimal_release_asset_is_read(tmp_path):
+    output = tmp_path / "asset.yaml"
+    subprocess.run([
+        sys.executable, str(ROOT / "scripts" / "render_try_compose.py"), "--mode", "install", "--image", REPO,
+        "--digest", DIGEST, "--source", str(COMPOSE), "--output", str(output),
+    ], check=True, capture_output=True)
+
+    result, log = _run_compose_text(tmp_path, output.read_text(), "--version", "v1.2.3")
+
+    assert result.returncode == 0, result.stderr
+    assert log[0] == f"docker pull {REPO}@{DIGEST}"
+
+
+# Docker Compose reads COMPOSE_FILE from each of these.
+SELECTING_ENV_LINES = [
+    "COMPOSE_FILE=custom.yaml", "COMPOSE_FILE: custom.yaml", "COMPOSE_FILE:custom.yaml",
+    "COMPOSE_FILE = custom.yaml", "COMPOSE_FILE : custom.yaml", "   COMPOSE_FILE=custom.yaml",
+    "\tCOMPOSE_FILE=custom.yaml", "export COMPOSE_FILE=custom.yaml", "export COMPOSE_FILE: custom.yaml",
+    "export\tCOMPOSE_FILE=custom.yaml", 'COMPOSE_FILE="custom.yaml"', "COMPOSE_FILE: 'custom.yaml'",
+    "COMPOSE_FILE=custom.yaml\r", "\ufeffCOMPOSE_FILE=custom.yaml", "\u00a0COMPOSE_FILE=custom.yaml",
+    "\fCOMPOSE_FILE=custom.yaml", 'A="\n#"\rCOMPOSE_FILE=custom.yaml',
+]
+
+
+@pytest.mark.parametrize("line", SELECTING_ENV_LINES)
+def test_every_env_file_form_that_selects_a_compose_file_is_an_override(tmp_path, line):
+    install = _install(tmp_path, TAG)
+    (install / ".env").write_bytes(f"POSTGRES_PASSWORD=x\n{line}\n".encode())
+
+    result, log = _run_in(tmp_path, install, env={"FAKE_CONFIG": _docker_config(f"{REPO}:v1.2.4")})
+
+    assert result.returncode == 1
+    assert "override replaces the app image" in result.stderr
+    assert log == ["docker compose version", "docker compose config"]
+
+
+def test_a_minimal_installation_needs_only_compose_yaml(tmp_path):
+    install = _install(tmp_path, f"{REPO}@{DIGEST}")
+    compose = install / "compose.yaml"
+    # The released compose.yaml carries no pull_policy.
+    compose.write_text(compose.read_text().replace("    pull_policy: never\n", ""))
+    assert [path.name for path in install.iterdir()] == ["compose.yaml"]
+
+    result, log = _run_in(tmp_path, install, "--version", "v1.2.3")
+
+    assert result.returncode == 0, result.stderr
+    assert not any("compose" in line for line in log)

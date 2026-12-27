@@ -200,11 +200,13 @@ def test_application_archive_preserves_rows_credentials_sequences_and_restricted
         asyncio.run(finalize_application_restore(target.database_url))
         # Finalization signs every account out: sessions issued before the
         # restore, including any revoked after the backup, no longer match.
-        restored_version = 1 + RESTORE_AUTH_VERSION_STEP
         with psycopg.connect(target.database_url) as conn:
-            assert conn.execute("SELECT array_agg(DISTINCT auth_version) FROM accounts").fetchone() == (
-                [restored_version],)
-            conn.execute("UPDATE accounts SET auth_version=auth_version-%s", (RESTORE_AUTH_VERSION_STEP,))
+            [restored_version] = conn.execute(
+                "SELECT array_agg(DISTINCT auth_version) FROM accounts").fetchone()[0]
+            step = restored_version - 1
+            assert RESTORE_AUTH_VERSION_STEP == 1_000_000_000
+            assert RESTORE_AUTH_VERSION_STEP <= step < RESTORE_AUTH_VERSION_STEP + 2**48
+            conn.execute("UPDATE accounts SET auth_version=auth_version-%s", (step,))
             assert conn.execute("SELECT public.storage_usage_consistent()").fetchone() == (True,)
             assert conn.execute("SELECT COUNT(*) FROM storage_quota_baseline").fetchone() == (2,)
             assert conn.execute(
@@ -213,7 +215,7 @@ def test_application_archive_preserves_rows_credentials_sequences_and_restricted
             ).fetchone() == (1,)
         assert _snapshot(target.database_url) == before
         with psycopg.connect(target.database_url) as conn:
-            conn.execute("UPDATE accounts SET auth_version=auth_version+%s", (RESTORE_AUTH_VERSION_STEP,))
+            conn.execute("UPDATE accounts SET auth_version=auth_version+%s", (step,))
         assert _row_security(target.database_url) == security_before
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             asyncio.run(_verify(target.database_url, first))

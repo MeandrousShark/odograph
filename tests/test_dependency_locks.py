@@ -1,5 +1,10 @@
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -110,3 +115,41 @@ def test_openpyxl_uses_the_locked_lxml_xml_backend():
     assert runtime["lxml"][0] == "6.1.3"
     assert "lxml==6.1.3" in development
     assert openpyxl.LXML is True
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["compiled", "failed-compile"])
+def test_lock_script_gives_the_lock_the_owner_of_its_source(tmp_path, fails):
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    for name in ("Dockerfile", "requirements.txt", "requirements.lock", "scripts/lock_requirements.sh"):
+        shutil.copy(ROOT / name, repo / name)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "log"
+    # The stand-in engine runs the container's own command in the checkout.
+    for name, body in {
+        "engine": 'while [ "$1" != sh ]; do shift; done\nexec "$@"',
+        "pip": 'echo pip >> "$LOG"',
+        "pip-compile": 'echo pip-compile >> "$LOG"\n[ "$FAILS" = 0 ] || exit 3\necho "demo==1" > requirements.lock',
+        "chown": 'echo "chown $*" >> "$LOG"',
+    }.items():
+        (bin_dir / name).write_text(f"#!/bin/sh\n{body}\n")
+        (bin_dir / name).chmod(0o755)
+    before = (repo / "requirements.lock").read_text()
+
+    result = subprocess.run(
+        ["bash", str(repo / "scripts" / "lock_requirements.sh")], capture_output=True, text=True, timeout=30,
+        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "CONTAINER_ENGINE": str(bin_dir / "engine"),
+             "LOG": str(log), "FAILS": str(int(fails))},
+    )
+
+    calls = log.read_text().splitlines()
+    lock = (repo / "requirements.lock").read_text()
+    if fails:
+        assert result.returncode == 3
+        assert calls == ["pip", "pip-compile"]
+        assert lock == before
+    else:
+        assert result.returncode == 0, result.stderr
+        assert calls == ["pip", "pip-compile", "chown --reference=requirements.txt requirements.lock"]
+        assert lock.endswith("\ndemo==1\n")
