@@ -33,7 +33,7 @@ from app.ingest import FailedAuthLimiter, make_router as make_ingest_router
 from app.main import make_templates
 from app.portable import SEEDED_TAG_RULES, SEEDED_VEHICLE, _tag_rule_sort_key
 from app.portable import make_router as make_portable_router
-from app.rates import YearRate, deduction
+from app.rates import MAX_ODOMETER_M, YearRate, deduction
 from app.ui import make_router as make_ui_router
 from app.tracking import create_device
 from app.vehicles import create_vehicle
@@ -1172,6 +1172,47 @@ def test_non_finite_float_rejected(overrides, expected_issue_substring):
         async with pool.connection() as conn:
             assert (await (await conn.execute("SELECT count(*) FROM trips")).fetchone())[0] == 0
             assert (await (await conn.execute("SELECT count(*) FROM places")).fetchone())[0] == 0
+
+    _scenario(run)
+
+
+def _odometer_bundle(odometer_m: float | int) -> dict:
+    bundle = _minimal_bundle(25)
+    bundle["odometer_readings"] = [{
+        "vehicle": 1, "recorded_at": "2026-01-01T00:00:00+00:00",
+        "odometer_m": odometer_m, "note": None,
+    }]
+    return bundle
+
+
+def test_odometer_reading_above_the_typed_entry_bound_is_imported():
+    async def run(pool):
+        transport = httpx.ASGITransport(app=_bare_app(pool))
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            csrf = await _csrf(client)
+            response = await _import(client, csrf, _odometer_bundle(2 * MAX_ODOMETER_M))
+
+        assert response.status_code == 200
+        async with pool.connection() as conn:
+            cur = await conn.execute("SELECT odometer_m FROM odometer_readings")
+            assert await cur.fetchall() == [(2 * MAX_ODOMETER_M,)]
+
+    _scenario(run)
+
+
+def test_odometer_integer_too_large_for_a_float_is_refused():
+    async def run(pool):
+        transport = httpx.ASGITransport(app=_bare_app(pool))
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            csrf = await _csrf(client)
+            response = await _import(client, csrf, _odometer_bundle(10**400))
+
+        assert response.status_code == 400
+        body = response.json()
+        assert body["error"] == "malformed_bundle"
+        assert any("odometer_readings[0].odometer_m" in issue for issue in body["issues"])
+        async with pool.connection() as conn:
+            assert (await (await conn.execute("SELECT count(*) FROM odometer_readings")).fetchone())[0] == 0
 
     _scenario(run)
 

@@ -14,7 +14,7 @@ from app.db import _fetch_schema_version
 from app.detector.runner import DETECTOR_VERSION
 from app.diagnose import build_report, run_connectivity_checks
 from app.odometer import OdometerReading, reconcile
-from app.rates import METERS_PER_MILE, YearRate, carried_rate
+from app.rates import MAX_ODOMETER_M, METERS_PER_MILE, YearRate, carried_rate
 from app.trip_queries import DISPLAY_DISTANCE_SQL
 from app.validation import NTFY_TOPIC_HINT, is_valid_ntfy_topic, parse_finite_number
 from app.vehicles import (
@@ -429,6 +429,9 @@ def register(router: APIRouter) -> None:
             if parsed_value is None or parsed_value <= 0:
                 raise HTTPException(status_code=400, detail="Invalid odometer value")
             odometer_m = parsed_value * METERS_PER_MILE
+            # Also catches a finite entry that overflows to infinity in meters.
+            if odometer_m > MAX_ODOMETER_M:
+                raise HTTPException(status_code=400, detail="Invalid odometer value")
 
             async with request.state.account_pool.connection() as conn:
                 try:

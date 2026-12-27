@@ -9,18 +9,22 @@ from __future__ import annotations
 import asyncio
 import functools
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
+import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from starlette.middleware.sessions import SessionMiddleware
 
 from app.db import make_pool
 from app.account_context import account_id
-from personal_support import personal_request
+from personal_support import configure_personal_app, personal_request
 from prepared_report_support import report_response
 from app.main import make_templates
+from app.rates import METERS_PER_MILE
 from app.ui import make_router
 from conftest import reset_account_db
 
@@ -430,3 +434,87 @@ async def _all_categories_counted_scenario():
 
 def test_reconciliation_detected_distance_counts_all_trip_categories():
     asyncio.run(_all_categories_counted_scenario())
+
+
+def _scenario(run) -> None:
+    async def wrapped():
+        raw_pool = make_pool(TEST_DB)
+        await raw_pool.open(wait=True)
+        try:
+            pool = await reset_account_db(raw_pool)
+            async with pool.connection() as conn:
+                truck_id = await _create_vehicle(conn, "Truck")
+            await run(pool, truck_id)
+        finally:
+            await raw_pool.close()
+
+    asyncio.run(wrapped())
+
+
+# 1e305 miles is finite in meters; 1e308 overflows to infinity.
+@pytest.mark.parametrize("miles", [10_000_000.1, 1e305, 1e308])
+def test_add_reading_above_the_bound_is_refused_and_stores_nothing(miles):
+    async def run(pool, truck_id):
+        with pytest.raises(HTTPException) as exc_info:
+            await _endpoint("/settings/odometer")(
+                _request(pool), vehicle_id=truck_id, date="2026-01-01", time="00:00",
+                value=miles, note="", user=USER,
+            )
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail == "Invalid odometer value"
+        async with pool.connection() as conn:
+            assert await _reading_rows(conn, truck_id) == []
+
+    _scenario(run)
+
+
+@pytest.mark.parametrize("miles", [84_321.4, 10_000_000.0])
+def test_add_reading_up_to_the_bound_is_stored(miles):
+    async def run(pool, truck_id):
+        await _endpoint("/settings/odometer")(
+            _request(pool), vehicle_id=truck_id, date="2026-01-01", time="00:00",
+            value=miles, note="", user=USER,
+        )
+        async with pool.connection() as conn:
+            rows = await _reading_rows(conn, truck_id)
+        assert [row[1] for row in rows] == [miles * METERS_PER_MILE]
+
+    _scenario(run)
+
+
+def test_stored_infinite_reading_is_listed_in_settings_and_can_be_deleted():
+    async def run(pool, truck_id):
+        async with pool.connection() as conn:
+            cur = await conn.execute(
+                "INSERT INTO odometer_readings (account_id, vehicle_id, recorded_at, odometer_m) "
+                "VALUES (%s, %s, %s, 'Infinity') RETURNING id",
+                (account_id(conn), truck_id, datetime(2026, 1, 1, tzinfo=timezone.utc)),
+            )
+            (reading_id,) = await cur.fetchone()
+
+        app = FastAPI()
+        configure_personal_app(app, pool)
+        app.state.config = SimpleNamespace(
+            dev_no_auth=True, display_tz=timezone.utc,
+            geocode_provider=None, app_version="test", app_git_revision="test",
+        )
+        app.state.templates = make_templates(app.state.config)
+        app.add_middleware(SessionMiddleware, secret_key="test-secret")
+        app.include_router(make_router())
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+        ) as client:
+            page = await client.get("/settings")
+            assert page.status_code == 200
+            assert f'id="odometer-{reading_id}"' in page.text
+            csrf = re.search(r'X-CSRF-Token": "([^"]+)"', page.text).group(1)
+
+            deleted = await client.post(
+                f"/settings/odometer/{reading_id}/delete", headers={"X-CSRF-Token": csrf},
+            )
+        assert deleted.status_code == 200
+        assert f'id="odometer-{reading_id}"' not in deleted.text
+        async with pool.connection() as conn:
+            assert await _reading_rows(conn, truck_id) == []
+
+    _scenario(run)
