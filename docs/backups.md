@@ -3,7 +3,9 @@
 How to back up the database, check and restore a backup, and keep `.env`
 safe. Run the commands from the installation directory, the one holding
 `compose.yaml`. The scripts use `docker compose`, or `podman-compose` when
-Docker is absent; set `COMPOSE_CMD` to choose.
+Docker is absent; set `COMPOSE_CMD` to choose. On a host with both Docker and
+Podman, a Podman operator sets `COMPOSE_CMD=podman-compose` for the backup and
+restore scripts, matching the command the app is started with.
 
 ## What the archive covers, and what it doesn't
 

@@ -18,7 +18,10 @@ scripts/backup_database.sh --output backups/pre-upgrade.dump &&
 ```
 
 A [minimal Compose installation](install-compose.md) runs its downloaded
-`./backup_database.sh` and `./restore_database.sh` instead, here and below.
+`./backup_database.sh` and `./restore_database.sh` instead, here and below. On a
+host with both Docker and Podman, a Podman operator sets
+`COMPOSE_CMD=podman-compose` for both scripts, here and below, matching the
+command the app is started with.
 
 Record the image the running app container uses, before anything is pulled. A
 rollback goes back to this release:
@@ -340,7 +343,8 @@ points at a newer release, so `--track v1` cannot go back.
 
 With Podman, use `podman-compose` for every `docker compose` below, set
 `CONTAINER_RUNTIME=podman` for `verify_image.sh`, and in step 6 use the Podman
-forms from [Before any upgrade](#before-any-upgrade).
+forms from [Before any upgrade](#before-any-upgrade). If Docker is installed too,
+also set `COMPOSE_CMD=podman-compose` for `restore_database.sh`.
 
 1. Take the verify and restore scripts from the newest release, since your own
    copies, and those of the previous release, may lack later fixes:
