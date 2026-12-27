@@ -7,6 +7,11 @@ notes are on the
 and in [CHANGELOG.md](../CHANGELOG.md); anything a release changes on its
 own is listed at the top of its notes.
 
+With Podman, use `podman-compose` for `docker compose` throughout, and first run
+`export CONTAINER_RUNTIME=podman COMPOSE_CMD=podman-compose`, so that
+every script checks and uses the images in Podman even where Docker is installed
+too.
+
 ## Before any upgrade
 
 Take a backup and check it, and keep a current copy of `.env`
@@ -18,10 +23,7 @@ scripts/backup_database.sh --output backups/pre-upgrade.dump &&
 ```
 
 A [minimal Compose installation](install-compose.md) runs its downloaded
-`./backup_database.sh` and `./restore_database.sh` instead, here and below. On a
-host with both Docker and Podman, a Podman operator sets
-`COMPOSE_CMD=podman-compose` for both scripts, here and below, matching the
-command the app is started with.
+`./backup_database.sh` and `./restore_database.sh` instead, here and below.
 
 Record the image the running app container uses, before anything is pulled. A
 rollback goes back to this release:
@@ -46,10 +48,13 @@ the image's layer digests and configuration, which stay the same however the
 image was pulled, unlike its ID and repository digest.
 
 With Podman, use `podman inspect` and `podman image inspect`, and replace the
-`app=` line with this one, since `podman-compose ps` lists every service:
+`app=` line with these. `podman-compose ps` lists every container of the
+project, and only the name tells the service's own from a `podman-compose run`:
 
 ```sh
-app="$(podman inspect --format '{{if and .State.Running (eq (index .Config.Labels "com.docker.compose.service") "app")}}{{.Id}}{{end}}' $(podman-compose ps -q) | sed '/^$/d')"
+ids="$(podman-compose ps -q)"
+found="$(podman inspect --format '{{$p := index .Config.Labels "com.docker.compose.project"}}{{if and .State.Running (eq .Name (printf "%s_app_1" $p) (printf "%s-app-1" $p))}}{{.Id}}{{end}}' $(printf '%s\n' "$ids"))"
+app="$(printf '%s\n' "$found" | sed '/^$/d')"
 ```
 
 Keep the archive until the new release has run for a while. It is the only
@@ -88,7 +93,7 @@ and data are kept.
 
 With [cosign](https://docs.sigstore.dev/cosign/system_config/installation/)
 installed, run `scripts/verify_image.sh --track v1` in place of the
-`docker pull` (`CONTAINER_RUNTIME=podman` for Podman). It checks that `v1` is
+`docker pull`. It checks that `v1` is
 signed by this project's release workflow at a stable 1.x tag before
 anything is pulled, pulls that one digest, and only then moves your local
 `v1` to it. If any check fails, it pulls nothing and leaves `v1` as it was.
@@ -154,10 +159,8 @@ merge: remove it, or export `COMPOSE_FILE` with the files you mean to run. A
 hand-edited `compose.yaml` is refused when the script cannot tell for certain
 what it runs, such as one with a second `app` service.
 
-With Podman, use `podman-compose` and
-`CONTAINER_RUNTIME=podman scripts/verify_image.sh`, which then asks
-`podman-compose` what an override runs. If you set `COMPOSE_CMD`, it must be the
-same command you start the app with. A minimal installation
+If you set `COMPOSE_CMD`, it must be the same command you start the app with. A
+minimal installation
 upgrades by downloading the new release's `compose.yaml` asset instead, as
 [its guide](install-compose.md#upgrading) describes, with no
 `verify_image.sh`.
@@ -251,8 +254,8 @@ release and start its database again on the same volume. When both appear,
 start the app with `docker compose up -d`.
 
 With Podman, use `podman-compose`, `podman inspect` and
-`podman image inspect`, and set `db=` with the `podman inspect` line from
-[Before any upgrade](#before-any-upgrade), with `"db"` for `"app"`.
+`podman image inspect`, and replace the `db=` line with those from
+[Before any upgrade](#before-any-upgrade), with `db` for each `app`.
 
 ### Upgrading the PostGIS database image
 
@@ -341,10 +344,8 @@ the upgrade, which the minimal guide names `backups/pre-vX.Y.Z.dump`. A
 rollback pins `PREVIOUS`, also on an install that follows `v1`: `v1` already
 points at a newer release, so `--track v1` cannot go back.
 
-With Podman, use `podman-compose` for every `docker compose` below, set
-`CONTAINER_RUNTIME=podman` for `verify_image.sh`, and in step 6 use the Podman
-forms from [Before any upgrade](#before-any-upgrade). If Docker is installed too,
-also set `COMPOSE_CMD=podman-compose` for `restore_database.sh`.
+With Podman, use the Podman forms from
+[Before any upgrade](#before-any-upgrade) in step 6.
 
 1. Take the verify and restore scripts from the newest release, since your own
    copies, and those of the previous release, may lack later fixes:

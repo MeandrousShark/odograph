@@ -71,9 +71,10 @@ migrations, which run before `/healthz` answers.
 `compose.yaml` comes from the release page, not the repository: that copy
 pins the app image by digest and pulls it. Take every file from the same
 release. The blocks are POSIX `sh` (run them in `sh` or `bash`, not fish);
-with Podman, use `podman-compose` for `docker compose` throughout. Keep a copy
-of `.env` safe ([Protecting `.env`](backups.md#protecting-env)); no backup
-contains it.
+with Podman, use `podman-compose` for `docker compose` throughout, and first run
+`export CONTAINER_RUNTIME=podman COMPOSE_CMD=podman-compose` for the scripts.
+Keep a copy of `.env` safe ([Protecting `.env`](backups.md#protecting-env)); no
+backup contains it.
 
 ## Then
 

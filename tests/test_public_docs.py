@@ -369,6 +369,19 @@ def test_guides_start_the_app_only_if_the_image_check_passed():
     assert checking >= 4
 
 
+def test_guides_that_verify_the_image_tell_podman_users_to_check_it_in_podman():
+    """Otherwise a host with both engines checks Docker's image and runs Podman's."""
+    checked = []
+    for relative in PUBLIC_MARKDOWN:
+        text = (ROOT / relative).read_text(encoding="utf-8")
+        blocks = [block for block in _sh_blocks(text) if re.search(r"verify_image\.sh(\s|$)", block)]
+        if blocks:
+            checked.append(relative)
+            assert "`export CONTAINER_RUNTIME=podman COMPOSE_CMD=podman-compose`" in text or all(
+                "CONTAINER_RUNTIME=podman" in block for block in blocks), relative
+    assert {"README.md", "docs/backups.md", "docs/upgrading.md"} <= set(checked)
+
+
 @pytest.mark.parametrize(("block", "chained"), [
     ("scripts/verify_image.sh &&\n  docker compose up -d\n", True),
     ("(\n    set -e\n    scripts/verify_image.sh\n    docker compose up -d\n)\n", True),
@@ -430,14 +443,14 @@ def test_recording_the_running_image_saves_a_whole_record_or_none(tmp_path, brok
 def test_the_podman_lookup_finds_one_running_container_or_says_so(tmp_path):
     record, _ = _record_and_compare_blocks()
     lookup, = [block for block in _sh_blocks(_section("docs/upgrading.md", "## Before any upgrade"))
-               if block.startswith('app="$(podman ')]
+               if block.startswith('ids="$(podman-compose ps -q)"')]
     block = record.replace('app="$(docker compose ps -q app)"\n', lookup)
     assert block != record
     (tmp_path / "bin").mkdir()
     for name, body in {
-        "podman-compose": "echo 1a; echo 2b; echo 3c",
+        "podman-compose": 'echo 1a; echo 2b; echo 3c; exit "${FAKE_PS_EXIT:-0}"',
         # The template prints an empty line for every other container.
-        "podman": 'printf "\\n%b\\n" "$FAKE_APP"',
+        "podman": 'printf "\\n%b\\n" "$FAKE_APP"; [ "$*" = "inspect --format $3 1a 2b 3c" ] && exit "${FAKE_FOUND_EXIT:-0}"',
     }.items():
         (tmp_path / "bin" / name).write_text(f"#!/bin/sh\n{body}\n")
         (tmp_path / "bin" / name).chmod(0o755)
@@ -447,6 +460,10 @@ def test_the_podman_lookup_finds_one_running_container_or_says_so(tmp_path):
         result = _run_block(tmp_path, block, app=wrong)
         assert result.returncode == 1
         assert result.stderr == "error: need exactly one running app container\n"
+    # An ID printed by a command that failed is not taken.
+    for failing in ("FAKE_PS_EXIT", "FAKE_FOUND_EXIT"):
+        result = _run_block(tmp_path, f"export {failing}=1\n{block}", app="2b")
+        assert result.returncode == 1 and result.stdout == ""
 
 
 def test_comparing_the_rolled_back_image_needs_two_equal_records(tmp_path):
@@ -471,6 +488,9 @@ def test_every_upgrade_block_stops_at_the_first_failed_command():
         if block.startswith("(\n    set -e"):
             assert block.endswith("\n)\n")
             continue
+        if block.startswith("ids="):
+            continue  # Lines for the group in the block above it.
+        assert ";" not in re.sub(r"\buntil [^\n]*; do [^\n]*; done", "", block), block
         commands = [line for line in re.split(r"(?<!&&)(?<!\\)\n", block.strip()) if not line.startswith("#")]
         assert len(commands) == 1, block
 
