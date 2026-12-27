@@ -58,6 +58,12 @@ run Compose:
 0 3 * * * cd /opt/odograph && scripts/backup_database.sh >> "$HOME/odograph-backup.log" 2>&1
 ```
 
+Cron does not see what you exported in your shell. With Podman, use:
+
+```cron
+0 3 * * * cd /opt/odograph && COMPOSE_CMD=podman-compose scripts/backup_database.sh >> "$HOME/odograph-backup.log" 2>&1
+```
+
 ## Verifying an archive
 
 ```sh
@@ -142,11 +148,11 @@ for example in a password manager. Without it:
 If `.env` is gone, run `scripts/generate_env.sh` and put back each setting
 you used ([Configuration reference](configuration.md)). The database volume is
 named after the Compose project. If it still exists, find it with
-`docker volume ls`: for `odograph_dbdata`, set `COMPOSE_PROJECT_NAME=odograph`
-in `.env` before starting, or Odograph starts with a new, empty database. A minimal install
-has no such script: write `.env` from `.env.example` as its
-[install block](install-compose.md#install) does. The restored data is
-unaffected.
+`docker volume ls` (`podman volume ls` with Podman): for `odograph_dbdata`, set
+`COMPOSE_PROJECT_NAME=odograph` in `.env` before starting, or Odograph starts
+with a new, empty database. A minimal install has no such script: write `.env`
+from `.env.example` as its [install block](install-compose.md#install) does. The
+restored data is unaffected.
 
 ## Encryption and off-host copies
 

@@ -49,7 +49,8 @@ image was pulled, unlike its ID and repository digest.
 
 With Podman, use `podman inspect` and `podman image inspect`, and replace the
 `app=` line with these. `podman-compose ps` lists every container of the
-project, and only the name tells the service's own from a `podman-compose run`:
+project, and only the name tells the service's own from a `podman-compose run`.
+This assumes default container names, without a `container_name` in an override:
 
 ```sh
 ids="$(podman-compose ps -q)"
@@ -208,7 +209,8 @@ line:
 
 `--track v1` also moves the app to the newest 1.x release. Without cosign, an
 install that follows `v1` runs
-`docker pull ghcr.io/meandrousshark/odograph:v1` instead, unchecked.
+`docker pull ghcr.io/meandrousshark/odograph:v1` instead (`podman pull` with
+Podman), unchecked.
 
 ### Database image security rebuilds
 

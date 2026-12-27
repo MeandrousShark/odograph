@@ -15,6 +15,10 @@ guide at its tag.
 
 ## Install
 
+The blocks are POSIX `sh` (run them in `sh` or `bash`, not fish). With Podman,
+use `podman-compose` for `docker compose` throughout, and first run
+`export CONTAINER_RUNTIME=podman COMPOSE_CMD=podman-compose` for the scripts.
+
 Replace `vX.Y.Z` with the release and set `TZ_NAME` to your
 [IANA timezone](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones)
 first, since the administrator account takes it. Run this where no `odograph`
@@ -70,11 +74,8 @@ migrations, which run before `/healthz` answers.
 
 `compose.yaml` comes from the release page, not the repository: that copy
 pins the app image by digest and pulls it. Take every file from the same
-release. The blocks are POSIX `sh` (run them in `sh` or `bash`, not fish);
-with Podman, use `podman-compose` for `docker compose` throughout, and first run
-`export CONTAINER_RUNTIME=podman COMPOSE_CMD=podman-compose` for the scripts.
-Keep a copy of `.env` safe ([Protecting `.env`](backups.md#protecting-env)); no
-backup contains it.
+release. Keep a copy of `.env` safe
+([Protecting `.env`](backups.md#protecting-env)); no backup contains it.
 
 ## Then
 
