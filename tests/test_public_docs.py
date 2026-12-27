@@ -389,7 +389,7 @@ case "$*" in
     *) exit 90 ;;
 esac
 """
-_RECORD = "v1.9.0 sha256:" + "a" * 64 + " sha256:" + "b" * 64
+_RECORD = "v1.9.0 sha256:" + "a" * 64 + " sha256:" + "b" * 64 + ' {"Cmd":["serve"]}'
 
 
 def _record_and_compare_blocks() -> tuple[str, str]:
@@ -410,8 +410,8 @@ def _run_block(tmp_path, block: str, *, app="c1", record=_RECORD, inspect_fails=
         "FAKE_INSPECT_FAILS": inspect_fails})
 
 
-BROKEN_INSPECTS = [{"app": ""}, {"inspect_fails": "1"}, {"record": ""}, {"record": "v1.9.0"},
-                   {"record": _RECORD.removeprefix("v1.9.0")}]
+BROKEN_INSPECTS = [{"app": ""}, {"app": "c1\nc2"}, {"inspect_fails": "1"}, {"record": ""}, {"record": "v1.9.0"},
+                   {"record": _RECORD.removeprefix("v1.9.0")}, {"record": _RECORD.split(" {")[0]}]
 
 
 @pytest.mark.parametrize("broken", BROKEN_INSPECTS)
@@ -419,7 +419,7 @@ def test_recording_the_running_image_saves_a_whole_record_or_none(tmp_path, brok
     record, _ = _record_and_compare_blocks()
 
     result = _run_block(tmp_path, record)
-    assert (result.returncode, result.stdout) == (0, _RECORD + "\n")
+    assert (result.returncode, result.stdout) == (0, "v1.9.0\n")
     assert (tmp_path / "backups/pre-upgrade.image").read_text() == _RECORD + "\n"
 
     # An older record must not pass for a new one either.
@@ -434,13 +434,23 @@ def test_comparing_the_rolled_back_image_needs_two_equal_records(tmp_path):
 
     saved.write_text(_RECORD + "\n")
     assert _run_block(tmp_path, compare).stdout == "same image\n"
-    for wrong in (*BROKEN_INSPECTS, {"record": _RECORD.replace("v1.9.0", "v1.9.1")}):
+    for wrong in (*BROKEN_INSPECTS, {"record": _RECORD.replace("v1.9.0", "v1.9.1")},
+                  {"record": _RECORD.replace("serve", "other")}):
         result = _run_block(tmp_path, compare, **wrong)
         assert result.returncode != 0 and "same image" not in result.stdout
     # Two failures are not equal records.
     saved.write_text("\n")
     result = _run_block(tmp_path, compare, record="")
     assert result.returncode != 0 and "same image" not in result.stdout
+
+
+def test_every_upgrade_block_stops_at_the_first_failed_command():
+    for block in _sh_blocks((ROOT / "docs/upgrading.md").read_text(encoding="utf-8")):
+        if block.startswith("(\n    set -e"):
+            assert block.endswith("\n)\n")
+            continue
+        commands = [line for line in re.split(r"(?<!&&)(?<!\\)\n", block.strip()) if not line.startswith("#")]
+        assert len(commands) == 1, block
 
 
 def test_no_guide_block_hides_a_failed_command_in_a_comparison():

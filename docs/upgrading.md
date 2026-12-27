@@ -13,8 +13,8 @@ Take a backup and check it, and keep a current copy of `.env`
 ([Protecting `.env`](backups.md#protecting-env)):
 
 ```sh
-scripts/backup_database.sh --output backups/pre-upgrade.dump
-scripts/restore_database.sh --verify-only backups/pre-upgrade.dump
+scripts/backup_database.sh --output backups/pre-upgrade.dump &&
+  scripts/restore_database.sh --verify-only backups/pre-upgrade.dump
 ```
 
 A [minimal Compose installation](install-compose.md) runs its downloaded
@@ -29,24 +29,24 @@ rollback goes back to this release:
     mkdir -p backups
     rm -f backups/pre-upgrade.image
     app="$(docker compose ps -q app)"
+    case "$app" in "" | *[!0-9a-f]*) echo "error: need exactly one running app container" >&2; exit 1 ;; esac
     image="$(docker inspect --format '{{.Image}}' "$app")"
-    record="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}{{range .RootFS.Layers}} {{.}}{{end}}' "$image")"
-    printf '%s\n' "$record" | grep -Eq '^v[0-9][^ ]*( sha256:[0-9a-f]{64})+$'
+    record="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}{{range .RootFS.Layers}} {{.}}{{end}} {{json .Config}}' "$image")"
+    printf '%s\n' "$record" | grep -Eq '^v[0-9][^ ]*( sha256:[0-9a-f]{64})+ [{].*[}]$'
     printf '%s\n' "$record" > backups/pre-upgrade.image
-    cat backups/pre-upgrade.image
+    cut -d' ' -f1 backups/pre-upgrade.image
 )
 ```
 
-It must print a version and the digests of the image's layers; if not, nothing
-was recorded. Layer digests stay the same however the image was pulled, unlike
-its ID and repository digest.
+It must print the version; if not, nothing was recorded. The record also holds
+the image's layer digests and configuration, which stay the same however the
+image was pulled, unlike its ID and repository digest.
 
 With Podman, use `podman inspect` and `podman image inspect`, and replace the
-`app=` line with this one. It finds the running container that podman-compose
-started from this directory:
+`app=` line with this one, since `podman-compose ps` lists every service:
 
 ```sh
-app="$(podman ps -q --filter label=com.docker.compose.project.working_dir="$(pwd -P)" --filter label=com.docker.compose.service=app)"
+app="$(podman inspect --format '{{if and .State.Running (eq (index .Config.Labels "com.docker.compose.service") "app")}}{{.Id}}{{end}}' $(podman-compose ps -q) | grep .)"
 ```
 
 Keep the archive until the new release has run for a while. It is the only
@@ -125,8 +125,8 @@ the tag and checks its signature with
 3. Check out the target release:
 
    ```sh
-   git fetch --tags
-   git checkout vX.Y.Z
+   git fetch --tags &&
+     git checkout vX.Y.Z
    ```
 
 4. **If the database image is unchanged, verify the app image, start it and
@@ -152,7 +152,9 @@ hand-edited `compose.yaml` is refused when the script cannot tell for certain
 what it runs, such as one with a second `app` service.
 
 With Podman, use `podman-compose` and
-`CONTAINER_RUNTIME=podman scripts/verify_image.sh`. A minimal installation
+`CONTAINER_RUNTIME=podman scripts/verify_image.sh`, which then asks
+`podman-compose` what an override runs. If you set `COMPOSE_CMD`, it must be the
+same command you start the app with. A minimal installation
 upgrades by downloading the new release's `compose.yaml` asset instead, as
 [its guide](install-compose.md#upgrading) describes, with no
 `verify_image.sh`.
@@ -227,6 +229,7 @@ first command that fails, including a failed verification:
     db_image="$(sed -n '/^  db:/,/^  [^ ]/s/^    image: *//p' compose.yaml)"
     test -n "$db_image"
     db="$(docker compose ps -q db)"
+    case "$db" in "" | *[!0-9a-f]*) echo "error: need exactly one running db container" >&2; exit 1 ;; esac
     running="$(docker inspect --format '{{.Image}}' "$db")"
     pinned="$(docker image inspect --format '{{.Id}}' "$db_image")"
     test -n "$running"
@@ -245,8 +248,8 @@ release and start its database again on the same volume. When both appear,
 start the app with `docker compose up -d`.
 
 With Podman, use `podman-compose`, `podman inspect` and
-`podman image inspect`, and set `db=` with the `podman ps` line from
-[Before any upgrade](#before-any-upgrade), with `service=db`.
+`podman image inspect`, and set `db=` with the `podman inspect` line from
+[Before any upgrade](#before-any-upgrade), with `"db"` for `"app"`.
 
 ### Upgrading the PostGIS database image
 
@@ -385,10 +388,11 @@ forms from [Before any upgrade](#before-any-upgrade).
    ```sh
    (
        set -e
-       grep -Eq '^v[0-9][^ ]*( sha256:[0-9a-f]{64})+$' backups/pre-upgrade.image
+       grep -Eq '^v[0-9][^ ]*( sha256:[0-9a-f]{64})+ [{].*[}]$' backups/pre-upgrade.image
        app="$(docker compose ps -q app)"
+       case "$app" in "" | *[!0-9a-f]*) echo "error: need exactly one running app container" >&2; exit 1 ;; esac
        image="$(docker inspect --format '{{.Image}}' "$app")"
-       docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}{{range .RootFS.Layers}} {{.}}{{end}}' "$image" > backups/rollback/running.image
+       docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}{{range .RootFS.Layers}} {{.}}{{end}} {{json .Config}}' "$image" > backups/rollback/running.image
        diff backups/pre-upgrade.image backups/rollback/running.image
        echo "same image"
    )
