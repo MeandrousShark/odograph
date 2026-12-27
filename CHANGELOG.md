@@ -78,6 +78,12 @@ reproduced here.
 - Editing a manual trip keeps its exact stored times and distance unless you
   change them. Saving only its notes, for example, rounded the distance to a
   tenth of a mile and dropped the seconds.
+- Settings refuses an odometer reading above 10,000,000 miles. An extremely
+  large entry was stored as infinite. Delete a reading like that in Settings,
+  or the annual report and the portable export can fail.
+- A portable import holding an integer too large to read as a number is refused
+  like any other invalid file, instead of failing with a server error.
+- A press on Review right after the next trip appears is no longer lost.
 
 ## [1.9.1] - 2026-12-23
 

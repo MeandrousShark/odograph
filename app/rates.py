@@ -6,6 +6,9 @@ from app.account_context import account_id
 
 METERS_PER_MILE = 1609.344
 
+# A typo guard on a typed odometer reading; imported readings are not limited.
+MAX_ODOMETER_M = 10_000_000 * METERS_PER_MILE
+
 ENV_PREFIX = "MILEAGE_RATE_"
 
 

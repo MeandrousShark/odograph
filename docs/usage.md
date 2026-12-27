@@ -221,7 +221,8 @@ usable value at either end, or the readings go down, do not rise or cover
 less than the business miles, the comparison is Provisional and uses
 GPS-detected miles, and the annual report page says why the readings were
 not used. Readings never change the standard
-mileage deduction. To correct one, delete it and add a new one.
+mileage deduction. A reading you add can be at most 10,000,000 miles. To
+correct one, delete it and add a new one.
 
 ## Report and Stats
 

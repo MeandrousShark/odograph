@@ -309,7 +309,9 @@ function makeBrowser({ initialMap = null } = {}) {
     });
   };
 
+  const wired = [];
   const htmx = {
+    process(element) { wired.push(element); },
     ajax(method, path, options) {
       if (path.endsWith("/undo")) observedUndoAction = context.lastReviewAction;
       return issue(method, path, options);
@@ -381,11 +383,23 @@ function makeBrowser({ initialMap = null } = {}) {
     for (const callback of bodyListeners.get("htmx:afterSettle") || []) callback(event);
   };
 
+  // htmx:afterSwap fires with the new card before htmx settles it, and with
+  // the card already on screen (`same: true`) after an hx-swap="none" save.
+  const swap = ({ same = false } = {}) => {
+    const card = same ? pageCard : (pageCard = makeCard({}));
+    for (const callback of bodyListeners.get("htmx:afterSwap") || []) {
+      callback({ target: body, detail: { elt: card } });
+    }
+    return card;
+  };
+
   return {
     context,
     maps: L.maps,
     announcer,
     settle,
+    swap,
+    wired,
     dispatch,
     body,
     form,
@@ -603,6 +617,29 @@ test("an auto-selected Business is committed so re-activating it clears it", () 
   browser.dispatch("click", browser.fields.category);
   assert.strictEqual(browser.fields.category.checked, false);
   assert.strictEqual(browser.context.committedReviewCategory, null);
+});
+
+test("a swapped-in card is wired and its category re-read before it settles", () => {
+  const browser = makeBrowser();
+  // The new card arrives with no category, after one that had Business.
+  browser.fields.category.checked = false;
+  const card = browser.swap();
+  assert.deepStrictEqual(browser.wired, [card]);
+
+  browser.fields.category.checked = true;
+  browser.dispatch("click", browser.fields.category);
+  assert.strictEqual(browser.fields.category.checked, true);
+});
+
+test("an autosave's swap event on the card already on screen does not wire it again", () => {
+  const browser = makeBrowser();
+  browser.swap({ same: true });
+  assert.deepStrictEqual(browser.wired, []);
+
+  const card = browser.swap();
+  browser.swap({ same: true });
+  browser.swap({ same: true });
+  assert.deepStrictEqual(browser.wired, [card]);
 });
 
 test("announcer is empty on initial load", () => {

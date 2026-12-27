@@ -8,6 +8,7 @@ from __future__ import annotations
 import pytest
 
 from app.portable import FORMAT, FORMAT_VERSION, normalize_bundle
+from app.validation import parse_finite_number
 
 BASE_VEHICLE = {
     "$id": 1, "name": "Car", "make": None, "model": None, "plate": None,
@@ -274,6 +275,10 @@ def test_trip_distance_m_and_odometer_reading_zero_are_accepted():
     assert issues == []
     assert normalized["trips"][0]["distance_m"] == 0
     assert normalized["odometer_readings"][0]["odometer_m"] == 0
+
+
+def test_integer_too_large_for_a_float_is_an_invalid_number():
+    assert parse_finite_number(10**400) is None
 
 
 # --- FIX 6: an empty vehicles array is rejected -------------------------------
