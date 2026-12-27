@@ -30,7 +30,10 @@ def parse_finite_number(
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    value = float(value)
+    try:
+        value = float(value)
+    except OverflowError:
+        return None
     if not math.isfinite(value):
         return None
     if minimum is not None and value < minimum:

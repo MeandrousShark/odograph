@@ -78,6 +78,8 @@ reproduced here.
 - Editing a manual trip keeps its exact stored times and distance unless you
   change them. Saving only its notes, for example, rounded the distance to a
   tenth of a mile and dropped the seconds.
+- A portable import holding an integer too large to read as a number is refused
+  like any other invalid file, instead of failing with a server error.
 
 ## [1.9.1] - 2026-12-23
 
