@@ -23,6 +23,7 @@ ISSUER = "https://token.actions.githubusercontent.com"
 _FAKE_ENGINE = r"""#!/bin/sh
 printf '%s %s\n' "${0##*/}" "$*" >> "$FAKE_LOG"
 case "$1 $2" in
+    "--version ") echo "${FAKE_VERSION:-}" ;;
     "pull "*) exit "${FAKE_PULL_EXIT:-0}" ;;
     "tag "*) exit "${FAKE_TAG_EXIT:-0}" ;;
     "image inspect") printf '%b' "$FAKE_INSPECT"; exit "${FAKE_INSPECT_EXIT:-0}" ;;
@@ -947,6 +948,29 @@ def test_a_missing_frontend_is_not_replaced_by_the_other_one(tmp_path, engines, 
     assert message in result.stderr
     assert "set COMPOSE_CMD to the command you start the app with" in result.stderr
     assert not any(line.endswith(" config") or " pull " in line for line in log)
+
+
+@pytest.mark.parametrize(("version", "env", "refused"), [
+    ("Docker version 29.1.0, build abc", {"COMPOSE_CMD": "podman-compose"}, True),
+    ("Docker version 29.1.0, build abc", {"COMPOSE_CMD": "podman-compose", "CONTAINER_RUNTIME": "docker"}, True),
+    ("Docker version 29.1.0, build abc", {"COMPOSE_CMD": "docker compose"}, False),
+    ("Docker version 29.1.0, build abc", {}, False),
+    # The podman-docker package installs Podman as `docker`.
+    ("podman version 5.4.0", {"COMPOSE_CMD": "podman-compose"}, False),
+    ("podman version 5.4.0", {"COMPOSE_CMD": "podman-compose", "CONTAINER_RUNTIME": "podman"}, False),
+    # Docker Compose can drive Podman through its socket.
+    ("podman version 5.4.0", {"COMPOSE_CMD": "docker compose", "CONTAINER_RUNTIME": "podman"}, False),
+])
+def test_podman_compose_with_the_docker_engine_is_refused(tmp_path, version, env, refused):
+    result, log = _run(tmp_path, TAG, engines=("docker", "podman", "podman-compose"),
+                       env={"FAKE_VERSION": version, **env})
+
+    if refused:
+        assert result.returncode == 1
+        assert "COMPOSE_CMD=podman-compose" in result.stderr and "CONTAINER_RUNTIME=podman" in result.stderr
+        assert log == ["docker --version"]
+    else:
+        assert result.returncode == 0, result.stderr
 
 
 # --- compose.yaml read without an override -----------------------------------
