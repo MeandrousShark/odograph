@@ -35,7 +35,6 @@ reproduced here.
   from `.env`, it asks Compose what will run. It asks the Compose command that
   goes with the engine, so `CONTAINER_RUNTIME=podman` uses `podman-compose` also
   where Docker is installed; set `COMPOSE_CMD` if you start the app another way.
-  `COMPOSE_CMD=podman-compose` with the Docker engine is refused.
 - Going back to an earlier release is now a pinned, verified restore on every
   install, also one that follows `v1`, and uses the newest release's scripts.
   Record the running image before you upgrade

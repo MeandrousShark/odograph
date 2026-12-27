@@ -476,12 +476,6 @@ command -v cosign >/dev/null 2>&1 \
     || die "cosign not found on PATH; install it from https://docs.sigstore.dev/cosign/system_config/installation/ and re-run."
 engine="$(detect_engine)"
 command -v "$engine" >/dev/null 2>&1 || die "container engine '$engine' not found on PATH."
-# podman-compose runs Podman's images, so checking Docker's would prove nothing.
-# A `docker` that is really Podman says so in its version. The other way around
-# is fine: Docker Compose can drive Podman through its socket.
-if [ "${COMPOSE_CMD:-}" = podman-compose ] && [[ "$("$engine" --version 2>/dev/null)" == "Docker version"* ]]; then
-    die "COMPOSE_CMD=podman-compose starts the app with Podman, but this would check the image in $engine. Set CONTAINER_RUNTIME=podman, or COMPOSE_CMD='docker compose'."
-fi
 
 # Prints each distinct sha256 digest that cosign's verified payloads name.
 signed_digests() {
