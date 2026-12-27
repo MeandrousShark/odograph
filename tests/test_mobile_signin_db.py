@@ -7,6 +7,7 @@ import asyncio
 import base64
 import hashlib
 import html
+import json
 import logging
 import os
 import re
@@ -128,6 +129,10 @@ async def _run_site(monkeypatch, check, *, mobile_signin=True):
 
 def _site(monkeypatch, check, **kwargs):
     asyncio.run(_run_site(monkeypatch, check, **kwargs))
+
+
+def _session_data(cookie) -> dict:
+    return json.loads(base64.b64decode(cookie.split(".", 1)[0]))
 
 
 def _csrf(page) -> str:
@@ -282,6 +287,45 @@ def test_linked_oidc_account_signs_in_from_signed_out_and_signed_in_browsers(mon
             assert second.status_code == 200
             assert (await site.sql("SELECT account_id, count(*) FROM api_grants GROUP BY account_id")) == [
                 (site.member["id"], 2)]
+    _site(monkeypatch, check)
+
+
+def test_oidc_sign_in_link_keeps_a_valid_session_and_its_pending_request(monkeypatch):
+    async def check(site):
+        async with site.client() as client:
+            assert (await _login_oidc(site, client)).headers["location"] == "/"
+            home = await client.get("/login/oidc")
+            assert home.status_code == 303 and home.headers["location"] == "/"
+
+            verifier, challenge = _pkce()
+            await _authorize(client, challenge, state="kept-state")
+            pending, session = client.cookies.get(COOKIE_NAME), client.cookies.get("session")
+            again = await client.get("/login/oidc")
+            assert again.status_code == 303
+            assert again.headers["location"] == "/mobile/authorize/confirm"
+            assert client.cookies.get(COOKIE_NAME) == pending
+            assert _session_data(client.cookies.get("session")) == _session_data(session)
+            page, finished = await _decide(client)
+            assert OIDC_EMAIL in page.text
+            exchanged = await _exchange(client, _callback(finished)["code"], verifier)
+            assert exchanged.status_code == 200
+            assert (await site.sql("SELECT account_id FROM api_grants")) == [(site.member["id"],)]
+    _site(monkeypatch, check)
+
+
+@pytest.mark.parametrize("change", ["is_enabled=false", "auth_version=auth_version+1"])
+def test_oidc_sign_in_link_replaces_a_session_that_is_no_longer_valid(monkeypatch, change):
+    async def check(site):
+        async with site.client() as client:
+            await _login_local(client)
+            assert "account_id" in _session_data(client.cookies.get("session"))
+            await site.sql(f"UPDATE accounts SET {change} WHERE id=%s", (site.local["id"],))
+            started = await client.get("/login/oidc")
+            assert started.status_code == 303
+            assert started.headers["location"].startswith(ISSUER)
+            assert client.cookies.get("session") is None
+            assert (await _login_oidc(site, client)).headers["location"] == "/"
+            assert _session_data(client.cookies.get("session"))["account_id"] == site.member["id"]
     _site(monkeypatch, check)
 
 
@@ -627,10 +671,15 @@ def test_logins_without_a_pending_request_keep_their_destinations(monkeypatch):
             assert (oidc.status_code, oidc.headers["location"]) == (303, "/")
         async with site.client() as client:
             # A cookie naming no live request changes nothing.
-            client.cookies.set(COOKIE_NAME, secrets.token_urlsafe(32), domain="test")
+            unknown = secrets.token_urlsafe(32)
+            client.cookies.set(COOKIE_NAME, unknown)
             assert (await _login_local(client)).headers["location"] == "/"
-            client.cookies.set(COOKIE_NAME, "not a request id", domain="test")
+            assert f"{COOKIE_NAME}={unknown}" in site.cookies_seen["/login/local"][-1]
+        async with site.client() as client:
+            # Signed out: a signed-in browser never reaches the provider.
+            client.cookies.set(COOKIE_NAME, "not a request id")
             assert (await _login_oidc(site, client)).headers["location"] == "/"
+            assert f"{COOKIE_NAME}=not a request id" in site.cookies_seen["/auth/callback"][-1]
     _site(monkeypatch, check)
 
 
@@ -646,8 +695,10 @@ def test_with_signin_off_existing_grants_refresh_call_me_and_revoke_themselves(m
             assert (await client.post("/mobile/authorize/confirm",
                                       data={"decision": "approve", "csrf_token": "x"})).status_code == 404
             # A leftover cookie does not divert the login either.
-            client.cookies.set(COOKIE_NAME, secrets.token_urlsafe(32), domain="test")
+            unknown = secrets.token_urlsafe(32)
+            client.cookies.set(COOKIE_NAME, unknown)
             assert (await _login_local(client)).headers["location"] == "/"
+            assert f"{COOKIE_NAME}={unknown}" in site.cookies_seen["/login/local"][-1]
 
             exchange = await _exchange(client, secrets.token_urlsafe(32), _pkce()[0])
             assert exchange.status_code == 403 and exchange.json()["error"]["code"] == "signin_disabled"
