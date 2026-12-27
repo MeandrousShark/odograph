@@ -33,7 +33,7 @@ reproduced here.
 
 - Tagging, editing, deleting and acknowledging a trip on a place's page work
   again. Every one was refused because the page sent an empty security token.
-  The page's totals, report summary and rules now update after each.
+  The page's totals and report summary now change with the trip.
 - The Review count in the navigation updates when a trip is tagged, edited or
   deleted, without reloading the page.
 - **Time spent** on the Places heatmap counts time once when two of your

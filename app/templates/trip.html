@@ -483,7 +483,6 @@ document.addEventListener('change', function (event) {
     if (tripPoints) return;
     splitStatus.textContent = 'Loading the route points...';
     try {
-      window.PageRefresh?.yieldToUser();
       const resp = await fetch(window.location.pathname + '/points');
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       tripPoints = await resp.json();

@@ -1,5 +1,6 @@
-{# What a row action on the place page can change besides its row. The page
-   reloads this from its own route after each one. #}
+{# What a row action on the place page can change besides its row. The
+   answer to one swaps this in out of band, under the stable id. #}
+<div id="place-year-summary"{% if place_summary_oob | default(false, true) %} hx-swap-oob="outerHTML"{% endif %}>
   <div class="summary-tiles place-summary">
     <div class="summary-tile"><span>Trips</span><strong>{{ totals.trip_count }}</strong></div>
     <div class="summary-tile"><span>Arrivals</span><strong>{{ totals.arrivals }}</strong></div>
@@ -36,3 +37,4 @@
     <p class="muted">No auto-tag rule names {{ place.name }} or the {{ place.kind | capitalize }} kind.</p>
     {% endif %}
   </section>
+</div>

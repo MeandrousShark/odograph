@@ -32,10 +32,7 @@
 
   <div id="place-map" class="place-map"></div>
 
-  <div id="place-year-summary">
   {% include "_place_year_summary.html" %}
-  </div>
-  <div id="place-summary-status" class="place-summary-status muted" role="status"></div>
 
   <section class="place-trips" aria-labelledby="place-trips-heading">
     <div class="place-trips-header">
@@ -43,7 +40,9 @@
       <a class="control control-secondary" href="{{ archive_url }}">Open in Trips</a>
     </div>
     {% if trips %}
-    <div class="trip-archive-row-list">
+    {# Every row action inherits these, so its answer can carry this page's
+       figures too. The names differ from fields the row's own requests use. #}
+    <div class="trip-archive-row-list" hx-vals='{"place_page": {{ place.id }}, "place_page_year": {{ year }}}'>
       <div class="trip-archive-row-header" aria-hidden="true">
         <span class="trip-archive-row-header-select"></span>
         <span class="trip-archive-row-header-time">Date &amp; time</span>
@@ -77,26 +76,6 @@
     const circle = L.circle(center, { radius: radius, color: routeColor, fillOpacity: 0.15 }).addTo(map);
     L.marker(center, { title: {{ place.name | tojson }} }).addTo(map);
     map.fitBounds(circle.getBounds().pad(0.5));
-  })();
-</script>
-<script nonce="{{ csp_nonce }}">
-  // A row action answers with its row alone, so reload the figures that
-  // cover the whole year after each one that committed.
-  (function () {
-    const summary = document.getElementById('place-year-summary');
-    const status = document.getElementById('place-summary-status');
-    const url = {{ ('/places/' ~ place.id ~ '/summary?year=' ~ year) | tojson }};
-    const refresher = window.PageRefresh.createRefresher(async (begun) => {
-      try {
-        summary.innerHTML = await window.PageRefresh.read(url, begun);
-        status.textContent = '';
-      } catch (error) {
-        status.textContent = 'The update was saved, but the totals could not be refreshed. Reload the page to see them.';
-      }
-    });
-    document.addEventListener('htmx:afterRequest', (event) => {
-      if (event.detail.xhr.getResponseHeader('X-Archive-Write') === 'success') refresher.request();
-    });
   })();
 </script>
 {% endblock %}

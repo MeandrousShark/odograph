@@ -1422,7 +1422,6 @@
     window.archiveController?.announce?.('Selecting matching trips');
     let response;
     try {
-      window.PageRefresh?.yieldToUser();
       response = await fetch(query ? `/trips/selection?${query}` : '/trips/selection', {
         method: 'GET',
         cache: 'no-store',
@@ -1734,7 +1733,6 @@
     else setDialogBusy(dialog, true);
     let resp;
     try {
-      window.PageRefresh?.yieldToUser();
       resp = await fetch('/trips/batch_update', {
         method: 'POST',
         headers: { 'X-CSRF-Token': CSRF_TOKEN },
@@ -1750,7 +1748,7 @@
       window.archiveController.announce('The update could not be saved.');
       return;
     }
-    window.noteReviewWrite?.((name) => resp.headers.get(name));
+    window.ReviewCount?.update((name) => resp.headers.get(name));
     if (resp.ok) {
       window.invalidateArchiveHistoryCache?.();
       // Restore the dialog controls before closing. The write guard remains
@@ -1791,7 +1789,6 @@
     deletedIds.forEach((id) => body.append('trip_ids', id));
     let resp;
     try {
-      window.PageRefresh?.yieldToUser();
       resp = await fetch('/trips/batch_delete', {
         method: 'POST',
         headers: { 'X-CSRF-Token': CSRF_TOKEN },
@@ -1804,7 +1801,7 @@
       window.archiveController.announce('The selected trips could not be deleted.');
       return;
     }
-    window.noteReviewWrite?.((name) => resp.headers.get(name));
+    window.ReviewCount?.update((name) => resp.headers.get(name));
     if (resp.ok) {
       const data = await resp.json().catch(() => null);
       if (!data || data.deleted !== deletedIds.length) {
@@ -1955,7 +1952,6 @@
     body.append('vehicle_id', mergeVehicleSelect.value);
     let resp;
     try {
-      window.PageRefresh?.yieldToUser();
       resp = await fetch('/trips/merge_selected', {
         method: 'POST',
         headers: { 'X-CSRF-Token': CSRF_TOKEN },

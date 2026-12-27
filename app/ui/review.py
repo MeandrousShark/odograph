@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import Response
 
 from app.auth import require_csrf, require_user
 from app.capacity_routes import mark_committed_write
@@ -27,8 +27,8 @@ from app.ui._common import (
     _parse_vehicle_id,
     _place_param,
     _url_with_filters,
-    mark_review_count_changed,
     parse_date_range,
+    set_review_count,
 )
 from app.ui.trips import _apply_human_tag, _delete_trip_in, _trip_position
 
@@ -178,12 +178,6 @@ def register(router: APIRouter) -> None:
                     user=user, csrf=request.session.get("csrf", ""),
                 )
 
-        @router.get("/review/count")
-        async def review_count(request: Request, user: dict = Depends(require_user)):
-            """How many trips need review, for the header badges after a write."""
-            async with request.state.account_pool.connection() as conn:
-                return JSONResponse({"count": await _fetch_review_count(conn)})
-
         @router.get("/review/card")
         async def review_card(
             request: Request,
@@ -300,7 +294,8 @@ def register(router: APIRouter) -> None:
                 response = await _render_review_card(
                     request, conn, "_review_card.html", card, from_, to, vehicle, q, place,
                 )
-            return mark_review_count_changed(response)
+                review_count = await _fetch_review_count(conn)
+            return set_review_count(response, review_count)
 
         @router.post("/review/{trip_id}/exclusion", dependencies=[Depends(require_csrf)])
         async def review_exclude_trip(
@@ -378,7 +373,8 @@ def register(router: APIRouter) -> None:
                     request, conn, "_review_card.html", card, from_, to, vehicle, q, place,
                     undo_notice=_UNDO_NOTICES[kind],
                 )
-            return mark_review_count_changed(response) if kind == "tag" else response
+                review_count = await _fetch_review_count(conn) if kind == "tag" else None
+            return set_review_count(response, review_count)
 
         @router.post("/review/{trip_id}/delete", dependencies=[Depends(require_csrf)])
         async def review_delete_trip(
@@ -405,4 +401,5 @@ def register(router: APIRouter) -> None:
                 response = await _render_review_card(
                     request, conn, "_review_card.html", card, from_, to, vehicle, q, place,
                 )
-            return mark_review_count_changed(response)
+                review_count = await _fetch_review_count(conn)
+            return set_review_count(response, review_count)

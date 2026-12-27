@@ -195,11 +195,13 @@ def _redirect_back(request: Request, default: str = "/settings") -> Response:
     return Response(status_code=204, headers={"HX-Redirect": request.headers.get("referer") or default})
 
 
-def mark_review_count_changed(response: Response) -> Response:
-    """Mark a committed write that can change how many trips need review, so
-    the page fetches the count for its Review badges. A write that ends in a
-    full page load needs no mark: the load renders the count."""
-    response.headers["X-Review-Count"] = "changed"
+def set_review_count(response: Response, review_count: int | None) -> Response:
+    """Answer a committed write that can change how many trips need review
+    with the count after it, for the page's Review badges. None is a count
+    that could not be read. A write that ends in a full page load needs no
+    header: the load renders the count."""
+    if review_count is not None:
+        response.headers["X-Review-Count"] = str(review_count)
     return response
 
 

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-from app.page import render_page, render_template
+from app.page import _fetch_review_count, render_page, render_template
 
 import logging
+from dataclasses import dataclass
 from datetime import date, datetime
+from typing import Annotated
 from urllib.parse import urlencode
 
 import httpx
@@ -14,7 +16,7 @@ from pydantic import AwareDatetime
 
 from app.account_context import account_id
 from app.auth import require_csrf, require_user
-from app.capacity import owned_thread
+from app.capacity import CapacityBusy, owned_thread
 from app.detector.lock import lock_detector
 from app.detector.runner import reprocess_places_in
 from app.place_heat import HeatMode, default_range, heat_cells, parse_range
@@ -205,13 +207,14 @@ def place_year_totals(trips: list[dict], place_id: int) -> dict:
     return totals
 
 
-async def _fetch_place_year(conn, place_id: int, year: int, tz) -> dict:
+async def _fetch_place_year(conn, place_id: int, year: int, tz) -> dict | None:
     """The context of the page's totals, report and rules, which cover every
     trip of the year. Those trips skip the lookups only a listed row shows,
-    which take most of the time in a busy year."""
+    which take most of the time in a busy year. None for a place the account
+    does not have."""
     place = await _fetch_place(conn, place_id)
     if place is None:
-        raise HTTPException(status_code=404, detail="Place not found")
+        return None
     trips = await _fetch_place_trips(
         conn, place_id, *_year_bounds(year, tz), columns=REPORT_TRIP_COLUMNS,
     )
@@ -226,6 +229,62 @@ async def _fetch_place_year(conn, place_id: int, year: int, tz) -> dict:
         "place": place, "year": year, "totals": place_year_totals(trips, place_id),
         "report": report, "rules": rules,
     }
+
+
+# The values the place page's row list adds to every row action.
+PlacePageId = Annotated[int | None, Form(ge=1)]
+PlacePageYear = Annotated[int | None, Form(ge=1, le=9998)]
+
+
+@dataclass(frozen=True)
+class PlacePage:
+    """The place page a row action was made on."""
+    place_id: int
+    year: int
+
+
+async def parse_place_page(request: Request, place_id: int | None, year: int | None) -> PlacePage | None:
+    """None for an action made elsewhere. Call it before writing: one value
+    without the other is refused. The form is asked too, because an empty
+    field arrives here as None."""
+    if place_id is not None and year is not None:
+        return PlacePage(place_id, year)
+    form_reader = getattr(request, "form", None)
+    form = await form_reader() if form_reader else {}
+    if place_id is not None or year is not None or "place_page" in form or "place_page_year" in form:
+        raise HTTPException(status_code=422, detail="Invalid place page")
+    return None
+
+
+async def read_after_write(
+    request: Request, page: PlacePage | None, *, count: bool = True,
+) -> tuple[int | None, str]:
+    """What a committed row action changed besides its row: the Review count,
+    and the place page's figures as an out-of-band fragment. Read after the
+    commit, so each answer includes every write committed before it.
+
+    The write is already saved, so a busy stop goes on to the handler that
+    reports it that way, and any other failure only leaves these out."""
+    review_count, summary, fragment = None, None, ""
+    try:
+        if count or page:
+            async with request.state.account_pool.connection() as conn:
+                if count:
+                    review_count = await _fetch_review_count(conn)
+                if page:
+                    summary = await _fetch_place_year(
+                        conn, page.place_id, page.year, request.state.config.display_tz,
+                    )
+        if summary is not None:
+            rendered = await render_template(
+                request, "_place_year_summary.html", {**summary, "place_summary_oob": True},
+            )
+            fragment = rendered.body.decode()
+    except (CapacityBusy, TimeoutError):
+        raise
+    except Exception:
+        log.exception("could not read what a saved trip change affects")
+    return review_count, fragment
 
 
 def place_archive_url(place_id: int, year: int) -> str:
@@ -516,6 +575,8 @@ def register(router: APIRouter) -> None:
             page_size = request.state.config.trips_page_size
             async with request.state.account_pool.connection() as conn:
                 summary = await _fetch_place_year(conn, place_id, selected_year, tz)
+                if summary is None:
+                    raise HTTPException(status_code=404, detail="Place not found")
                 trips = await _fetch_place_trips(
                     conn, place_id, *_year_bounds(selected_year, tz), limit=page_size + 1,
                 )
@@ -532,21 +593,6 @@ def register(router: APIRouter) -> None:
                     "archive_url": place_archive_url(place_id, selected_year),
                 },
             )
-
-        @router.get("/places/{place_id}/summary")
-        async def place_summary(
-            request: Request,
-            place_id: int,
-            year: int = Query(..., ge=1, le=9998),
-            user: dict = Depends(require_user),
-        ):
-            """The place page's totals, report and rules, reloaded after a row
-            action on it."""
-            async with request.state.account_pool.connection() as conn:
-                summary = await _fetch_place_year(
-                    conn, place_id, year, request.state.config.display_tz,
-                )
-            return await render_template(request, "_place_year_summary.html", summary)
 
         @router.get("/places/{place_id}/trips")
         async def place_trips_page(

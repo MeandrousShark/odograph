@@ -65,11 +65,8 @@ def test_audited_inventory_uses_actual_registered_routes():
     assert policies[('GET', '/trips/{trip_id}/edit')] is None
     assert policies[('POST', '/trips/{trip_id}/edit')] == 'form'
     assert policies[('POST', '/trips/{trip_id}/delete')] == 'form'
-    # The report calculation behind both needs an operation owner.
-    assert policies[('GET', '/places/{place_id}/summary')] == 'foreground'
     assert policies[('GET', '/places/{place_id}/trips')] == 'foreground'
     assert policies[('GET', '/review')] is None
-    assert policies[('GET', '/review/count')] is None
     assert policies[('GET', '/settings')] is None
     assert policies[('POST', '/ingest')] == 'ingest'
     assert policies[('POST', '/ingest/traccar')] == 'ingest'
