@@ -383,9 +383,10 @@ function makeBrowser({ initialMap = null } = {}) {
     for (const callback of bodyListeners.get("htmx:afterSettle") || []) callback(event);
   };
 
-  // htmx:afterSwap fires with the new card before htmx settles it.
-  const swap = () => {
-    const card = pageCard = makeCard({});
+  // htmx:afterSwap fires with the new card before htmx settles it, and with
+  // the card already on screen (`same: true`) after an hx-swap="none" save.
+  const swap = ({ same = false } = {}) => {
+    const card = same ? pageCard : (pageCard = makeCard({}));
     for (const callback of bodyListeners.get("htmx:afterSwap") || []) {
       callback({ target: body, detail: { elt: card } });
     }
@@ -628,6 +629,17 @@ test("a swapped-in card is wired and its category re-read before it settles", ()
   browser.fields.category.checked = true;
   browser.dispatch("click", browser.fields.category);
   assert.strictEqual(browser.fields.category.checked, true);
+});
+
+test("an autosave's swap event on the card already on screen does not wire it again", () => {
+  const browser = makeBrowser();
+  browser.swap({ same: true });
+  assert.deepStrictEqual(browser.wired, []);
+
+  const card = browser.swap();
+  browser.swap({ same: true });
+  browser.swap({ same: true });
+  assert.deepStrictEqual(browser.wired, [card]);
 });
 
 test("announcer is empty on initial load", () => {

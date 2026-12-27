@@ -506,10 +506,15 @@
 
   // htmx settles a swapped-in card about 20ms after it is on screen. Until
   // then its buttons are unwired and the remembered category is still the old
-  // card's, so a press in between would be lost.
+  // card's, so a press in between would be lost. The hx-swap="none" saves fire
+  // afterSwap on the card already on screen, and processing that again would
+  // drop the save in flight and any queued behind it.
+  var wiredReviewCard = document.getElementById('review-card');
   document.body.addEventListener('htmx:afterSwap', function (e) {
-    if (!e.detail.elt || e.detail.elt.id !== 'review-card') return;
-    htmx.process(e.detail.elt);
+    var card = e.detail.elt;
+    if (!card || card.id !== 'review-card' || card === wiredReviewCard) return;
+    wiredReviewCard = card;
+    htmx.process(card);
     syncReviewCategorySelection();
   });
 
