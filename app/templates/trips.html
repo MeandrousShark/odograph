@@ -1682,6 +1682,16 @@
     return confirmId ? document.getElementById(confirmId) : null;
   }
 
+  // A committed write can answer 204 with HX-Refresh, which htmx obeys and
+  // fetch does not. The write guard and busy dialog stay held until the page
+  // unloads.
+  function reloadIfCommitted(resp) {
+    if (resp.status !== 204 || resp.headers.get('HX-Refresh') !== 'true') return false;
+    window.invalidateArchiveHistoryCache?.();
+    window.location.reload();
+    return true;
+  }
+
   // A failed batch request re-shows the dialog's own error and keeps it open
   // with the selection untouched, so the user can correct the request
   // without reselecting trips.
@@ -1749,6 +1759,7 @@
       return;
     }
     window.ReviewCount?.update((name) => resp.headers.get(name));
+    if (reloadIfCommitted(resp)) return;
     if (resp.ok) {
       window.invalidateArchiveHistoryCache?.();
       // Restore the dialog controls before closing. The write guard remains
@@ -1802,6 +1813,7 @@
       return;
     }
     window.ReviewCount?.update((name) => resp.headers.get(name));
+    if (reloadIfCommitted(resp)) return;
     if (resp.ok) {
       const data = await resp.json().catch(() => null);
       if (!data || data.deleted !== deletedIds.length) {
@@ -1963,6 +1975,7 @@
       showDialogError(mergeDialog, 'Merge failed.');
       return;
     }
+    if (reloadIfCommitted(resp)) return;
     if (resp.ok) {
       window.invalidateArchiveHistoryCache?.();
       const data = await resp.json().catch(() => null);

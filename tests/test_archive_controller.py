@@ -51,7 +51,7 @@ const state = Object.assign({
   exclusion: values.exclusion,
   place: values.place,
 }, scenario.state || {});
-const location = { href: "/trips" };
+const location = { href: "/trips", reloads: 0, reload() { this.reloads += 1; } };
 const localStorage = { removed: [], removeItem(key) { this.removed.push(key); } };
 let activeElement = null;
 const history = {
@@ -303,10 +303,14 @@ const controls = {
   "delete-selected-confirm": deleteSelectedConfirm,
   "trip-archive-header": archiveHeader,
 };
+const dialogErrors = {};
 for (const id of ["exclusion-dialog", "purpose-dialog", "vehicle-dialog", "merge-dialog"]) {
+  dialogErrors[id] = makeElement(`${id}-error`, { hidden: true });
   controls[id] = makeElement(id, {
     id,
-    querySelector() { return makeElement("dialog-child"); },
+    querySelector(selector) {
+      return selector === ".selection-dialog-error" ? dialogErrors[id] : makeElement("dialog-child");
+    },
     querySelectorAll() { return []; },
   });
 }
@@ -436,7 +440,7 @@ const bulkArchiveController = {
   isReadBusy() { return false; },
   selectionQuery() { return scenario.selectionQuery || ""; },
 };
-if ((scenario.action || "").startsWith("bulk-delete")
+if ((scenario.action || "").startsWith("bulk-")
     || (scenario.action || "").startsWith("category-action")) {
   window.archiveController = bulkArchiveController;
 }
@@ -444,8 +448,26 @@ window.invalidateArchiveHistoryCache = () => {
   localStorage.removed.push("archive-history");
 };
 
+function bulkAnswer() {
+  if (scenario.answer === "rejected") return Promise.reject(new Error("network down"));
+  if (scenario.answer === "wrong-count") {
+    return Promise.resolve({
+      ok: true, status: 200, headers: { get: () => null },
+      json: async () => ({ deleted: 1, updated: 1 }),
+    });
+  }
+  const refresh = scenario.answer === "committed" ? "true" : null;
+  return Promise.resolve({
+    ok: true,
+    status: 204,
+    headers: { get: (name) => (name === "HX-Refresh" ? refresh : null) },
+    json: async () => { throw new SyntaxError("no body"); },
+  });
+}
+
 function fetch(url, options) {
   bulkFetchCalls.push({ url, options });
+  if (scenario.action === "bulk-answer") return bulkAnswer();
   if (url === "/trips/batch_update") {
     categoryPostCount += 1;
     if (scenario.action === "category-action-duplicate" && categoryPostCount === 1) {
@@ -519,7 +541,7 @@ const context = {
 window.window = window;
 vm.createContext(context);
 vm.runInContext(process.argv[2], context, { filename: "trips-archive-inline.js" });
-if ((scenario.action || "").startsWith("bulk-delete")
+if ((scenario.action || "").startsWith("bulk-")
     || (scenario.action || "").startsWith("category-action")) {
   window.archiveController = bulkArchiveController;
   window.invalidateArchiveHistoryCache = () => {
@@ -726,6 +748,42 @@ function completeCategoryRefresh() {
     result.selectionHidden = selectionBar.hidden;
     result.dialogClosed = dialog.closed || 0;
     result.requestCount = requests.length;
+  } else if (scenario.action === "bulk-answer") {
+    for (const checkbox of selectionCheckboxes) {
+      checkbox.checked = true;
+      emit("change", { target: checkbox });
+    }
+    await settle();
+    let dialogElement = null;
+    let errorElement = categoryActionError;
+    if (scenario.kind === "category") {
+      await click(categoryBusiness);
+    } else if (scenario.kind === "vehicle") {
+      dialogElement = controls["vehicle-dialog"];
+      errorElement = dialogErrors["vehicle-dialog"];
+      await click(vehicleOpen);
+      controls["vehicle-dialog-select"].value = "clear";
+      await click(controls["vehicle-dialog-confirm"]);
+    } else if (scenario.kind === "delete") {
+      dialogElement = deleteSelectedDialog;
+      errorElement = deleteDialogError;
+      await click(deleteSelectedOpen);
+      await click(deleteSelectedConfirm);
+    } else {
+      dialogElement = controls["merge-dialog"];
+      errorElement = dialogErrors["merge-dialog"];
+      await click(mergeOpen);
+      await click(controls["merge-dialog-confirm"]);
+    }
+    await settle();
+    result.reloads = location.reloads;
+    result.href = location.href;
+    result.errorText = errorElement.textContent;
+    result.writeFinishes = writeFinishes.slice();
+    result.writeBusy = writeBusy;
+    result.held = dialogElement
+      ? dialogElement.dataset.archiveBusy === "true"
+      : selectionActionControls.dataset.archiveBusy === "true";
   } else if ((scenario.action || "").startsWith("bulk-delete")) {
     await selectBulkTrips();
     const first = click(deleteSelectedConfirm);
@@ -1036,7 +1094,7 @@ def _run(action, **extra):
     needs_selection = (
         action == "selected-delete" or action.startswith("bulk-delete")
         or action.startswith("selection-") or action.startswith("sheet-")
-        or action.startswith("category-action")
+        or action.startswith("category-action") or action == "bulk-answer"
     )
     args = [
         node,
@@ -1499,3 +1557,40 @@ def test_navigation_cancels_a_queued_sheet_to_action_dialog_transition():
 @pytest.mark.parametrize("count", ["0", None])
 def test_a_bulk_response_reaches_the_review_count_once(action, count):
     assert _run(action, reviewCount=count)["reviewCounts"] == [count]
+
+
+BULK_KINDS = ["category", "vehicle", "delete", "merge"]
+FAILURES = {
+    "category": "Batch update failed.",
+    "vehicle": "Batch update failed.",
+    "delete": "Deletion failed.",
+    "merge": "Merge failed.",
+}
+
+
+@pytest.mark.parametrize("kind", BULK_KINDS)
+def test_a_committed_bulk_write_answered_with_a_refresh_reloads(kind):
+    result = _run("bulk-answer", kind=kind, answer="committed", selection=True)
+
+    assert result["reloads"] == 1
+    assert result["errorText"] == ""
+    assert result["announcements"] == []
+    assert result["localStorage"]["removed"] == ["archive-history"]
+    assert result["writeFinishes"] == []
+    assert result["writeBusy"] is True
+    assert result["held"] is True
+
+
+@pytest.mark.parametrize("answer", ["plain-204", "wrong-count", "rejected"])
+@pytest.mark.parametrize("kind", BULK_KINDS)
+def test_other_bulk_answers_do_not_reload(kind, answer):
+    result = _run("bulk-answer", kind=kind, answer=answer, selection=True)
+
+    # A batch update reads no body, so any answer that succeeded is a success.
+    succeeded = kind in ("category", "vehicle") and answer != "rejected"
+    assert result["reloads"] == 0
+    assert result["href"] == "/trips"
+    assert result["errorText"] == ("" if succeeded else FAILURES[kind])
+    assert result["writeFinishes"] == [succeeded]
+    assert result["writeBusy"] is False
+    assert result["held"] is False
