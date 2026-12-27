@@ -26,6 +26,15 @@ reproduced here.
 - Review no longer preselects the default vehicle for a trip without one. The
   card shows the stored vehicle, and **Next**, **Skip** and the exclusion field
   save one only when you pick it.
+- The annual report page says why a vehicle's standard versus actual comparison
+  is Provisional when it has odometer readings: no value for January 1 and how
+  far the nearest reading is, one reading serving both ends of the year, or
+  readings that were ignored. Figures, workbooks and the API are unchanged.
+- Opening the **Sign in with OIDC** address while signed in goes to the
+  dashboard, or to a waiting mobile app sign-in, and leaves the session as it
+  is. It used to start a provider sign-in, which could switch the browser to
+  another account. A session that has ended is cleared and the provider sign-in
+  starts.
 
 ### Fixed
 
