@@ -504,6 +504,15 @@
     region.textContent = text;
   }
 
+  // htmx settles a swapped-in card about 20ms after it is on screen. Until
+  // then its buttons are unwired and the remembered category is still the old
+  // card's, so a press in between would be lost.
+  document.body.addEventListener('htmx:afterSwap', function (e) {
+    if (!e.detail.elt || e.detail.elt.id !== 'review-card') return;
+    htmx.process(e.detail.elt);
+    syncReviewCategorySelection();
+  });
+
   // Listeners register before the first map is built, so a map that fails
   // to build can never leave later cards without them.
   document.body.addEventListener('htmx:afterSettle', initReviewMap);
