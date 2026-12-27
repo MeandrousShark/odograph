@@ -9,6 +9,20 @@ reproduced here.
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-27
+
+This release adds no migration and keeps 1.9.1's database image, so from
+1.9.0 or 1.9.1 a plain `up -d` is enough. Take a backup you have validated
+before upgrading all the same.
+
+Before you upgrade, record the running image as
+[Rollback](docs/upgrading.md#rollback) describes: going back to an earlier
+release is now a pinned, verified restore on every install.
+
+`scripts/verify_image.sh` refuses more setups than before (see Changed). If it
+stops an install or upgrade step that used to pass, its message says what to
+change.
+
 ### Changed
 
 - `scripts/restore_database.sh` no longer writes uncompressed copies of the
@@ -84,6 +98,31 @@ reproduced here.
 - A portable import holding an integer too large to read as a number is refused
   like any other invalid file, instead of failing with a server error.
 - A press on Review right after the next trip appears is no longer lost.
+
+### Migrations
+
+- None. The schema stays at 52, and the database image is 1.9.1's, unchanged.
+
+### Supported upgrade path
+
+- Every 1.x release upgrades directly. From 1.9.0 or 1.9.1, a plain `up -d` is
+  enough, since the database image is unchanged. Earlier 1.x releases swap the
+  database image in place through
+  [Database image security rebuilds](docs/upgrading.md#database-image-security-rebuilds),
+  and read the notes of each release in between. A 0.x installation first
+  upgrades to `v1.0.0`.
+- Prior-release artifact upgrade gate: release preflight ran the Docker
+  Compose upgrade drill from `v1.9.1` and `v1.9.0` in standard mode, from
+  `v1.8.2`, `v1.8.0`, `v1.7.0`, `v1.6.0`, `v1.5.1`, `v1.5.0`, `v1.4.2`,
+  `v1.4.1`, `v1.4.0`, `v1.3.1`, `v1.3.0`, `v1.2.0`, `v1.1.0` and `v1.0.0` in
+  database image swap mode, and the image-only drill from `v1.0.0`, before this
+  release was tagged.
+
+### Breaking changes
+
+- None in the application, the database or the configuration.
+  `scripts/verify_image.sh` can refuse a setup it accepted before, as
+  described above.
 
 ## [1.9.1] - 2026-12-23
 

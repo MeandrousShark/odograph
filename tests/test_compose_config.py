@@ -18,7 +18,7 @@ CANONICAL_COMPOSE = ROOT / "compose.yaml"
 BUILD_OVERRIDE = ROOT / "compose.build.override.yml"
 ENV_EXAMPLE = ROOT / ".env.example"
 GENERATE_ENV = ROOT / "scripts" / "generate_env.sh"
-RELEASE_IMAGE = "ghcr.io/meandrousshark/odograph:v1.9.1"
+RELEASE_IMAGE = "ghcr.io/meandrousshark/odograph:v1.10.0"
 
 REQUIRED_VARIABLE_GUARD = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):\?")
 
