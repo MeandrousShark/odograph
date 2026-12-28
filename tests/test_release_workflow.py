@@ -1,5 +1,8 @@
+import os
+import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 from workflow_actions import is_pinned, pinned_names
 
@@ -336,17 +339,37 @@ def test_external_actions_are_reputable_versioned_releases():
     assert pinned_names(used) == expected
 
 
-def test_latest_is_decided_before_publication_and_passed_explicitly():
-    jobs = load_workflow()["jobs"]
-    decide = steps_by_name(jobs["prepare"])["Decide whether this becomes the Latest release"]
-    create = steps_by_name(jobs["publish"])["Create GitHub release from changelog"]
+@pytest.mark.parametrize(
+    ("answer", "flag", "warned"),
+    [("echo true", "--latest=true", False), ("echo false", "--latest=false", False),
+     ("exit 1", "--latest=false", True)],
+)
+def test_latest_is_decided_as_the_release_is_created(tmp_path, answer, flag, warned):
+    step = steps_by_name(load_workflow()["jobs"]["publish"])["Create GitHub release from changelog"]
+    for name, body in (
+        ("python", f'[ "$2" = latest ] || exit 0\n{answer}'),
+        ("gh", 'printf "%s\\n" "$@" > "$GH_ARGS"'),
+    ):
+        (tmp_path / name).write_text(f"#!/bin/sh\n{body}\n")
+        (tmp_path / name).chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", step["run"]],
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "GH_ARGS": str(tmp_path / "args"),
+            "REPOSITORY": "Example/Odograph",
+            "RUNNER_TEMP": str(tmp_path),
+            "VERSION": "v1.10.1",
+        },
+    )
 
-    assert jobs["prepare"]["outputs"]["latest"] == "${{ steps.latest.outputs.latest }}"
-    assert decide["id"] == "latest"
-    assert "scripts/check_release_gate.py latest" in decide["run"]
-    assert "continue-on-error" not in decide
-    assert create["env"]["LATEST"] == "${{ needs.prepare.outputs.latest }}"
-    assert '"--latest=$LATEST"' in create["run"]
+    assert result.returncode == 0, result.stderr
+    assert flag in (tmp_path / "args").read_text().splitlines()
+    assert ("::warning::" in result.stdout) is warned
+    assert step["env"]["GITHUB_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
+    assert step["env"]["REPOSITORY"] == "${{ github.repository }}"
 
 
 def test_release_attaches_the_rendered_trial_asset_after_signing():

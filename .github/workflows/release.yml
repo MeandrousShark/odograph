@@ -22,7 +22,6 @@ jobs:
       actions: read
     outputs:
       image: ${{ steps.release.outputs.image }}
-      latest: ${{ steps.latest.outputs.latest }}
       revision: ${{ steps.release.outputs.revision }}
       version: ${{ steps.release.outputs.version }}
     steps:
@@ -70,18 +69,6 @@ jobs:
         run: |
           python scripts/check_release_gate.py absent \
             --repository "$REPOSITORY" --version "$VERSION" --github-release
-      # Decided before anything is published, so a failed lookup costs nothing.
-      - name: Decide whether this becomes the Latest release
-        id: latest
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPOSITORY: ${{ github.repository }}
-          VERSION: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          latest="$(python scripts/check_release_gate.py latest \
-            --repository "$REPOSITORY" --version "$VERSION")"
-          echo "latest=$latest" | tee -a "$GITHUB_OUTPUT"
       # Anonymous registry read, as in the preflight; publish checks again.
       - name: Refuse a version whose image tag exists
         env:
@@ -514,18 +501,27 @@ jobs:
             --digest "$MANIFEST_DIGEST" --source compose.yaml --output "$RUNNER_TEMP/install/compose.yaml"
           python scripts/render_try_compose.py --mode install --image "$IMAGE" \
             --digest "$MANIFEST_DIGEST" --source compose.yaml --verify "$RUNNER_TEMP/install/compose.yaml"
+      # Latest is decided here because a release on the other line can publish
+      # while this one builds. The image is already public, so a failed lookup
+      # leaves the label alone, which can be set later, and not the release.
       - name: Create GitHub release from changelog
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          LATEST: ${{ needs.prepare.outputs.latest }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           python scripts/release_notes.py --tag "$VERSION"
+          if ! latest="$(python scripts/check_release_gate.py latest \
+            --repository "$REPOSITORY" --version "$VERSION")"; then
+            echo "::warning::Could not list the releases. If $VERSION is the highest stable one, run: gh release edit $VERSION --latest"
+            latest=false
+          fi
           args=(release create "$VERSION" "$RUNNER_TEMP/compose.try.yaml"
             "$RUNNER_TEMP/install/compose.yaml" scripts/verify_image.sh
             --verify-tag --title "$VERSION" --notes-file release-notes.md
-            "--latest=$LATEST")
+            "--latest=$latest")
           if [[ "$VERSION" == *-* ]]; then
             args+=(--prerelease)
           fi
