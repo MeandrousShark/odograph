@@ -523,13 +523,14 @@ it runs. Confirm, in order, that CI:
 Then check that GitHub's Latest label is on the highest stable release:
 
 ```sh
-gh release list --exclude-drafts --exclude-pre-releases
+gh release list --exclude-drafts --exclude-pre-releases --limit 1000
 ```
 
 It can be wrong when releases on both lines publish within seconds of each
 other, or missing when the workflow warns that it could not list the releases.
 Correct it with `gh release edit vX.Y.Z --latest`, naming the highest stable
-release, which may not be the one just published.
+release, which may not be the one just published. Do this even when a later
+job failed: the label is not part of the published release.
 
 Record all three reported digests in the release record. If any job fails,
 leave any published object untouched, investigate the failure, and prepare a
