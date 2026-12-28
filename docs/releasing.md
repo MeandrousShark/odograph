@@ -106,8 +106,11 @@ Update `compose.yaml` so `services.app.image` is exactly `$IMAGE:$VERSION`.
 The release workflow renders the attached install `compose.yaml` from it.
 `compose.try.yaml` carries no release tag, so it does not change here. A database
 image change updates `services.db.image` in `compose.yaml` and
-`services.try-db.image` in `compose.try.yaml`. Move the release's entries out of `Unreleased` into one
-exact, nonempty changelog section:
+`services.try-db.image` in `compose.try.yaml`. Update
+`scripts/upgrade_drill_bases.json` and its exact-list test in
+`tests/test_release_preflight.py` to the release's
+[drill bases](#run-the-artifact-upgrade-and-rollback-drill). Move the release's
+entries out of `Unreleased` into one exact, nonempty changelog section:
 
 ```text
 ## [X.Y.Z] - YYYY-MM-DD
@@ -312,9 +315,9 @@ When the supported base releases change, update the bases file.
 
 The bases file lists v1.0.0. From the first release after v1.0.0, the bases
 are v1.0.0 and the previous release on the same line: a 1.x patch published
-after 2.0.0 is drilled from the 1.x release before it, never from 2.x. At each release prep, update
-`scripts/upgrade_drill_bases.json` and its exact-list test in
-`tests/test_release_preflight.py` to match.
+after 2.0.0 is drilled from the 1.x release before it, never from 2.x. The first
+2.0 release and its candidates have none, so they use the newest 1.x release.
+The bases are updated in the release commit.
 
 After an immutable release has been published, dispatch the verification mode
 from a ref that resolves to the published tag's exact commit. The tag ref is
@@ -513,10 +516,20 @@ it runs. Confirm, in order, that CI:
    policy and comment;
 8. creates the GitHub release from the exact changelog section, with both
    files attached, and marks it Latest only when it is stable and no higher
-   stable release is published (a warning means the check failed and the
-   label must be set by hand); and
+   stable release is published; and
 9. downloads the attached files and fails unless each matches a fresh render
    byte for byte. A transient download failure here also consumes the version.
+
+Then check that GitHub's Latest label is on the highest stable release:
+
+```sh
+gh release list --exclude-drafts --exclude-pre-releases
+```
+
+It can be wrong when releases on both lines publish within seconds of each
+other, or missing when the workflow warns that it could not list the releases.
+Correct it with `gh release edit vX.Y.Z --latest`, naming the highest stable
+release, which may not be the one just published.
 
 Record all three reported digests in the release record. If any job fails,
 leave any published object untouched, investigate the failure, and prepare a
@@ -569,7 +582,8 @@ runs this drill with Docker Compose for every base, through
 `.github/workflows/upgrade-drill.yml`: against the candidate source in
 `preflight` mode and against the published image in `verify-published` mode.
 The bases are v1.0.0 and, from the first release after it, the previous
-release on the same line. In addition, run the drill manually with Podman Compose from the
+release on the same line, or the newest 1.x release for the first 2.0 release
+and its candidates. In addition, run the drill manually with Podman Compose from the
 newest base. When the candidate's `db` image differs from the base's, add the
 [database image swap drill](#database-image-swap-drill) option if both images
 report the same identity, or the [database image migration
