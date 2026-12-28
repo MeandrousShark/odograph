@@ -195,9 +195,9 @@ def test_every_pull_request_runs_the_trial_on_docker():
 
     assert "pull_request" in workflow["on"]
     assert "paths" not in workflow["on"]["pull_request"]
-    assert workflow["on"]["push"] == {"branches": ["main", "next"]}
+    assert workflow["on"]["push"] == {"branches": ["main", "release/1.x"]}
     assert workflow["concurrency"]["cancel-in-progress"] == (
-        "${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/next' }}"
+        "${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/release/1.x' }}"
     )
     assert "if" not in job
     assert workflow["permissions"] == {"contents": "read"}
