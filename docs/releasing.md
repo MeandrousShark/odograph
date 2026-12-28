@@ -169,7 +169,8 @@ the tags; it fails when the image changed without either phrase.
 Validate that the Compose images, changelog section, documented exact-tag
 install path, and runtime-reported version contract all agree. Then confirm
 the release-note extractor selects the intended section and review and commit
-the Compose pin and changelog together:
+the release files together. `git add -u` stages every edited tracked file, such
+as a database image change in `compose.try.yaml` or the drill bases:
 
 ```sh
 RELEASE_TMP=$(mktemp -d)
@@ -181,8 +182,8 @@ python3 scripts/release_notes.py --tag "$VERSION" \
   --trivy-arm64-output "$RELEASE_TMP/trivy-arm64.ignore"
 sed -n '1,240p' "$RELEASE_TMP/release-notes.md"
 git diff --check
-git diff -- compose.yaml CHANGELOG.md
-git add compose.yaml CHANGELOG.md
+git diff
+git add -u
 git diff --cached --check
 git diff --cached
 git commit -m "Prepare $VERSION release"
@@ -310,7 +311,8 @@ gh workflow run upgrade-drill.yml --ref "$REF"
 When the supported base releases change, update the bases file.
 
 The bases file lists v1.0.0. From the first release after v1.0.0, the bases
-are v1.0.0 and the previous release. At each release prep, update
+are v1.0.0 and the previous release on the same line: a 1.x patch published
+after 2.0.0 is drilled from the 1.x release before it, never from 2.x. At each release prep, update
 `scripts/upgrade_drill_bases.json` and its exact-list test in
 `tests/test_release_preflight.py` to match.
 
@@ -511,7 +513,8 @@ it runs. Confirm, in order, that CI:
    policy and comment;
 8. creates the GitHub release from the exact changelog section, with both
    files attached, and marks it Latest only when it is stable and no higher
-   stable release is published; and
+   stable release is published (a warning means the check failed and the
+   label must be set by hand); and
 9. downloads the attached files and fails unless each matches a fresh render
    byte for byte. A transient download failure here also consumes the version.
 
@@ -566,7 +569,7 @@ runs this drill with Docker Compose for every base, through
 `.github/workflows/upgrade-drill.yml`: against the candidate source in
 `preflight` mode and against the published image in `verify-published` mode.
 The bases are v1.0.0 and, from the first release after it, the previous
-release. In addition, run the drill manually with Podman Compose from the
+release on the same line. In addition, run the drill manually with Podman Compose from the
 newest base. When the candidate's `db` image differs from the base's, add the
 [database image swap drill](#database-image-swap-drill) option if both images
 report the same identity, or the [database image migration
