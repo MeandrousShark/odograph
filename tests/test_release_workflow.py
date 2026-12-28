@@ -336,6 +336,19 @@ def test_external_actions_are_reputable_versioned_releases():
     assert pinned_names(used) == expected
 
 
+def test_latest_is_decided_before_publication_and_passed_explicitly():
+    jobs = load_workflow()["jobs"]
+    decide = steps_by_name(jobs["prepare"])["Decide whether this becomes the Latest release"]
+    create = steps_by_name(jobs["publish"])["Create GitHub release from changelog"]
+
+    assert jobs["prepare"]["outputs"]["latest"] == "${{ steps.latest.outputs.latest }}"
+    assert decide["id"] == "latest"
+    assert "scripts/check_release_gate.py latest" in decide["run"]
+    assert "continue-on-error" not in decide
+    assert create["env"]["LATEST"] == "${{ needs.prepare.outputs.latest }}"
+    assert '"--latest=$LATEST"' in create["run"]
+
+
 def test_release_attaches_the_rendered_trial_asset_after_signing():
     publish = load_workflow()["jobs"]["publish"]
     steps = steps_by_name(publish)

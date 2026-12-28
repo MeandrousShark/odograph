@@ -33,6 +33,7 @@ DRILL_BASES_JOB = "source-upgrade-drill / bases"
 # changes only the app image on the oldest 1.x install.
 DRILL_BASES_FILE = "scripts/upgrade_drill_bases.json"
 DRILL_IMAGE_ONLY_JOB = "source-upgrade-drill / Drill from v1.0.0 (image only)"
+STABLE_TAG_RE = re.compile(r"v([0-9]+)\.([0-9]+)\.([0-9]+)")
 BASE_TAG_RE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?")
 NATIVE_PREFIX = "native-images ("
 NATIVE_PLATFORMS = ("linux/amd64", "linux/arm64")
@@ -262,6 +263,46 @@ def check_absent(
             )
 
 
+def published_releases(repository: str, token: str) -> list[Mapping]:
+    if not token:
+        raise GateError("GITHUB_TOKEN is required to list the GitHub releases")
+    releases: list[Mapping] = []
+    for page in range(1, MAX_PAGES + 1):
+        path = f"releases?per_page=100&page={page}"
+        status, body = _github_resource(repository, path, token)
+        if status != 200:
+            raise GateError(f"GitHub returned HTTP {status} for {path}")
+        try:
+            batch = json.loads(body)
+        except ValueError as exc:
+            raise GateError(f"GitHub returned an invalid response for {path}") from exc
+        if not isinstance(batch, list) or not all(isinstance(item, dict) for item in batch):
+            raise GateError(f"GitHub returned an invalid response for {path}")
+        if not batch:
+            return releases
+        releases.extend(batch)
+    raise GateError(f"more than {MAX_PAGES} pages of releases; refusing to guess")
+
+
+def is_latest(version: str, releases: Iterable[Mapping]) -> bool:
+    """Whether a new release is stable with no higher stable release published."""
+
+    def key(tag: str) -> tuple[int, ...] | None:
+        match = STABLE_TAG_RE.fullmatch(tag)
+        return tuple(int(part) for part in match.groups()) if match else None
+
+    own = key(version)
+    if own is None:
+        return False
+    for release in releases:
+        if release.get("draft") or release.get("prerelease"):
+            continue
+        other = key(str(release.get("tag_name")))
+        if other is not None and other > own:
+            return False
+    return True
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -278,6 +319,12 @@ def parse_args() -> argparse.Namespace:
     absent.add_argument("--version", required=True)
     absent.add_argument("--github-release", action="store_true")
     absent.add_argument("--image", action="store_true")
+
+    latest = subparsers.add_parser(
+        "latest", help="print whether a new release is the highest stable one"
+    )
+    latest.add_argument("--repository", required=True)
+    latest.add_argument("--version", required=True)
     args = parser.parse_args()
     if args.command == "absent" and not (args.github_release or args.image):
         parser.error("absent needs --github-release, --image or both")
@@ -296,6 +343,9 @@ def main() -> None:
                 f"{args.commit} is on {REMOTE}/{branch}; "
                 f"release preflight run {run_id} passed on it"
             )
+        elif args.command == "latest":
+            releases = published_releases(args.repository, token)
+            print("true" if is_latest(args.version, releases) else "false")
         else:
             check_absent(
                 args.repository, args.version, token, args.github_release, args.image

@@ -443,3 +443,61 @@ def test_absent_reports_only_what_it_checked(monkeypatch, capsys, flags, message
     gate.main()
 
     assert capsys.readouterr().out.strip() == message
+
+
+def release(tag: str, **fields) -> dict:
+    return {"tag_name": tag, "draft": False, "prerelease": False, **fields}
+
+
+@pytest.mark.parametrize(
+    ("version", "published", "expected"),
+    [
+        ("v1.10.0", [], True),
+        ("v1.10.0", ["v1.9.1", "v1.2.0"], True),
+        ("v1.10.1", ["v2.0.0", "v1.10.0"], False),
+        ("v2.0.1", ["v1.10.1", "v2.0.0"], True),
+        ("v2.0.0-rc.1", ["v1.10.0"], False),
+        ("v1.10.0", ["not-a-version"], True),
+    ],
+)
+def test_latest_is_the_highest_stable_release(version, published, expected):
+    assert gate.is_latest(version, [release(tag) for tag in published]) is expected
+
+
+@pytest.mark.parametrize("state", ["draft", "prerelease"])
+def test_latest_ignores_releases_that_are_not_public_and_stable(state):
+    assert gate.is_latest("v1.10.1", [release("v2.0.0", **{state: True})])
+
+
+def test_release_listing_reads_every_page_and_fails_closed(monkeypatch):
+    pages = {1: [release("v1.10.0")], 2: [release("v2.0.0")], 3: []}
+    monkeypatch.setattr(
+        gate,
+        "_github_resource",
+        lambda _repo, path, _token: (200, json.dumps(pages[int(path.rsplit("=", 1)[1])]).encode()),
+    )
+    tags = [item["tag_name"] for item in gate.published_releases("Example/Odograph", "token")]
+    assert tags == ["v1.10.0", "v2.0.0"]
+
+    with pytest.raises(gate.GateError, match="GITHUB_TOKEN"):
+        gate.published_releases("Example/Odograph", "")
+    for answer in [(404, b"[]"), (200, b"{}"), (200, b"not json"), (200, b"[1]")]:
+        monkeypatch.setattr(gate, "_github_resource", lambda *args, answer=answer: answer)
+        with pytest.raises(gate.GateError):
+            gate.published_releases("Example/Odograph", "token")
+    monkeypatch.setattr(gate, "_github_resource", lambda *args: (200, b'[{"tag_name": "v1.0.0"}]'))
+    with pytest.raises(gate.GateError, match="refusing to guess"):
+        gate.published_releases("Example/Odograph", "token")
+
+
+def test_the_latest_command_prints_only_the_answer(monkeypatch, capsys):
+    monkeypatch.setattr(gate, "published_releases", lambda *args: [release("v2.0.0")])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["check_release_gate.py", "latest", "--repository", "Example/Odograph", "--version", "v1.10.1"],
+    )
+
+    gate.main()
+
+    assert capsys.readouterr().out == "false\n"

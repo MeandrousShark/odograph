@@ -22,6 +22,7 @@ jobs:
       actions: read
     outputs:
       image: ${{ steps.release.outputs.image }}
+      latest: ${{ steps.latest.outputs.latest }}
       revision: ${{ steps.release.outputs.revision }}
       version: ${{ steps.release.outputs.version }}
     steps:
@@ -69,6 +70,18 @@ jobs:
         run: |
           python scripts/check_release_gate.py absent \
             --repository "$REPOSITORY" --version "$VERSION" --github-release
+      # Decided before anything is published, so a failed lookup costs nothing.
+      - name: Decide whether this becomes the Latest release
+        id: latest
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          latest="$(python scripts/check_release_gate.py latest \
+            --repository "$REPOSITORY" --version "$VERSION")"
+          echo "latest=$latest" | tee -a "$GITHUB_OUTPUT"
       # Anonymous registry read, as in the preflight; publish checks again.
       - name: Refuse a version whose image tag exists
         env:
@@ -504,13 +517,15 @@ jobs:
       - name: Create GitHub release from changelog
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LATEST: ${{ needs.prepare.outputs.latest }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           python scripts/release_notes.py --tag "$VERSION"
           args=(release create "$VERSION" "$RUNNER_TEMP/compose.try.yaml"
             "$RUNNER_TEMP/install/compose.yaml" scripts/verify_image.sh
-            --verify-tag --title "$VERSION" --notes-file release-notes.md)
+            --verify-tag --title "$VERSION" --notes-file release-notes.md
+            "--latest=$LATEST")
           if [[ "$VERSION" == *-* ]]; then
             args+=(--prerelease)
           fi
