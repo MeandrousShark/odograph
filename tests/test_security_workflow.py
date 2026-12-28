@@ -29,6 +29,20 @@ def test_security_rot_scan_runs_weekly_and_on_manual_request():
     assert "red on findings" in workflow["name"]
 
 
+def test_both_release_lines_are_scanned_by_name():
+    # A schedule runs on the default branch only.
+    jobs = load_workflow(SECURITY_WORKFLOW)["jobs"]
+    pushed = load_workflow(ROOT / ".github/workflows/test.yml")["on"]["push"]["branches"]
+
+    for name in ("python-dependencies", "container-images"):
+        job = jobs[name]
+        assert job["strategy"]["fail-fast"] == "false"
+        assert job["strategy"]["matrix"]["branch"] == pushed == ["main", "release/1.x"]
+        assert "${{ matrix.branch }}" in job["name"]
+        checkouts = [s for s in job["steps"] if "actions/checkout" in s.get("uses", "")]
+        assert [s["with"]["ref"] for s in checkouts] == ["${{ matrix.branch }}"]
+
+
 def test_pip_audit_has_no_tag_acceptance_and_remains_blocking():
     workflow = load_workflow(SECURITY_WORKFLOW)
     job = workflow["jobs"]["python-dependencies"]
@@ -53,16 +67,8 @@ def test_both_architectures_build_locally_without_registry_access():
     assert job["strategy"] == {
         "fail-fast": "false",
         "matrix": {
-            "include": [
-                {
-                    "platform": "linux/amd64",
-                    "archive": "/tmp/odograph-amd64.tar",
-                },
-                {
-                    "platform": "linux/arm64",
-                    "archive": "/tmp/odograph-arm64.tar",
-                },
-            ]
+            "branch": ["main", "release/1.x"],
+            "platform": ["linux/amd64", "linux/arm64"],
         },
     }
 
@@ -70,7 +76,9 @@ def test_both_architectures_build_locally_without_registry_access():
     build = steps["Build local image archive"]
     assert is_pinned(build["uses"], "docker/build-push-action")
     assert build["with"]["platforms"] == "${{ matrix.platform }}"
-    assert build["with"]["outputs"] == "type=docker,dest=${{ matrix.archive }}"
+    assert build["with"]["outputs"] == "type=docker,dest=/tmp/odograph.tar"
+    assert "GIT_REVISION=${{ steps.source.outputs.commit }}" in build["with"]["build-args"]
+    assert job["steps"][0]["id"] == "source"
     assert "push" not in build["with"]
     assert "tags" not in build["with"]
 
@@ -98,7 +106,7 @@ def test_scheduled_trivy_gate_matches_release_fixability_and_severity():
     assert scheduled_scan["uses"] == release_scan["uses"]
     for setting in ["format", "exit-code", "ignore-unfixed", "vuln-type", "severity", "scanners"]:
         assert scheduled_scan["with"][setting] == release_scan["with"][setting]
-    assert scheduled_scan["with"]["input"] == "${{ matrix.archive }}"
+    assert scheduled_scan["with"]["input"] == "/tmp/odograph.tar"
     assert "trivyignores" not in scheduled_scan["with"]
     assert "continue-on-error" not in scheduled_scan
 
