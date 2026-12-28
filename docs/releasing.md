@@ -9,13 +9,24 @@ Releases are built by CI from an immutable
 annotated tag. Never publish from a workstation when CI is available, never
 publish `latest`, and never move or reuse a release tag.
 
+## Release lines
+
+`main` is the 2.0 line, and `release/1.x` is the maintenance branch for 1.x. A
+1.x release is prepared, merged and tagged on `release/1.x`; later releases
+use `main`. `release/1.x` takes fixes only, and is never merged into `main`: a
+fix both lines need lands on `main` first and is cherry-picked. A 1.x patch may
+carry a migration when a fix needs one. Its migrations use numbers 053 to 099,
+2.0 starts at 100, and a migration keeps its number and content on both lines.
+Once 2.0.0 is out, publish and verify a 2.x release that contains the migration
+before the 1.x patch.
+
 ## Preconditions
 
 Before preparing a release:
 
 - Confirm the target version follows semantic versioning and has not been used
   as a git tag, GitHub release, or container tag.
-- Confirm `main` is the intended release tree and its required checks are green.
+- Confirm the release line's branch is the intended release tree and its required checks are green.
 - Run the dependency scan yourself against the exact tree you intend to tag,
   and resolve it to a clean result before going further:
 
@@ -69,6 +80,8 @@ Set the release values without a `latest` alias:
 ```sh
 VERSION=vX.Y.Z
 IMAGE=ghcr.io/meandrousshark/odograph
+# The release line: release/1.x for a 1.x release, main for a later one.
+BASE=release/1.x
 ```
 
 Prerelease versions use a semantic prerelease suffix, such as
@@ -76,14 +89,14 @@ Prerelease versions use a semantic prerelease suffix, such as
 
 ## Prepare the release commit
 
-Start from a clean, current `main`, then create a release branch:
+Start from a clean, current `$BASE`, then create a release branch:
 
 ```sh
 git fetch origin --tags
-git switch main
-git pull --ff-only origin main
+git switch "$BASE"
+git pull --ff-only origin "$BASE"
 git status --short
-test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
+test "$(git rev-parse HEAD)" = "$(git rev-parse "origin/$BASE")"
 git switch -c release/$VERSION
 ```
 
@@ -176,12 +189,12 @@ git commit -m "Prepare $VERSION release"
 GIT_REVISION=$(git rev-parse HEAD)
 ```
 
-Push the release branch and open a pull request. The resulting merge commit on
-`main` is the only commit that may receive this release tag. Wait for all
-required checks and review to pass, merge the pull request, then fetch the
-exact reviewed `main` commit and run the full suite against it. The exact
-merge commit's release preflight and all other vulnerability and CI checks
-must pass before creating the immutable tag:
+Push the release branch and open a pull request against `$BASE`. The resulting
+merge commit there is the only commit that may receive this release tag. Wait
+for all required checks and review to pass, merge the pull request, then fetch
+the exact reviewed commit and run the full suite against it. The exact merge
+commit's release preflight and all other vulnerability and CI checks must pass
+before creating the immutable tag:
 
 ```sh
 set -e
@@ -191,11 +204,11 @@ git push --set-upstream origin release/$VERSION
 RELEASE_PR=123
 MERGE_SHA=$(gh pr view "$RELEASE_PR" --json mergeCommit --jq '.mergeCommit.oid')
 test -n "$MERGE_SHA" -a "$MERGE_SHA" != "null"
-git fetch origin main --tags
-git switch main
-git pull --ff-only origin main
+git fetch origin "$BASE" --tags
+git switch "$BASE"
+git pull --ff-only origin "$BASE"
 test "$(git rev-parse HEAD)" = "$MERGE_SHA"
-test "$(git rev-parse origin/main)" = "$MERGE_SHA"
+test "$(git rev-parse "origin/$BASE")" = "$MERGE_SHA"
 GIT_REVISION="$MERGE_SHA"
 TASK_ID="release-${VERSION#v}"
 DB_EXPORT=$(scripts/test_db.sh start "$TASK_ID")
@@ -217,11 +230,13 @@ reuse an existing release tag.
 The `Release preflight` workflow checks release inputs and the exact checked-out
 tree before publication. It runs automatically for every pull request and for
 pushes to `release/**` and `main`; its automatic triggers have no path filter.
-Release branch pushes always run the preflight. Ordinary pull requests compare
-the Compose app image version with their base, and a `main` push compares it
-with the previous revision; an unchanged version is recorded as skipped. For a
+Pushes to a release preparation branch such as `release/v1.10.1` always run the
+preflight. Ordinary pull requests compare the Compose app image version with
+their base, and a push to `main` or a maintenance branch compares it with the
+previous revision; an unchanged version, or a new maintenance branch, is
+recorded as skipped. For a
 release, wait for the pull request run, the release branch run, and the run on
-the exact merge commit on `main`; the last one must pass before tagging. The
+the exact merge commit on `$BASE`; the last one must pass before tagging. The
 release workflow refuses a tag unless a push or dispatched run on that exact
 commit passed `prepare`, `quality`, both `native-images` jobs and every source
 upgrade drill job. A run skipped for an unchanged version and a pull request
@@ -495,7 +510,8 @@ it runs. Confirm, in order, that CI:
    image variable, or the install file changes more than its app image, pull
    policy and comment;
 8. creates the GitHub release from the exact changelog section, with both
-   files attached; and
+   files attached, and marks it Latest only when it is stable and no higher
+   stable release is published; and
 9. downloads the attached files and fails unless each matches a fresh render
    byte for byte. A transient download failure here also consumes the version.
 
@@ -684,8 +700,8 @@ deployment.
 Alongside every exact `vX.Y.Z` tag, the registry carries a floating `vX.Y`
 tag that points at the newest patch within that minor version. Operators who
 would otherwise reach for `latest` pin `vX.Y` instead: they pick up patch fixes
-without silently crossing a minor boundary, which is where migrations and, before
-1.0, breaking changes are allowed to land. There is deliberately no `latest` tag.
+without silently crossing a minor boundary. A patch carries a migration only
+when a fix needs one. There is deliberately no `latest` tag.
 From 1.0 a floating major tag, `v1`, is also published; see
 [Move the floating major tag](#move-the-floating-major-tag). The first 1.x
 release creates both the `v1.0` and `v1` floating tags.
