@@ -24,7 +24,15 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
+      - app/**
       - migrations/**
+      - compose.yaml
+      - compose.build.override.yml
+      - compose.try.yaml
+      - Dockerfile
+      - scripts/sql/**
+      - scripts/dev_seed.py
+      - scripts/trip_record.py
       - scripts/upgrade_check.sh
       - scripts/db_image_identity.sh
       - scripts/upgrade_drill_bases.json

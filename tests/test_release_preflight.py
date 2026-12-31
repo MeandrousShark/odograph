@@ -409,7 +409,15 @@ def test_upgrade_drill_workflow_runs_every_base_and_selects_migration_mode():
     assert "workflow_dispatch" in triggers
     paths = triggers["pull_request"]["paths"]
     assert paths == [
+        "app/**",
         "migrations/**",
+        "compose.yaml",
+        "compose.build.override.yml",
+        "compose.try.yaml",
+        "Dockerfile",
+        "scripts/sql/**",
+        "scripts/dev_seed.py",
+        "scripts/trip_record.py",
         "scripts/upgrade_check.sh",
         "scripts/db_image_identity.sh",
         "scripts/upgrade_drill_bases.json",
@@ -417,7 +425,8 @@ def test_upgrade_drill_workflow_runs_every_base_and_selects_migration_mode():
         "scripts/restore_database.sh",
         ".github/workflows/upgrade-drill.yml",
     ]
-    assert "compose.yaml" not in paths
+    for path in paths:
+        assert any(ROOT.glob(path)), path
 
     bases = drill_workflow["jobs"]["bases"]
     read = steps_by_name(bases)["Read drill bases"]["run"]
