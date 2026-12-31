@@ -23,8 +23,9 @@ gaps, snapping state, detector version), row times, whether a person or a rule
 set the category, and dismissed warnings. Expenses on no trip appear only in
 the figures.
 
-The files hold personal data. Only their owner can read them, no file is ever
-overwritten or deleted, and trip ids are written nowhere else.
+The files hold personal data. DIR and the files must belong to the user running
+this and be closed to everyone else, links are not followed, and no file is
+ever overwritten or deleted. Trip ids are written nowhere else.
 
 Exit status: 0 done, or nothing differs; 1 differences found; 2 failed; 3 the
 database is older than any this script reads.
@@ -35,14 +36,32 @@ import argparse
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from collections import Counter
+from pathlib import Path
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 TRIP_SECTION = "trip_record"
 RESHAPE_SECTION = "removed_or_reshaped"
+YEAR_SECTION = "account_years"
+
+# The sections of each kind of capture, and the fields of every row in them.
+CAPTURES = {
+    "trips": {
+        TRIP_SECTION: {
+            "account_id", "account", "device_id", "device", "trip_id", "started_at", "ended_at", "category",
+            "purpose", "notes", "vehicle_id", "vehicle", "exclusion", "start_label", "end_label",
+            "start_place_id", "end_place_id", "expenses", "distance_m", "displayed_distance_m"},
+        RESHAPE_SECTION: {
+            "account_id", "account", "device_id", "device", "kind", "range_start", "range_end", "point_id",
+            "point_at"},
+    },
+    "figures": {YEAR_SECTION: {"account_id", "account", "timezone", "year", "summary"}},
+}
+EXPENSE_FIELDS = {"expense_id", "incurred_on", "category", "amount", "treatment", "vehicle_id", "notes"}
 
 LEDGER_SQL = """
 SELECT 'migration ' || version FROM public.schema_migrations ORDER BY version;
@@ -104,7 +123,7 @@ SELECT 'end ' || ((SELECT count(*) FROM public.trips)
 
 # Newest first. A database is read by the first query whose migration its
 # ledger holds. A migration that changes how these facts are stored adds the
-# query for its own number, printing the same fields.
+# query for its own number, printing the fields in CAPTURES.
 QUERIES = ((52, SCHEMA_52_SQL),)
 
 # A row security policy that would hide rows is an error here, and nothing can
@@ -211,6 +230,87 @@ class RecordError(Exception):
         self.status = status
 
 
+class Records:
+    """The capture directory, opened once. Every file is reached from that
+    descriptor, so a path that changes later cannot redirect one."""
+
+    def __init__(self, path: str, create: bool):
+        # A trailing slash would make the open below follow a link.
+        self.path = str(Path(path))
+        try:
+            if create:
+                try:
+                    os.mkdir(self.path, 0o700)
+                except FileExistsError:
+                    pass
+            self.descriptor = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError as exc:
+            raise RecordError(f"cannot open {self.path} as a directory that is not a link: {exc.strerror}") from None
+        self.check_private(self.descriptor, self.path)
+
+    @staticmethod
+    def check_private(descriptor: int, path: str) -> None:
+        status = os.fstat(descriptor)
+        if status.st_uid != os.geteuid() or stat.S_IMODE(status.st_mode) & 0o077:
+            raise RecordError(f"{path} must belong to you and be closed to everyone else (chmod go= {path})")
+
+    def path_of(self, name: str) -> str:
+        return os.path.join(self.path, name)
+
+    def exists(self, name: str) -> bool:
+        try:
+            os.stat(name, dir_fd=self.descriptor, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise RecordError(f"cannot read {self.path_of(name)}: {exc.strerror}") from None
+        return True
+
+    def require_new(self, name: str) -> None:
+        if self.exists(name):
+            raise RecordError(f"{self.path_of(name)} already exists; choose another name")
+
+    def read(self, name: str) -> str:
+        path = self.path_of(name)
+        try:
+            # Without O_NONBLOCK, opening a named pipe would wait for a writer.
+            descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                                 dir_fd=self.descriptor)
+            with os.fdopen(descriptor, "rb") as source:
+                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    raise RecordError(f"{path} is not a regular file")
+                self.check_private(descriptor, path)
+                return source.read().decode()
+        except OSError as exc:
+            raise RecordError(f"cannot read {path}: {exc.strerror}") from None
+        except UnicodeDecodeError:
+            raise RecordError(f"{path} is damaged: it is not UTF-8 text") from None
+
+    def publish(self, name: str, content: bytes) -> str:
+        """Write a new file that appears whole or not at all."""
+        temporary = f".{os.urandom(8).hex()}.partial"
+        path = self.path_of(name)
+        try:
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                 0o600, dir_fd=self.descriptor)
+            try:
+                with os.fdopen(descriptor, "wb") as output:
+                    output.write(content)
+                    output.flush()
+                    os.fsync(descriptor)
+                # Unlike a rename, a link never replaces a file.
+                os.link(temporary, name, src_dir_fd=self.descriptor, dst_dir_fd=self.descriptor,
+                        follow_symlinks=False)
+            finally:
+                os.unlink(temporary, dir_fd=self.descriptor)
+            os.fsync(self.descriptor)
+        except FileExistsError:
+            raise RecordError(f"{path} already exists; choose another name") from None
+        except OSError as exc:
+            raise RecordError(f"cannot write {path}: {exc.strerror}") from None
+        return path
+
+
 def run_command(command: list[str], text: str, kinds: tuple[str, ...]) -> list[tuple[str, str]]:
     """Give the command `text` on stdin and return its marked lines. Lines a
     Compose frontend adds are skipped. A last line that is missing or has
@@ -222,64 +322,100 @@ def run_command(command: list[str], text: str, kinds: tuple[str, ...]) -> list[t
     if result.returncode != 0:
         raise RecordError(f"the command failed (exit {result.returncode})")
     lines = []
-    for line in result.stdout.decode().split("\n"):
-        kind, _, value = line.rstrip("\r").partition(" ")
-        if kind in (*kinds, "end"):
-            lines.append((kind, value))
-    if not lines or lines[-1] != ("end", str(len(lines) - 1)):
+    try:
+        for line in result.stdout.decode().split("\n"):
+            kind, _, value = line.rstrip("\r").partition(" ")
+            if kind in (*kinds, "end"):
+                lines.append((kind, value))
+        complete = bool(lines) and lines[-1] == ("end", str(len(lines) - 1))
+    except UnicodeDecodeError:
+        complete = False
+    if not complete:
         raise RecordError("the command's output is incomplete")
     return lines[:-1]
 
 
-def new_path(directory: str, name: str) -> str:
-    try:
-        os.mkdir(directory, 0o700)
-    except FileExistsError:
-        pass
-    except OSError as exc:
-        raise RecordError(f"cannot create {directory}: {exc.strerror}") from None
-    path = os.path.join(directory, name)
-    if os.path.lexists(path):
-        raise RecordError(f"{path} already exists; choose another name")
-    return path
+def last_line(rows: dict[str, list]) -> str:
+    return f"== complete {' '.join(str(len(section)) for section in rows.values())} =="
 
 
-def write_private(path: str, lines: list[str]) -> None:
-    try:
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as output:
-            output.writelines(line + "\n" for line in lines)
-    except OSError as exc:
-        raise RecordError(f"cannot write {path}: {exc.strerror}") from None
+def parse_capture(path: str, kind: str, text: str) -> dict[str, list[dict]]:
+    """The rows of each section. A capture that is cut off, or holds anything
+    but whole rows with the expected fields, is refused."""
+    def damaged(reason: str) -> RecordError:
+        return RecordError(f"{path} is damaged: {reason}")
+
+    *lines, rest = text.split("\n")
+    if rest or not lines:
+        raise damaged("it is cut off")
+    expected = CAPTURES[kind]
+    rows: dict[str, list[dict]] = {}
+    section = None
+    for number, line in enumerate(lines[:-1], 1):
+        if line.startswith("== "):
+            section = line[3:-3]
+            if section not in expected or section in rows or line != f"== {section} ==":
+                raise damaged(f"line {number} is not a section it can hold")
+            rows[section] = []
+            continue
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            row = None
+        if section is None or not valid_row(row, expected[section]):
+            raise damaged(f"line {number} is not a row it can hold")
+        rows[section].append(row)
+    if list(rows) != list(expected) or lines[-1] != last_line(rows):
+        raise damaged("its row counts are missing or wrong")
+    for ids in (("account_id", "trip_id"), ("account_id", "year")):
+        keys = [tuple(row[field] for field in ids) for section in rows.values() for row in section
+                if ids[1] in row]
+        if len(set(keys)) != len(keys):
+            raise damaged("it holds a row twice")
+    return rows
 
 
-def capture_trips(directory: str, name: str, command: list[str]) -> None:
-    path = new_path(directory, name + ".trips")
+def valid_row(row: object, fields: set[str]) -> bool:
+    if not isinstance(row, dict) or set(row) != fields:
+        return False
+    if not all(type(row[field]) is int for field in ("account_id", "trip_id", "year") if field in fields):
+        return False
+    expenses = row.get("expenses", [])
+    summary = row.get("summary", [])
+    return (isinstance(expenses, list) and isinstance(summary, list)
+            and all(isinstance(expense, dict) and set(expense) == EXPENSE_FIELDS for expense in expenses)
+            and all(isinstance(cells, list) for cells in summary))
+
+
+def publish_capture(records: Records, name: str, kind: str, rows: dict[str, list[str]]) -> str:
+    lines = [line for section, values in rows.items() for line in (f"== {section} ==", *values)]
+    text = "".join(f"{line}\n" for line in (*lines, last_line(rows)))
+    parse_capture("the capture", kind, text)
+    return records.publish(f"{name}.{kind}", text.encode())
+
+
+def capture_trips(records: Records, name: str, command: list[str]) -> None:
+    capture = f"{name}.trips"
+    records.require_new(capture)
     psql = [*command, "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1"]
-    ledger = {int(value) for _, value in run_command(psql, SESSION_SQL + LEDGER_SQL + "COMMIT;\n", ("migration",))}
+    ledger = {int(value) for _, value in run_command(
+        psql, SESSION_SQL + LEDGER_SQL + "COMMIT;\n", ("migration",))}
     query = next((sql for migration, sql in QUERIES if migration in ledger), None)
     if query is None:
         raise RecordError(f"the database is older than schema {QUERIES[-1][0]}, the oldest this script reads", 3)
     rows = run_command(psql, SESSION_SQL + query + "COMMIT;\n", ("trip", "reshape"))
     trips = [value for kind, value in rows if kind == "trip"]
     reshapes = [value for kind, value in rows if kind == "reshape"]
-    write_private(path, [f"== {TRIP_SECTION} ==", *trips, f"== {RESHAPE_SECTION} ==", *reshapes])
+    path = publish_capture(records, name, "trips", {TRIP_SECTION: trips, RESHAPE_SECTION: reshapes})
     print(f"captured {len(trips)} trips and {len(reshapes)} deletions, merges and splits in {path}")
 
 
-def capture_figures(directory: str, name: str, command: list[str]) -> None:
-    path = new_path(directory, name + ".figures")
+def capture_figures(records: Records, name: str, command: list[str]) -> None:
+    capture = f"{name}.figures"
+    records.require_new(capture)
     rows = run_command([*command, "python", "-"], FIGURES_PROGRAM, ("year",))
-    write_private(path, [value for _, value in rows])
+    path = publish_capture(records, name, "figures", {YEAR_SECTION: [value for _, value in rows]})
     print(f"captured the figures of {len(rows)} account years in {path}")
-
-
-def read_lines(path: str) -> list[str]:
-    try:
-        with open(path, encoding="utf-8", newline="\n") as capture:
-            return capture.read().split("\n")[:-1]
-    except OSError as exc:
-        raise RecordError(f"cannot read {path}: {exc.strerror}") from None
 
 
 def trip_fields(row: dict) -> dict:
@@ -292,19 +428,14 @@ def trip_fields(row: dict) -> dict:
     return fields
 
 
-def read_trips(path: str) -> tuple[dict, dict]:
-    sections: dict[str, list[str]] = {}
-    for line in read_lines(path):
-        if line.startswith("== "):
-            rows = sections.setdefault(line[3:-3], [])
-        elif sections:
-            rows.append(line)
-    if set(sections) != {TRIP_SECTION, RESHAPE_SECTION}:
-        raise RecordError(f"{path} is not a trip capture")
-    trips = {}
-    for row in map(json.loads, sections[TRIP_SECTION]):
-        trips[f"account {row['account_id']} trip {row['trip_id']}"] = trip_fields(row)
-    return trips, {line: {} for line in sections[RESHAPE_SECTION]}
+def reshape_rows(rows: list[dict]) -> dict[str, dict]:
+    copies: Counter[str] = Counter()
+    numbered = {}
+    for row in rows:
+        line = json.dumps(row, ensure_ascii=False)
+        copies[line] += 1
+        numbered[line if copies[line] == 1 else f"{line} ({copies[line]})"] = {}
+    return numbered
 
 
 def summary_figures(rows: list[list]) -> dict[tuple[str, str], object]:
@@ -339,12 +470,18 @@ def summary_figures(rows: list[list]) -> dict[tuple[str, str], object]:
     return figures
 
 
-def read_figures(path: str) -> dict[str, dict]:
-    captured = {}
-    for row in map(json.loads, read_lines(path)):
-        captured[f"account {row['account_id']} year {row['year']}"] = {
+def comparable(kind: str, rows: dict[str, list[dict]]) -> dict[str, dict[str, dict]]:
+    """Rows by title and by a name that pairs them across two captures."""
+    if kind == "trips":
+        return {
+            "trips": {f"account {row['account_id']} trip {row['trip_id']}": trip_fields(row)
+                      for row in rows[TRIP_SECTION]},
+            "deletions, merges and splits": reshape_rows(rows[RESHAPE_SECTION]),
+        }
+    return {"account years": {
+        f"account {row['account_id']} year {row['year']}": {
             ("Time zone", ""): row["timezone"], **summary_figures(row["summary"])}
-    return captured
+        for row in rows[YEAR_SECTION]}}
 
 
 def compare_rows(title: str, before: dict, after: dict, details: list[str]) -> bool:
@@ -372,27 +509,27 @@ def compare_rows(title: str, before: dict, after: dict, details: list[str]) -> b
     return bool(lost or added or fields)
 
 
-def compare(directory: str, before: str, after: str) -> int:
-    path = new_path(directory, f"{before}-to-{after}.differences")
-    details: list[str] = []
-    compared = found = False
-    for suffix in ("trips", "figures"):
-        paths = [os.path.join(directory, f"{name}.{suffix}") for name in (before, after)]
-        missing = [capture for capture in paths if not os.path.exists(capture)]
+def compare(records: Records, before: str, after: str) -> int:
+    report = f"{before}-to-{after}.differences"
+    records.require_new(report)
+    pairs = []
+    for kind in CAPTURES:
+        names = [f"{name}.{kind}" for name in (before, after)]
+        missing = [name for name in names if not records.exists(name)]
         if len(missing) == 2:
             continue
         if missing:
-            raise RecordError(f"{missing[0]} does not exist, so the {suffix} cannot be compared")
-        compared = True
-        if suffix == "trips":
-            (old_trips, old_reshapes), (new_trips, new_reshapes) = map(read_trips, paths)
-            found |= compare_rows("trips", old_trips, new_trips, details)
-            found |= compare_rows("deletions, merges and splits", old_reshapes, new_reshapes, details)
-        else:
-            found |= compare_rows("account years", *map(read_figures, paths), details)
-    if not compared:
-        raise RecordError(f"no captures named {before} and {after} in {directory}")
-    write_private(path, details or ["no differences"])
+            raise RecordError(f"{records.path_of(missing[0])} does not exist, so the {kind} cannot be compared")
+        pairs.append([comparable(kind, parse_capture(records.path_of(name), kind, records.read(name)))
+                      for name in names])
+    if not pairs:
+        raise RecordError(f"no captures named {before} and {after} in {records.path}")
+    details: list[str] = []
+    found = False
+    for old, new in pairs:
+        for title in old:
+            found |= compare_rows(title, old[title], new[title], details)
+    path = records.publish(report, "".join(f"{line}\n" for line in details or ["no differences"]).encode())
     print(f"details: {path}")
     return 1 if found else 0
 
@@ -423,14 +560,24 @@ def main(argv: list[str]) -> int:
     if (args.mode == "compare") == bool(command):
         parser.error("trips and figures need a command after --, and compare takes none")
     try:
+        records = Records(args.dir, create=args.mode != "compare")
         if args.mode == "compare":
-            return compare(args.dir, args.before, args.after)
-        capture = capture_trips if args.mode == "trips" else capture_figures
-        capture(args.dir, args.name, command)
+            status = compare(records, args.before, args.after)
+        else:
+            capture = capture_trips if args.mode == "trips" else capture_figures
+            capture(records, args.name, command)
+            status = 0
+        sys.stdout.flush()
+        return status
     except RecordError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return exc.status
-    return 0
+    except (Exception, KeyboardInterrupt) as exc:
+        # The message or a traceback could hold a row.
+        print(f"error: stopped by an unexpected {type(exc).__name__}", file=sys.stderr)
+        # What is left in the buffer could fail again at exit, with another status.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        return 2
 
 
 if __name__ == "__main__":

@@ -134,6 +134,7 @@ def test_captures_cover_every_account_and_reuse_the_report(tmp_path):
 
     assert trips.returncode == 0, trips.stderr
     lines = (records / "all.trips").read_text().splitlines()
+    assert lines.pop() == "== complete 6 6 =="
     split = lines.index("== removed_or_reshaped ==")
     rows = [json.loads(line) for line in lines[1:split]]
     assert [row["account_id"] for row in rows] == [41] * 3 + [99] * 3
@@ -150,7 +151,7 @@ def test_captures_cover_every_account_and_reuse_the_report(tmp_path):
     assert not (records / "hidden.trips").exists()
 
     assert figures.returncode == 0, figures.stderr
-    years = [json.loads(line) for line in (records / "all.figures").read_text().splitlines()]
+    years = [json.loads(line) for line in (records / "all.figures").read_text().splitlines()[1:-1]]
     assert [(row["account_id"], row["year"], row["timezone"]) for row in years] == [
         (41, 2024, str(TZ)), (41, 2025, str(TZ))]
     book = load_workbook(BytesIO(to_report_xlsx(
@@ -161,7 +162,7 @@ def test_captures_cover_every_account_and_reuse_the_report(tmp_path):
 
     # The report's own zone rules choose the years, not the database's.
     assert other_rules.returncode == 0, other_rules.stderr
-    years = [json.loads(line) for line in (records / "other-rules.figures").read_text().splitlines()]
+    years = [json.loads(line) for line in (records / "other-rules.figures").read_text().splitlines()[1:-1]]
     assert [row["year"] for row in years] == [2024, 2025, 2026]
     assert ["Business miles", 10.0] in years[2]["summary"]
 
