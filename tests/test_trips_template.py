@@ -818,7 +818,8 @@ def test_archive_status_shows_errors_and_only_announces_routine_messages():
         assert f"announce({message}, {{ quiet: true }});" in body
     for message in ("The update could not be saved.", "The trip list could not be restored."):
         assert f"announce('{message}');" in body
-    assert css.count(".trip-archive-status-message:not(:empty, .visually-hidden)") == 3
+    # Without :has(), the message keeps a row of its own.
+    assert "@supports selector(:has(*)) {" in css
 
 
 def test_stats_filter_form_groups_do_not_shrink():
@@ -873,7 +874,7 @@ def test_trip_archive_header_and_filter_surface_reuse_shared_tokens():
         "  .trip-filter-surface ~ :is(a, button, input, select, textarea, summary) {"
         in stylesheet
     )
-    assert "scroll-margin-top: 15rem;" in stylesheet
+    assert "scroll-margin-top: calc(var(--archive-bar-height, 15rem) + var(--space-2));" in stylesheet
 
 
 def test_archive_header_shows_ytd_deduction_when_a_rate_is_on_file():

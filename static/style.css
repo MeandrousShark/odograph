@@ -1332,7 +1332,7 @@ input.notes:hover, input.notes:focus { border-color: var(--border-strong); }
 /* The filter's category control reuses .category-segmented's styling (see
    _category_segmented.html) so the page does not carry two differently
    styled segmented controls. It adds a fourth "All" choice, so the shared
-   four-column grid and a checked-state accent color for "All" are extended
+   three-column grid and a checked-state accent color for "All" are extended
    here, scoped to this wrapper, rather than touching the shared rules that
    trip.html, _trip_edit_card.html, and _review_card.html also depend on. */
 .trip-filter-category .category-segmented-options {
@@ -1346,7 +1346,7 @@ input.notes:hover, input.notes:focus { border-color: var(--border-strong); }
   display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; min-width: 0;
 }
 /* The label sits over the control's own padding, so the native select or date
-   field fills the whole box and a press anywhere on it opens the picker.
+   field fills the whole box and a press on the label reaches it.
    --label-inset is the width that label needs. */
 .trip-filter-select, .trip-filter-bound { position: relative; display: block; min-width: 0; }
 .trip-filter-date { --label-inset: 3.1rem; }
@@ -1443,32 +1443,29 @@ input.notes:hover, input.notes:focus { border-color: var(--border-strong); }
 .trip-filter-toggle { display: none; }
 .trip-filter-toggle[hidden], .trip-filter-controls[hidden] { display: none; }
 .trip-filter-active-indicator { color: var(--accent-primary); font-size: .75rem; }
-/* rem follows the browser's text size here, so large text in a short window
-   does not pin a bar that covers most of it. */
-@media (min-width: 761px) and (min-height: 30rem) {
-  .trip-filter-surface { position: sticky; top: 0; }
-}
 @media (min-width: 761px) {
+  .trip-filter-surface { position: sticky; top: 0; }
+  .trip-filter-surface.is-unpinned { position: static; }
+  .trip-filter-surface { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
+  .trip-selection-select-all { max-width: 8.5rem; }
   /* The filters and the status region share one grid cell, which puts Select
      all matching at the end of the second row from outside the form. The row
-     keeps room for it. A visible message moves the region to its own row. */
-  .trip-filter-surface { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
-  .trip-filter-controls, .trip-archive-status { grid-area: 1 / 1; }
-  .trip-archive-status { place-self: end; }
-  .trip-selection-select-all { max-width: 8.5rem; }
-  .trip-filter-secondary { padding-right: 9rem; }
-  .trip-archive-status:has(.trip-archive-status-message:not(:empty, .visually-hidden)) {
-    grid-area: 2 / 1; place-self: stretch;
-  }
-  .trip-filter-surface:has(.trip-archive-status-message:not(:empty, .visually-hidden)) .trip-filter-secondary {
-    padding-right: 0;
+     keeps room for it. A visible message moves the region to its own row,
+     where it also stays without :has(). */
+  @supports selector(:has(*)) {
+    .trip-filter-surface:not(:has(.trip-archive-status-message:not(:empty, .visually-hidden)))
+      :is(.trip-filter-controls, .trip-archive-status) { grid-area: 1 / 1; }
+    .trip-filter-surface:not(:has(.trip-archive-status-message:not(:empty, .visually-hidden)))
+      .trip-archive-status { place-self: end; }
+    .trip-filter-surface:not(:has(.trip-archive-status-message:not(:empty, .visually-hidden)))
+      .trip-filter-secondary { padding-right: 9rem; }
   }
   /* A sticky bar visually covers whatever scrolls underneath it, but a
      browser's automatic scroll-into-view on Tab has no idea that is
      happening -- it only checks the newly focused element's own box against
      the scrollport, so without this, tabbing into a row control near the
-     top of the list can land it hidden behind the bar. 15rem clears
-     the tallest state measured, custom dates with an error at 800px. The
+     top of the list can land it hidden behind the bar. The
+     page script measures the bar; 15rem covers it until then. The
      app header itself is never at risk, since it is not sticky and has
      already scrolled out of view by the time this bar reaches the top.
      Both selectors are needed: the descendant one covers a focusable
@@ -1476,7 +1473,7 @@ input.notes:hover, input.notes:focus { border-color: var(--border-strong); }
      a later sibling that is itself focusable. */
   .trip-filter-surface ~ * :is(a, button, input, select, textarea, summary),
   .trip-filter-surface ~ :is(a, button, input, select, textarea, summary) {
-    scroll-margin-top: 15rem;
+    scroll-margin-top: calc(var(--archive-bar-height, 15rem) + var(--space-2));
   }
 }
 .gap { cursor: help; }
@@ -2619,16 +2616,18 @@ a { color: var(--accent-primary); text-underline-offset: 3px; }
   /* Archive filters: wrapping rows whose controls grow, so an odd number of
      them never leaves a hole. */
   .trip-filter-surface { display: flex; flex-flow: row wrap; gap: var(--space-2); }
-  .trip-filter-surface.is-js-enhanced .trip-filter-toggle { flex: 1 1 8rem; width: auto; }
+  .trip-filter-surface.is-js-enhanced .trip-filter-toggle { flex: 1 1 7rem; width: auto; }
   .trip-filter-controls { flex: 1 0 100%; }
-  .trip-archive-status { flex: 1 1 9rem; }
+  .trip-archive-status { flex: 1 1 8.5rem; }
   .trip-archive-status:has(.trip-archive-status-message:not(:empty, .visually-hidden)) {
     flex-basis: 100%;
   }
   .trip-selection-select-all { flex: 1 1 auto; margin: 0; }
   .trip-filter-search, .trip-filter-category { flex: 1 0 100%; }
   .trip-filter-category .category-segmented-options { grid-template-columns: repeat(4, auto); }
-  .trip-filter-category .category-segmented-option { padding-inline: var(--space-1); }
+  .trip-filter-category .category-segmented-option {
+    padding-inline: var(--space-1); font-size: clamp(.75rem, 3.7vw, .875rem); overflow-wrap: anywhere;
+  }
   .trip-filter-search input[type="search"] { font-size: 1rem; }
   .trip-filter-select { flex: 1 1 8rem; }
   .trip-filter-exclusion { flex: 4 1 9rem; }

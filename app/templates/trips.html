@@ -260,6 +260,24 @@
       syncFilterDisclosure(filterDisclosureOpen);
     };
 
+    // The bar's height depends on what wraps and on the text size, so the
+    // space kept clear for a focused row control below it is measured. A bar
+    // that would cover half the window is not pinned at all.
+    const trackPinnedHeight = () => {
+      const surface = filterSurface();
+      if (!surface || typeof ResizeObserver !== 'function') return;
+      const update = () => {
+        const height = surface.offsetHeight;
+        const pinned = height <= window.innerHeight / 2;
+        surface.classList.toggle('is-unpinned', !pinned);
+        document.documentElement.style.setProperty(
+          '--archive-bar-height', pinned ? `${height}px` : '0px',
+        );
+      };
+      new ResizeObserver(update).observe(surface);
+      window.addEventListener('resize', update);
+    };
+
     const setBusy = (busy) => {
       const root = results();
       if (!root) return;
@@ -1123,6 +1141,7 @@
     });
 
     initializeFilterDisclosure();
+    trackPinnedHeight();
     updateCustomDates();
     lastApplied = currentQuery();
     // The initial result root appears immediately after this script, so wait
@@ -1426,7 +1445,7 @@
     selectionLoading = true;
     selectionAbortController = typeof AbortController === 'function' ? new AbortController() : null;
     updateSelectionShell();
-    window.archiveController?.announce?.('Selecting matching trips');
+    window.archiveController?.announce?.('Selecting matching trips', { quiet: true });
     let response;
     try {
       response = await fetch(query ? `/trips/selection?${query}` : '/trips/selection', {
@@ -1448,6 +1467,7 @@
       updateSelectionShell();
       window.archiveController?.announce?.(
         ids.length ? `${tripCountLabel(ids.length)} selected` : 'No matching trips to select',
+        { quiet: true },
       );
     } catch (error) {
       if (generation !== selectionGeneration) return;
