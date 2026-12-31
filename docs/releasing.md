@@ -296,10 +296,6 @@ and at the revision and selects one of three modes:
   identity for both images: `--database-image-swap`;
 - the lines differ and the identities differ: `--database-image-migration`.
 
-One more job, fixed at `v1.0.0`, runs `--image-only`: it keeps that
-release's own `compose.yaml` and `.env` and changes only the app image,
-which tests the [`v1` promise](#move-the-floating-major-tag).
-
 A probe that fails stops the drill. The comparison reads the literal image
 line, so keep the `db` image a literal reference. Besides both
 preflight modes, it runs on pull requests that change migrations, the drill
@@ -775,7 +771,7 @@ tag, and it is a supported way to run Odograph
 Every 1.x release keeps the `v1` promise, and a release that cannot is a 2.0:
 
 - The new image runs a working 1.x install with its existing `compose.yaml`
-  and `.env`, with no manual step. Release preflight drills it from
+  and `.env`, with no manual step. Release preflight on `release/1.x` drills it from
   v1.0.0's files with only the app image changed (`--image-only`).
 - Anything the release does on its own (a reprocess, a changed default, a
   migration that rewrites data) is listed at the top of its changelog

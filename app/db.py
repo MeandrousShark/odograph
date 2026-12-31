@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import pathlib
 import re
+from contextlib import asynccontextmanager
 
 from psycopg_pool import AsyncConnectionPool
 
@@ -102,17 +103,95 @@ async def check_migration_role(conn) -> None:
         )
 
 
-class SchemaTooNewError(RuntimeError):
-    """The database was migrated by a newer release than this image."""
+# The oldest schema this release upgrades. Every migration up to it must be
+# recorded, so an older install goes through the latest 1.x release first.
+SCHEMA_FLOOR = 52
+
+# Whether a database holds no relation of its own. An extension's relations do
+# not count, since a fresh database image may already have PostGIS installed.
+# scripts/restore_database.sh asks the same of a restore target.
+EMPTY_DATABASE_SQL = (
+    "SELECT NOT EXISTS (SELECT 1 "
+    "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname NOT IN ('pg_catalog','information_schema') "
+    "AND c.relkind IN ('r','p','v','m','S','f') "
+    "AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass "
+    "AND d.objid = c.oid AND d.deptype = 'e'))"
+)
+
+
+class SchemaRefusedError(RuntimeError):
+    """This release does not support the database's schema.
+
+    Messages name only schema versions, so every caller may print them.
+    """
+
+    status: str
+
+
+class SchemaUnversionedError(SchemaRefusedError):
+    """The database holds something, but no record of Odograph migrations."""
+
+    status = "unversioned"
+
+    def __init__(self):
+        super().__init__(
+            "the database is not empty and has no record of applied migrations, so it "
+            "is not a versioned Odograph database. Use an empty database for a new "
+            "install, or restore a backup into one (see docs/backups.md)"
+        )
+
+
+class SchemaTooNewError(SchemaRefusedError):
+    """The database holds a migration this release does not know."""
+
+    status = "unknown_migration"
 
     def __init__(self, stored: int, newest: int):
         self.stored = stored
         self.newest = newest
+        if stored > newest:
+            message = (
+                f"database schema version {stored} is newer than this image's newest "
+                f"migration {newest}, so a newer release migrated it. Run the newer "
+                "release that migrated this database, or restore the verified "
+                "pre-upgrade backup under this image (see docs/upgrading.md, Rollback)"
+            )
+        else:
+            message = (
+                f"the database has migration {stored}, which this image does not know, "
+                f"although its newest is {newest}, so a release this one does not know "
+                "migrated it. Use a newer release that knows it, or restore the verified "
+                "pre-upgrade backup under this image (see docs/upgrading.md, Rollback)"
+            )
+        super().__init__(message)
+
+
+class SchemaTooOldError(SchemaRefusedError):
+    """The database stops below the oldest schema this release upgrades."""
+
+    status = "too_old"
+
+    def __init__(self, stored: int):
+        self.stored = stored
         super().__init__(
-            f"database schema version {stored} is newer than this image's newest "
-            f"migration {newest}, so a newer release migrated it. Run the newer "
-            "release that migrated this database, or restore the verified "
-            "pre-upgrade backup under this image (see docs/upgrading.md, Rollback)"
+            f"database schema version {stored} is older than {SCHEMA_FLOOR}, the oldest "
+            "this release can upgrade. Upgrade to the latest 1.x release first, then to "
+            "this one (see docs/upgrading.md)"
+        )
+
+
+class SchemaDamagedError(SchemaRefusedError):
+    """The database's record of migrations has a gap."""
+
+    status = "damaged"
+
+    def __init__(self, missing: int):
+        self.missing = missing
+        super().__init__(
+            f"the database's record of applied migrations is damaged: migration {missing} "
+            "is missing although a later one is recorded. Restore the last good backup, "
+            "and do not start any release on this database (see docs/backups.md)"
         )
 
 
@@ -120,16 +199,43 @@ def _migration_version(path: pathlib.Path) -> int:
     return int(path.name.split("_", 1)[0])
 
 
+def migration_paths() -> list[pathlib.Path]:
+    paths = sorted(MIGRATIONS_DIR.glob("*.sql"))
+    for path in paths:
+        if not MIGRATION_FILENAME_RE.match(path.name):
+            raise ValueError(
+                f"migration filename {path.name!r} does not start with a "
+                "numeric NNN_ prefix"
+            )
+    return paths
+
+
 def newest_migration_version(paths) -> int:
     return max((_migration_version(path) for path in paths), default=0)
 
 
-def check_schema_ceiling(stored: int, newest: int | None = None) -> None:
-    """Raise SchemaTooNewError if `stored` is above the newest shipped migration."""
-    if newest is None:
-        newest = newest_migration_version(MIGRATIONS_DIR.glob("*.sql"))
-    if stored > newest:
-        raise SchemaTooNewError(stored, newest)
+def known_migrations() -> frozenset[int]:
+    """Every migration this release knows. scripts/restore_database.sh reads
+    this and SCHEMA_FLOOR from the installed image."""
+    return frozenset(_migration_version(path) for path in migration_paths())
+
+
+def check_ledger(applied, known=None) -> None:
+    """Raise the SchemaRefusedError that fits a database with these applied
+    migrations. A database that is empty has no ledger to check."""
+    applied = set(applied)
+    known = known_migrations() if known is None else set(known)
+    if not applied:
+        raise SchemaUnversionedError()
+    unknown = applied - known
+    if unknown:
+        raise SchemaTooNewError(max(unknown), max(known, default=0))
+    missing = set(range(1, SCHEMA_FLOOR + 1)) - applied
+    if not missing:
+        return
+    if min(missing) > max(applied):
+        raise SchemaTooOldError(max(applied))
+    raise SchemaDamagedError(min(missing))
 
 
 async def _fetch_schema_version(conn) -> int:
@@ -138,16 +244,26 @@ async def _fetch_schema_version(conn) -> int:
     return row[0]
 
 
-async def run_migrations(pool: AsyncConnectionPool, config=None) -> None:
-    paths = sorted(MIGRATIONS_DIR.glob("*.sql"))
-    for path in paths:
-        if not MIGRATION_FILENAME_RE.match(path.name):
-            raise ValueError(
-                f"migration filename {path.name!r} does not start with a "
-                "numeric NNN_ prefix"
-            )
-    newest = newest_migration_version(paths)
+async def read_ledger(conn) -> set[int] | None:
+    """The applied migrations, or None when the database is empty."""
+    cur = await conn.execute("SELECT to_regclass('public.schema_migrations') IS NOT NULL")
+    if (await cur.fetchone())[0]:
+        cur = await conn.execute("SELECT version FROM public.schema_migrations")
+        return {row[0] for row in await cur.fetchall()}
+    cur = await conn.execute(EMPTY_DATABASE_SQL)
+    return None if (await cur.fetchone())[0] else set()
 
+
+async def check_database_schema(conn) -> None:
+    """Refuse a database this release does not support, changing nothing."""
+    applied = await read_ledger(conn)
+    if applied is not None:
+        check_ledger(applied)
+
+
+@asynccontextmanager
+async def migration_connection(pool: AsyncConnectionPool):
+    """One transaction that may migrate, alone among all processes."""
     async with pool.connection() as conn:
         await check_migration_role(conn)
         # Transaction-scoped, not session-scoped `pg_advisory_lock`: it
@@ -163,27 +279,40 @@ async def run_migrations(pool: AsyncConnectionPool, config=None) -> None:
         await conn.execute(
             "SELECT pg_advisory_xact_lock(%s)", (RUN_MIGRATIONS_ADVISORY_LOCK_KEY,)
         )
+        yield conn
+
+
+async def apply_migrations(conn, paths, config=None) -> None:
+    """Apply every migration in `paths` that is not recorded yet.
+
+    The plain step behind run_migrations, which first refuses a database this
+    release does not support.
+    """
+    await conn.execute(
+        "CREATE TABLE IF NOT EXISTS schema_migrations ("
+        " version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())"
+    )
+    cur = await conn.execute("SELECT version FROM schema_migrations")
+    applied = {row[0] for row in await cur.fetchall()}
+    for path in paths:
+        version = _migration_version(path)
+        if version in applied:
+            continue
+        log.info("applying migration %s", path.name)
+        if version == 26:
+            from app.ownership import preflight_ownership
+            await preflight_ownership(conn)
+        await conn.execute(path.read_text())
+        if version == 26:
+            from app.ownership import import_legacy_configuration
+            await import_legacy_configuration(conn, config)
         await conn.execute(
-            "CREATE TABLE IF NOT EXISTS schema_migrations ("
-            " version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())"
+            "INSERT INTO schema_migrations (version) VALUES (%s)", (version,)
         )
-        cur = await conn.execute("SELECT version FROM schema_migrations")
-        applied = {row[0] for row in await cur.fetchall()}
-        # Refuse before applying anything: an older image cannot know what a
-        # newer release's migrations changed.
-        check_schema_ceiling(max(applied, default=0), newest)
-        for path in paths:
-            version = _migration_version(path)
-            if version in applied:
-                continue
-            log.info("applying migration %s", path.name)
-            if version == 26:
-                from app.ownership import preflight_ownership
-                await preflight_ownership(conn)
-            await conn.execute(path.read_text())
-            if version == 26:
-                from app.ownership import import_legacy_configuration
-                await import_legacy_configuration(conn, config)
-            await conn.execute(
-                "INSERT INTO schema_migrations (version) VALUES (%s)", (version,)
-            )
+
+
+async def run_migrations(pool: AsyncConnectionPool, config=None) -> None:
+    paths = migration_paths()
+    async with migration_connection(pool) as conn:
+        await check_database_schema(conn)
+        await apply_migrations(conn, paths, config)

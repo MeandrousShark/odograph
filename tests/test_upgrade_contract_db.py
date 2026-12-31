@@ -26,7 +26,7 @@ from psycopg import errors, sql
 import app.db as db_module
 from app import application_roles
 from app.application_roles import (
-    _load_state, finalize_application_restore, prepare_application_roles,
+    _load_state, prepare_application_roles,
     validate_application_contract,
 )
 from app.db import MIGRATIONS_DIR, make_pool, run_migrations
@@ -34,6 +34,9 @@ from app.role_setup import RoleSetupError
 from app.account_context import CONTROL_ROLE, RUNTIME_ROLE
 from app.role_setup import BOOTSTRAP_ROLE
 from conftest import LATEST_SCHEMA_VERSION, drop_and_recreate_schema
+from tests.historical_schema import (
+    finalize_historical_restore, historical_role_pools, prepare_historical_roles, run_historical_migrations,
+)
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
 pytestmark = [pytest.mark.skipif(not TEST_DB, reason="requires disposable PostGIS"),
@@ -108,7 +111,7 @@ async def _provision(pool, monkeypatch, schema):
         patch.setattr(application_roles, "ACCOUNT_LIFECYCLE_FUNCTIONS", ())
         if schema < ACTIVATED_SCHEMA:
             patch.setattr(application_roles, "CONTRACT_VERSION", "ownership-prepared-v1")
-        await prepare_application_roles(TEST_DB)
+        await prepare_historical_roles(TEST_DB)
     # The current provisioner adds column UPDATE grants that did not exist in
     # schema 26/28; remove them before replaying historical forward migrations.
     async with pool.connection() as conn:
@@ -137,7 +140,7 @@ async def _prepare_before_039(monkeypatch):
             if key not in (application_roles.IMPORT_ADMISSION_FUNCTIONS + application_roles.STORAGE_FUNCTIONS
                            + application_roles.GEOCODE_FUNCTIONS)
         })
-        await prepare_application_roles(TEST_DB)
+        await prepare_historical_roles(TEST_DB)
 
 
 async def _prepare_schema_40(monkeypatch):
@@ -155,7 +158,7 @@ async def _prepare_schema_40(monkeypatch):
             if spec.signature == "public.storage_expected_usage()" else spec
             for spec in application_roles.FUNCTION_SPECS
         ))
-        await prepare_application_roles(TEST_DB)
+        await prepare_historical_roles(TEST_DB)
 
 
 def _migration_dir(tmp_path, name, *, through=None, extra=None):
@@ -178,7 +181,7 @@ async def _upgrade_after_provisioning(monkeypatch, schema, provisioned_dir, upgr
         await run_migrations(pool)
         await _provision(pool, monkeypatch, schema)
         monkeypatch.setattr(db_module, "MIGRATIONS_DIR", upgrade_dir)
-        await run_migrations(pool)
+        await run_historical_migrations(pool)
         await after_upgrade(pool)
     finally:
         monkeypatch.setattr(db_module, "MIGRATIONS_DIR", MIGRATIONS_DIR)
@@ -232,7 +235,7 @@ def test_snap_attempt_upgrade_preserves_existing_trip_results(monkeypatch, tmp_p
                 )).fetchall()
 
             monkeypatch.setattr(db_module, "MIGRATIONS_DIR", _migration_dir(tmp_path, "through_038", through=38))
-            await run_migrations(pool)
+            await run_historical_migrations(pool)
             await _prepare_before_039(monkeypatch)
             async with pool.connection() as conn:
                 assert (await (await conn.execute(
@@ -255,9 +258,9 @@ def test_prepared_contract_without_activation_refuses_start_and_restore(monkeypa
     names the contract mismatch instead of failing generically."""
     async def start_again(pool):
         with pytest.raises(RoleSetupError, match="security contract mismatch: security contract version$"):
-            await prepare_application_roles(TEST_DB)
+            await prepare_historical_roles(TEST_DB)
         with pytest.raises(RoleSetupError, match="security contract mismatch: security contract version$"):
-            await finalize_application_restore(TEST_DB)
+            await finalize_historical_restore(TEST_DB)
 
     provisioned = _migration_dir(tmp_path, "provisioned", through=PREPARED_SCHEMA)
     upgraded = _migration_dir(tmp_path, "upgraded", through=ACTIVATED_SCHEMA - 1)
@@ -327,7 +330,7 @@ def test_failed_029_rolls_back_objects_and_grants(monkeypatch, tmp_path):
             monkeypatch.setattr(db_module, "MIGRATIONS_DIR", _migration_dir(
                 tmp_path, "failed_029", extra={"029_invitations.sql": failing_sql}))
             with pytest.raises(errors.RaiseException, match="forced 029 failure"):
-                await run_migrations(pool)
+                await run_historical_migrations(pool)
             async with pool.connection() as conn:
                 assert await (await conn.execute("SELECT max(version) FROM schema_migrations")).fetchone() == (28,)
                 assert await (await conn.execute("SELECT to_regclass('public.invitations')")).fetchone() == (None,)
@@ -359,7 +362,7 @@ def test_032_converts_only_empty_passwords_and_rejects_new_empty_hashes(monkeypa
                     "INSERT INTO accounts(email,password_hash,is_admin) VALUES"
                     "('empty@example.invalid','',false),('valid@example.invalid','valid-hash',false)")
             monkeypatch.setattr(db_module, "MIGRATIONS_DIR", MIGRATIONS_DIR)
-            await run_migrations(pool)
+            await run_historical_migrations(pool)
             async with pool.connection() as conn:
                 rows = await (await conn.execute(
                     "SELECT email,password_hash FROM accounts ORDER BY email")).fetchall()
@@ -394,7 +397,7 @@ def test_storage_upgrade_keeps_contract_without_reprovisioning(monkeypatch, tmp_
                     key: value for key, value in application_roles.FUNCTIONS.items()
                     if key not in application_roles.STORAGE_FUNCTIONS + application_roles.GEOCODE_FUNCTIONS
                 })
-                await prepare_application_roles(TEST_DB)
+                await prepare_historical_roles(TEST_DB)
             async with pool.connection() as conn:
                 await conn.execute(
                     "INSERT INTO accounts(id,email,password_hash,is_admin,avatar_bytes,avatar_mime,avatar_updated_at) "
@@ -402,7 +405,7 @@ def test_storage_upgrade_keeps_contract_without_reprovisioning(monkeypatch, tmp_
                 await conn.execute(
                     "INSERT INTO raw_messages(account_id,payload) VALUES(41,'{\"kind\": \"legacy\"}')")
             monkeypatch.setattr(db_module, "MIGRATIONS_DIR", MIGRATIONS_DIR)
-            await run_migrations(pool)
+            await run_historical_migrations(pool)
 
             async def forbidden_reprovision(conn):
                 raise AssertionError("upgrade must validate rather than provision")
@@ -443,7 +446,7 @@ def test_geocode_upgrade_keeps_contract_without_reprovisioning(monkeypatch, tmp_
                     "SELECT actual_bytes,reserved_bytes,raw_bytes,enhancement_bytes "
                     "FROM account_usage WHERE account_id=41")).fetchone())
             monkeypatch.setattr(db_module, "MIGRATIONS_DIR", MIGRATIONS_DIR)
-            await run_migrations(pool)
+            await run_historical_migrations(pool)
 
             async def forbidden_reprovision(conn):
                 raise AssertionError("upgrade must validate rather than provision")
@@ -482,19 +485,19 @@ def test_display_name_upgrade_keeps_contract_without_reprovisioning(monkeypatch,
             await drop_and_recreate_schema(pool)
             monkeypatch.setattr(db_module, "MIGRATIONS_DIR", _migration_dir(tmp_path, "before_display_name", through=42))
             await run_migrations(pool)
-            await prepare_application_roles(TEST_DB)
+            await prepare_historical_roles(TEST_DB)
             async with pool.connection() as conn:
                 await conn.execute(
                     "INSERT INTO accounts(id,email,password_hash,is_admin) "
                     "VALUES(41,'upgrade-name@example.invalid','unused',true)")
             monkeypatch.setattr(db_module, "MIGRATIONS_DIR", _migration_dir(tmp_path, "display_name", through=43))
-            await run_migrations(pool)
+            await run_historical_migrations(pool)
 
             async def forbidden_reprovision(conn):
                 raise AssertionError("upgrade must validate rather than provision")
 
             monkeypatch.setattr(application_roles, "_provision", forbidden_reprovision)
-            await prepare_application_roles(TEST_DB)
+            await prepare_historical_roles(TEST_DB)
             async with pool.connection() as conn:
                 assert await (await conn.execute(
                     "SELECT MAX(version) FROM schema_migrations")).fetchone() == (43,)
@@ -506,7 +509,7 @@ def test_display_name_upgrade_keeps_contract_without_reprovisioning(monkeypatch,
                     "has_column_privilege('odograph_runtime','public.accounts','display_name','UPDATE')"
                 )).fetchone() == (True, False, False)
                 assert await (await conn.execute("SELECT public.storage_usage_consistent()")).fetchone() == (True,)
-            async with application_roles.application_role_pools(TEST_DB) as roles:
+            async with historical_role_pools(TEST_DB) as roles:
                 async with roles.control.connection() as conn:
                     await conn.execute("UPDATE public.accounts SET display_name='Upgraded' WHERE id=41")
                     await conn.commit()
@@ -530,7 +533,7 @@ def test_warning_ack_upgrade_keeps_contract_without_reprovisioning(monkeypatch, 
             await drop_and_recreate_schema(pool)
             monkeypatch.setattr(db_module, "MIGRATIONS_DIR", _migration_dir(tmp_path, "before_warning_acks", through=43))
             await run_migrations(pool)
-            await prepare_application_roles(TEST_DB)
+            await prepare_historical_roles(TEST_DB)
             async with pool.connection() as conn:
                 await conn.execute(
                     "INSERT INTO accounts(id,email,password_hash,is_admin) "
@@ -545,7 +548,7 @@ def test_warning_ack_upgrade_keeps_contract_without_reprovisioning(monkeypatch, 
                     "SELECT actual_bytes,reserved_bytes,raw_bytes,enhancement_bytes "
                     "FROM account_usage WHERE account_id=41")).fetchone())
             monkeypatch.setattr(db_module, "MIGRATIONS_DIR", MIGRATIONS_DIR)
-            await run_migrations(pool)
+            await run_historical_migrations(pool)
 
             async def forbidden_reprovision(conn):
                 raise AssertionError("upgrade must validate rather than provision")
@@ -597,7 +600,7 @@ def test_api_grant_upgrade_keeps_contract_without_reprovisioning(monkeypatch, tm
             await drop_and_recreate_schema(pool)
             monkeypatch.setattr(db_module, "MIGRATIONS_DIR", _migration_dir(tmp_path, "before_api_grants", through=47))
             await run_migrations(pool)
-            await prepare_application_roles(TEST_DB)
+            await prepare_historical_roles(TEST_DB)
             async with pool.connection() as conn:
                 await conn.execute(
                     "INSERT INTO accounts(id,email,password_hash,is_admin) "
@@ -606,7 +609,7 @@ def test_api_grant_upgrade_keeps_contract_without_reprovisioning(monkeypatch, tm
                     "SELECT actual_bytes,reserved_bytes,raw_bytes,enhancement_bytes "
                     "FROM account_usage WHERE account_id=41")).fetchone())
             monkeypatch.setattr(db_module, "MIGRATIONS_DIR", MIGRATIONS_DIR)
-            await run_migrations(pool)
+            await run_historical_migrations(pool)
 
             async def forbidden_reprovision(conn):
                 raise AssertionError("upgrade must validate rather than provision")
@@ -647,7 +650,7 @@ def test_mobile_authorization_upgrade_keeps_contract_without_reprovisioning(monk
             monkeypatch.setattr(db_module, "MIGRATIONS_DIR",
                                 _migration_dir(tmp_path, "before_mobile_authorization", through=48))
             await run_migrations(pool)
-            await prepare_application_roles(TEST_DB)
+            await prepare_historical_roles(TEST_DB)
             async with pool.connection() as conn:
                 await conn.execute(
                     "INSERT INTO accounts(id,email,password_hash,is_admin) "
@@ -656,7 +659,7 @@ def test_mobile_authorization_upgrade_keeps_contract_without_reprovisioning(monk
                     "SELECT actual_bytes,reserved_bytes,raw_bytes,enhancement_bytes "
                     "FROM account_usage WHERE account_id=42")).fetchone())
             monkeypatch.setattr(db_module, "MIGRATIONS_DIR", MIGRATIONS_DIR)
-            await run_migrations(pool)
+            await run_historical_migrations(pool)
 
             async def forbidden_reprovision(conn):
                 raise AssertionError("upgrade must validate rather than provision")
@@ -716,7 +719,7 @@ def test_api_grant_list_upgrade_keeps_contract_without_reprovisioning(monkeypatc
             monkeypatch.setattr(db_module, "MIGRATIONS_DIR",
                                 _migration_dir(tmp_path, "before_api_grant_list", through=49))
             await run_migrations(pool)
-            await prepare_application_roles(TEST_DB)
+            await prepare_historical_roles(TEST_DB)
             async with pool.connection() as conn:
                 await conn.execute(
                     "INSERT INTO accounts(id,email,password_hash,is_admin) "
@@ -727,7 +730,7 @@ def test_api_grant_list_upgrade_keeps_contract_without_reprovisioning(monkeypatc
                     "SELECT 42,%s,'Phone',auth_version,%s,%s,now() FROM accounts WHERE id=42",
                     ("a" * 22, "b" * 64, "c" * 64))
             monkeypatch.setattr(db_module, "MIGRATIONS_DIR", MIGRATIONS_DIR)
-            await run_migrations(pool)
+            await run_historical_migrations(pool)
 
             async def forbidden_reprovision(conn):
                 raise AssertionError("upgrade must validate rather than provision")
@@ -763,7 +766,7 @@ def test_create_idempotency_upgrade_keeps_contract_without_reprovisioning(monkey
             monkeypatch.setattr(db_module, "MIGRATIONS_DIR",
                                 _migration_dir(tmp_path, "before_create_idempotency", through=50))
             await run_migrations(pool)
-            await prepare_application_roles(TEST_DB)
+            await prepare_historical_roles(TEST_DB)
             async with pool.connection() as conn:
                 for account in (43, 44):
                     await conn.execute(
@@ -788,7 +791,7 @@ def test_create_idempotency_upgrade_keeps_contract_without_reprovisioning(monkey
                     "SELECT actual_bytes,reserved_bytes,raw_bytes,enhancement_bytes "
                     "FROM account_usage WHERE account_id=43")).fetchone())
             monkeypatch.setattr(db_module, "MIGRATIONS_DIR", MIGRATIONS_DIR)
-            await run_migrations(pool)
+            await run_historical_migrations(pool)
 
             async def forbidden_reprovision(conn):
                 raise AssertionError("upgrade must validate rather than provision")

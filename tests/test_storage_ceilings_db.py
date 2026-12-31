@@ -15,6 +15,7 @@ from app.role_setup import RoleSetupError
 from app.storage import is_storage_capacity_error, storage_status
 from conftest import (add_test_account, drop_and_recreate_schema, finite_test_grant,
                       reset_account_db, restore_test_schema, seed_tracking_device)
+from tests.historical_schema import prepare_historical_roles, run_historical_migrations
 
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
@@ -345,7 +346,7 @@ def test_pre_s2_role_contract_restores_without_new_schema(monkeypatch, tmp_path,
                     shutil.copy(source, historical_dir / source.name)
             monkeypatch.setattr(db_module, "MIGRATIONS_DIR", historical_dir)
             await run_migrations(raw)
-            await prepare_application_roles(TEST_DB)
+            await prepare_historical_roles(TEST_DB)
             async with raw.connection() as conn:
                 await validate_application_contract(conn, await _load_state(conn))
         finally:
@@ -382,7 +383,7 @@ def test_upgrade_from_schema_45_exempts_administrators_and_follows_policy(monkey
                     shutil.copy(source, historical_dir / source.name)
             monkeypatch.setattr(db_module, "MIGRATIONS_DIR", historical_dir)
             await run_migrations(raw)
-            await prepare_application_roles(TEST_DB)
+            await prepare_historical_roles(TEST_DB)
             async with raw.connection() as conn:
                 await conn.execute("INSERT INTO accounts(id,email,password_hash,is_admin) VALUES "
                                    "(1,'admin@example.invalid','unused',true),"
@@ -397,7 +398,7 @@ def test_upgrade_from_schema_45_exempts_administrators_and_follows_policy(monkey
                     "FROM storage_grants ORDER BY account_id")).fetchall() == [
                     (2 * gib, 256 * mib, 128 * mib)] * 2
             monkeypatch.setattr(db_module, "MIGRATIONS_DIR", MIGRATIONS_DIR)
-            await run_migrations(raw)
+            await run_historical_migrations(raw)
             async with raw.connection() as conn:
                 assert await grants(conn) == [
                     (True, "unlimited", None, None, None),

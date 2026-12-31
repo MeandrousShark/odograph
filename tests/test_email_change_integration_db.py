@@ -27,6 +27,7 @@ from app.oidc_identities import resolve_identity_account
 from app.tracking import authenticate_ingest, create_device
 from conftest import LATEST_SCHEMA_VERSION, close_restricted_role_pools, drop_and_recreate_schema, restricted_role_pools
 from tests.auth_db_fixtures import auth_config
+from tests.historical_schema import prepare_historical_roles, run_historical_migrations
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
 pytestmark = [pytest.mark.skipif(not TEST_DB, reason="requires disposable PostGIS"),
@@ -106,7 +107,7 @@ async def _provision_schema_29_roles() -> None:
         patch.setattr(application_roles, "OIDC_ATTEMPT_FUNCTIONS", ())
         patch.setattr(application_roles, "OIDC_METHOD_FUNCTIONS", ())
         patch.setattr(application_roles, "ACCOUNT_LIFECYCLE_FUNCTIONS", ())
-        await prepare_application_roles(TEST_DB)
+        await prepare_historical_roles(TEST_DB)
 
 
 async def _schema_29_upgrade_and_email_change(tmp_path):
@@ -145,7 +146,7 @@ async def _schema_29_upgrade_and_email_change(tmp_path):
                 "WHERE c.oid='public.accounts'::regclass AND r.rolname='odograph_control'"
             )).fetchone() == (True,)
         db_module.MIGRATIONS_DIR = original_migrations_dir
-        await run_migrations(owner)
+        await run_historical_migrations(owner)
         await prepare_application_roles(TEST_DB)
 
         async with owner.connection() as conn:
@@ -313,7 +314,7 @@ async def _schema_29_populated_upgrade(tmp_path):
         async with owner.connection() as conn:
             await conn.execute("GRANT UPDATE ON public.accounts TO odograph_control")
         db_module.MIGRATIONS_DIR = original_migrations_dir
-        await run_migrations(owner)
+        await run_historical_migrations(owner)
         await prepare_application_roles(TEST_DB)
 
         async with owner.connection() as conn:

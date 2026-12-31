@@ -23,6 +23,7 @@ from app.storage_limits import (
 )
 from conftest import (add_test_account, drop_and_recreate_schema, reset_account_db,
                       restore_test_schema, restricted_role_pools)
+from tests.historical_schema import prepare_historical_roles, run_historical_migrations
 
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
@@ -386,7 +387,7 @@ def test_upgrade_from_schema_46_adds_the_editor_without_reprovisioning(monkeypat
                     shutil.copy(source, historical_dir / source.name)
             monkeypatch.setattr(db_module, "MIGRATIONS_DIR", historical_dir)
             await run_migrations(raw)
-            await prepare_application_roles(TEST_DB)
+            await prepare_historical_roles(TEST_DB)
             async with raw.connection() as conn:
                 await conn.execute("INSERT INTO accounts(id,email,password_hash,is_admin) VALUES "
                                    "(1,'admin@example.invalid','unused',true),"
@@ -396,7 +397,7 @@ def test_upgrade_from_schema_46_adds_the_editor_without_reprovisioning(monkeypat
                 assert await (await conn.execute(
                     "SELECT to_regprocedure(%s),to_regprocedure(%s)", (SETTER, READER))).fetchone() == (None, None)
             monkeypatch.setattr(db_module, "MIGRATIONS_DIR", MIGRATIONS_DIR)
-            await run_migrations(raw)
+            await run_historical_migrations(raw)
 
             async def forbidden_reprovision(conn):
                 raise AssertionError("upgrade must validate rather than provision")

@@ -28,12 +28,15 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 import httpx
+from psycopg import AsyncConnection
 from psycopg_pool import AsyncConnectionPool
 
 from app.config import Config
 from app.capacity import CapacityBusy, owned_thread
 from app.account_context import AccountPool, control_connection
-from app.db import MIGRATIONS_DIR, MIGRATION_FILENAME_RE, SchemaTooNewError
+from app.db import (
+    MIGRATIONS_DIR, MIGRATION_FILENAME_RE, SchemaRefusedError, check_ledger, read_ledger,
+)
 from app.application_roles import application_role_pools
 from app.detector.runner import DETECTOR_VERSION
 from app.snap import route_distance_m
@@ -119,6 +122,10 @@ class MigrationReport:
     def status(self) -> str:
         if self.applied is None:
             return "unknown"
+        try:
+            check_ledger(self.applied, self.expected)
+        except SchemaRefusedError as refusal:
+            return refusal.status
         return "up_to_date" if set(self.expected) <= set(self.applied) else "behind"
 
 
@@ -517,21 +524,41 @@ def render_report_text(
     return "\n".join(lines) + "\n"
 
 
+async def _installed_ledger(database_url: str) -> set[int] | None:
+    """None when the database is empty or cannot be read; role setup then
+    fails and names the problem."""
+    try:
+        async with await AsyncConnection.connect(
+            database_url, connect_timeout=int(CONNECTIVITY_TIMEOUT_S)
+        ) as conn:
+            return await read_ledger(conn)
+    except Exception:
+        return None
+
+
 async def _main() -> None:
     cfg = Config.from_env()
     finding = None
+    # Before role setup, which refuses an unsupported database without saying
+    # what it holds.
+    installed = await _installed_ledger(cfg.database_url)
     try:
+        if installed is not None:
+            check_ledger(installed)
         async with application_role_pools(cfg.database_url) as pools:
             report = await build_report(cfg, pools.runtime, state=None, control_pool=pools.control)
     except Exception as exc:
         # This message names only schema versions, never connection details.
-        if isinstance(exc, SchemaTooNewError):
+        if isinstance(exc, SchemaRefusedError):
             finding = str(exc)
         report = DiagnosticsReport(
             app_version=cfg.app_version, git_revision=cfg.app_git_revision,
             detector_version=DETECTOR_VERSION,
             database=PoolReport(ok=False, error_type=type(exc).__name__),
-            migrations=MigrationReport(applied=None, expected=_expected_migration_versions()),
+            migrations=MigrationReport(
+                applied=None if installed is None else sorted(installed),
+                expected=_expected_migration_versions(),
+            ),
             workers=worker_reports_from_config(cfg), config_presence=config_presence(cfg),
         )
     connectivity = await run_connectivity_checks(cfg, serving=False)

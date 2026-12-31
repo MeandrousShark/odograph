@@ -46,7 +46,7 @@ from app.account_context import AccountPool, AccountPrincipal, control_connectio
 from app.account_work import external_account_work
 from app.application_roles import application_role_pools
 from app.config import Config
-from app.db import SchemaTooNewError
+from app.db import SchemaRefusedError
 from app.snap import SNAP_MAX_COVERAGE
 from app.storage import is_storage_capacity_error
 
@@ -249,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
             ok = asyncio.run(_clear_declined(cfg, args.account, args.device, args.dry_run))
         else:
             ok = asyncio.run(_resnap(cfg, args.account, args.device))
-    except (ValueError, SchemaTooNewError) as exc:
+    except (ValueError, SchemaRefusedError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except Exception as exc:

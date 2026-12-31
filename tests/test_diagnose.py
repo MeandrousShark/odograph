@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from app import diagnose
 from app.auth import require_csrf
 from app.config import Config
 from app.diagnose import (
@@ -141,14 +142,30 @@ def test_build_report_marks_migrations_up_to_date_when_every_expected_version_is
     assert report.migrations.applied == expected
 
 
-def test_build_report_flags_migrations_behind_when_the_latest_file_is_unapplied():
-    expected = _expected_migration_versions()
-    rows = [(v,) for v in expected[:-1]]
+def test_build_report_flags_migrations_behind_when_the_latest_file_is_unapplied(monkeypatch):
+    shipped = _expected_migration_versions()
+    monkeypatch.setattr(diagnose, "_expected_migration_versions", lambda: [*shipped, shipped[-1] + 1])
+    rows = [(v,) for v in shipped]
     pool = _Pool(connection=_Connection(rows=rows))
 
     report = asyncio.run(build_report(_config(), pool, state=None))
 
     assert report.migrations.status == "behind"
+
+
+@pytest.mark.parametrize("applied,status", [
+    ([], "unversioned"),
+    ([*range(1, 53), 10_000], "unknown_migration"),
+    ([*range(1, 52)], "too_old"),
+    ([*range(1, 30), *range(31, 53)], "damaged"),
+])
+def test_build_report_names_each_refused_ledger(applied, status):
+    pool = _Pool(connection=_Connection(rows=[(v,) for v in applied]))
+
+    report = asyncio.run(build_report(_config(), pool, state=None))
+
+    assert report.migrations.status == status
+    assert f"migrations: {status}\n" in render_report_text(report)
 
 
 def test_build_report_reports_database_down_as_unknown_not_zero_migrations():

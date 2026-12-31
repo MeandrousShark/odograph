@@ -2079,7 +2079,6 @@ def _drill_workflow_refs(tmp_path: Path, base_db: str, candidate_db: str):
 
 def _run_drill_workflow_step(
     repo: Path, base: str, revision: str, tmp_path: Path, candidate_image="", identities=None,
-    mode="standard",
 ):
     script = _write_executable(tmp_path / "drill-step.sh", "#!/usr/bin/env bash\n" + _drill_workflow_run_script())
     args_file = tmp_path / "drill-args"
@@ -2089,7 +2088,7 @@ def _run_drill_workflow_step(
     }
     result = subprocess.run(
         ["bash", str(script)], cwd=repo, capture_output=True, text=True, timeout=30,
-        env={**os.environ, **identity_env, "BASE": base, "MODE": mode, "REVISION": revision,
+        env={**os.environ, **identity_env, "BASE": base, "REVISION": revision,
              "CANDIDATE_IMAGE": candidate_image, "ARGS_FILE": str(args_file),
              "PROBE_LOG": str(tmp_path / "probe-log"),
              # The workflow's setup-python provides `python` with PyYAML; here
@@ -2154,25 +2153,6 @@ def test_drill_workflow_fails_closed_when_a_ref_has_no_db_image(tmp_path, side, 
     assert result.returncode != 0
     assert "could not read the db image" in result.stderr
     assert not args_file.exists()
-
-
-@pytest.mark.parametrize("candidate_image", ["", "registry.example.test/odograph@sha256:" + "a" * 64])
-def test_drill_workflow_image_only_entry_skips_db_mode_selection(tmp_path, candidate_image):
-    # A candidate without a readable db image proves no db probe runs.
-    repo, base, revision = _drill_workflow_refs(tmp_path, "db:one", "!no-image")
-    result, args_file = _run_drill_workflow_step(
-        repo, base, revision, tmp_path, candidate_image, mode="image-only"
-    )
-    assert result.returncode == 0, result.stderr
-    args, compose_cmd = args_file.read_text().splitlines()
-    assert compose_cmd == "compose_cmd=docker compose"
-    expected = f"--base {base} --candidate {revision}"
-    if candidate_image:
-        expected += f" --candidate-image {candidate_image}"
-    assert args == expected + " --image-only"
-    assert not (tmp_path / "probe-log").exists()
-    evidence = tmp_path / "workflow-repo" / "evidence"
-    assert [path.name for path in evidence.iterdir()] == [f"upgrade-drill-{base}-image-only.txt"]
 
 
 @pytest.mark.parametrize("issuance_fails", [False, True])

@@ -8,6 +8,7 @@ import pytest
 from app.account_context import account_id
 from app.db import make_pool
 from conftest import add_test_account, reset_account_db, seed_tracking_device
+from tests.historical_schema import run_historical_migrations
 
 TEST_DB = os.environ.get('TEST_DATABASE_URL')
 pytestmark = pytest.mark.skipif(not TEST_DB, reason='requires disposable TEST_DATABASE_URL')
@@ -228,7 +229,7 @@ def test_forward_backfill_keeps_legacy_copied_labels_without_truncation(monkeypa
                 await conn.execute("INSERT INTO raw_messages(account_id,payload) VALUES(41,'{\"é\":1}')")
                 raw_charge=(await (await conn.execute("SELECT 128+octet_length(convert_to(payload::text,'UTF8')) FROM raw_messages")).fetchone())[0]
             monkeypatch.setattr(db_module,'MIGRATIONS_DIR',MIGRATIONS_DIR)
-            await run_migrations(raw)
+            await run_historical_migrations(raw)
             async with raw.connection() as conn:
                 expected_actual=128+(128+3)+128+2*(256+25+1)+2+raw_charge+(128+10)
                 usage=await (await conn.execute('SELECT actual_bytes,reserved_bytes,raw_bytes,enhancement_bytes FROM account_usage')).fetchone()

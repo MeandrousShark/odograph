@@ -17,6 +17,7 @@ from app.invitations import issue_invitation, redeem_invitation
 from app.portable import importer
 from app.portable.normalize import normalize_bundle
 from conftest import drop_and_recreate_schema, provisioned_role_pools
+from tests.historical_schema import prepare_historical_roles, run_historical_migrations
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
 pytestmark = [pytest.mark.skipif(not TEST_DB, reason="requires disposable PostGIS"),
@@ -51,7 +52,7 @@ async def _schema_51(pool, tmp_path, monkeypatch) -> int:
     monkeypatch.setattr(db_module, "MIGRATIONS_DIR", through_051)
     await run_migrations(pool)
     monkeypatch.setattr(db_module, "MIGRATIONS_DIR", MIGRATIONS_DIR)
-    await prepare_application_roles(TEST_DB)
+    await prepare_historical_roles(TEST_DB)
     async with pool.connection() as conn:
         admin = await create_admin(conn, "admin@example.invalid", "unused-test-hash")
         # More accounts than the default storage budget funds.
@@ -110,7 +111,7 @@ def test_052_corrects_only_flat_2026_rates(tmp_path, monkeypatch):
         await other.open(wait=True)
         try:
             # Two candidates starting together apply it once.
-            await asyncio.gather(run_migrations(pool), run_migrations(other))
+            await asyncio.gather(run_historical_migrations(pool), run_historical_migrations(other))
         finally:
             await other.close()
         assert await _rows(pool, "SELECT count(*) FROM correction_runs") == [(1,)]
@@ -144,7 +145,7 @@ def test_052_corrects_only_flat_2026_rates(tmp_path, monkeypatch):
 
 def test_a_flat_rate_saved_after_052_survives_later_startups(tmp_path, monkeypatch):
     async def check(pool, admin):
-        await run_migrations(pool)
+        await run_historical_migrations(pool)
         async with pool.connection() as conn:
             await conn.execute(
                 "UPDATE mileage_rates SET rate_h2_per_mi=NULL,h2_start_month=NULL "
@@ -157,7 +158,7 @@ def test_a_flat_rate_saved_after_052_survives_later_startups(tmp_path, monkeypat
 
 def test_an_account_invited_after_the_upgrade_gets_the_corrected_rate(tmp_path, monkeypatch):
     async def check(pool, admin):
-        await run_migrations(pool)
+        await run_historical_migrations(pool)
         await prepare_application_roles(TEST_DB)
         async with provisioned_role_pools(pool) as pools, pools.control.connection() as conn:
             actor = {"id": admin, "auth_version": 1, "is_admin": True, "is_enabled": True}
@@ -184,7 +185,7 @@ def test_an_upgraded_account_imports_an_older_flat_rate_as_written(tmp_path, mon
     assert issues == []
 
     async def check(pool, admin):
-        await run_migrations(pool)
+        await run_historical_migrations(pool)
         assert (await _rates(pool))[admin, 2026][:3] == SPLIT
         await prepare_application_roles(TEST_DB)
         async with provisioned_role_pools(pool) as pools:

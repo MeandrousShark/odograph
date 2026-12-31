@@ -6,8 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from app.db import make_pool, run_migrations
+from app.db import make_pool
 from conftest import bootstrap_test_account, reset_db
+from tests.historical_schema import run_historical_migrations
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(
@@ -47,7 +48,7 @@ async def _scenario() -> None:
                     row,
                 )
 
-        await run_migrations(pool)
+        await run_historical_migrations(pool)
 
         async with pool.connection() as conn:
             versions = await conn.execute(

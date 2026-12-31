@@ -2,8 +2,8 @@
 
 A stand-in for Compose passes every database command to a task-owned
 container, so the real script, pg_restore and server decide what a failed
-load leaves behind. The app image's role commands run from this checkout; its
-other answers are canned.
+load leaves behind. The app image's role commands and schema policy run from
+this checkout; an older image's answers are canned.
 """
 from __future__ import annotations
 
@@ -43,6 +43,10 @@ case "$1" in
     ps) printf 'project-db-1|running|db|db\n' ;;
     run)
         case "$*" in
+            *odograph-schema-policy*)
+                if [ -n "${OLDER_IMAGE:-}" ]; then echo "odograph-schema-policy none end"; exit 0; fi
+                cd "$APP_ROOT" && exec "$APP_PYTHON" -c "${!#}"
+                ;;
             *odograph-newest-migration*) echo "odograph-newest-migration $IMAGE_VERSION" ;;
             *"python -m app.application_roles "*) cd "$APP_ROOT" && exec "$APP_PYTHON" -c "$APP_ROLES" "${!#}" ;;
             *) exit 1 ;;
@@ -262,10 +266,39 @@ def test_cut_off_archive_restores_nothing_and_can_be_retried(tmp_path, database,
 
 
 def test_newer_archive_is_refused_before_anything_changes(tmp_path, database, dump):
-    result = _restore(tmp_path, database, dump, IMAGE_VERSION="51")
+    result = _restore(tmp_path, database, dump, IMAGE_VERSION="51", OLDER_IMAGE="1")
 
     assert result.returncode != 0
     assert "schema version 52" in result.stderr
+    assert database.relations() == "0"
+
+
+@pytest.mark.parametrize(
+    ("ledger", "message"),
+    [
+        ("SELECT generate_series(1, 52) UNION SELECT 999999", "only knows versions up to"),
+        ("SELECT generate_series(1, 51)", "the oldest the installed release can upgrade is 52"),
+        ("SELECT generate_series(1, 52) EXCEPT SELECT 30", "damaged: migration 30 is missing"),
+        ("SELECT 1 WHERE false", "no record of applied migrations"),
+        (None, "no record of applied migrations"),
+    ],
+    ids=["unknown", "too-old", "damaged", "empty-ledger", "no-ledger"],
+)
+def test_unsupported_archive_is_refused_before_anything_changes(tmp_path, database, ledger, message):
+    database.sql("CREATE TABLE points (id int)")
+    if ledger is not None:
+        database.sql(
+            "CREATE TABLE schema_migrations (version int PRIMARY KEY, applied_at timestamptz DEFAULT now());"
+            f"INSERT INTO schema_migrations (version) {ledger}"
+        )
+    archive = _podman("exec", database.container, "pg_dump", "-U", "mileage", "-d", "mileage", "-Fc")
+    database.recreate()
+
+    result = _restore(tmp_path, database, archive)
+
+    assert result.returncode == 1
+    assert message in result.stderr
+    assert "Nothing was changed" in result.stderr
     assert database.relations() == "0"
 
 
@@ -464,7 +497,7 @@ def _versions(database: _Database) -> dict[int, int]:
 
 @pytest.mark.parametrize(
     "overrides",
-    [{}, {"VERSION_SPREAD": "1"}, {"OLDER_SCRIPT": "1"}],
+    [{}, {"VERSION_SPREAD": "1", "OLDER_IMAGE": "1"}, {"OLDER_SCRIPT": "1"}],
     ids=["this-release", "older-image", "older-script"],
 )
 def test_each_restore_ends_every_earlier_session_and_api_grant(tmp_path, server, accounts_dump, overrides):
@@ -495,7 +528,8 @@ def test_each_restore_ends_every_earlier_session_and_api_grant(tmp_path, server,
 
 
 def _plain_accounts_dump(server: _Database, version: str) -> bytes:
-    """An archive with accounts but no service schema, as v0.8 to v0.11 made."""
+    """An archive with accounts but no service schema, as v0.8 to v0.11 made.
+    Only a 1.x image still restores one."""
     server.recreate()
     server.sql(
         "CREATE TABLE schema_migrations (version int PRIMARY KEY, applied_at timestamptz DEFAULT now());"
@@ -513,7 +547,7 @@ def test_an_archive_from_before_the_service_schema_has_its_versions_advanced(tmp
     seen = []
     for _ in range(2):
         server.recreate()
-        result = _restore(tmp_path, server, archive)
+        result = _restore(tmp_path, server, archive, OLDER_IMAGE="1")
         assert result.returncode == 0, result.stderr
         seen.append(_versions(server))
 
@@ -532,7 +566,7 @@ def test_an_archive_whose_accounts_have_no_version_column_is_restored(tmp_path, 
     archive = _podman("exec", server.container, "pg_dump", "-U", "mileage", "-d", "mileage", "-Fc")
     server.recreate()
 
-    result = _restore(tmp_path, server, archive)
+    result = _restore(tmp_path, server, archive, OLDER_IMAGE="1")
 
     assert result.returncode == 0, result.stderr
     assert "Restore complete" in result.stdout
@@ -543,7 +577,7 @@ def test_an_archive_whose_accounts_have_no_version_column_is_restored(tmp_path, 
 def test_a_version_past_the_column_range_stops_the_restore(tmp_path, server):
     archive = _plain_accounts_dump(server, str(2**63 - MINIMUM_STEP))
 
-    result = _restore(tmp_path, server, archive)
+    result = _restore(tmp_path, server, archive, OLDER_IMAGE="1")
 
     assert result.returncode == 1
     assert "bigint out of range" in result.stderr
