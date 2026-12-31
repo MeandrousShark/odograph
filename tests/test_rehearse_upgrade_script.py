@@ -119,7 +119,7 @@ case "${1-}" in
                 echo "compose frontend noise"
                 for table in $FAKE_TABLES; do echo "REHEARSAL table $table"; done
                 lines_of "${FAKE_DROPS:-}" | while IFS= read -r drop; do echo "REHEARSAL drop $drop"; done
-                echo "REHEARSAL latest ${FAKE_LATEST:-45}"
+                echo "${FAKE_KNOWN-REHEARSAL known $(seq -s ' ' 45) end}"
                 exit 0
                 ;;
         esac
@@ -137,8 +137,9 @@ case "${1-}" in
                 exit "${FAKE_VERIFY_ROLE_EXIT:-0}"
                 ;;
             *"to_regclass('public.schema_migrations')"*) echo t; exit 0 ;;
-            *"max(version)"*)
-                if after_state; then echo "${FAKE_SCHEMA_AFTER:-45}"; else echo "${FAKE_SCHEMA_BEFORE:-25}"; fi
+            *"SELECT version FROM schema_migrations"*)
+                if after_state; then ledger="${FAKE_LEDGER_AFTER-$(seq -s ' ' 45)}"; else ledger="${FAKE_LEDGER_BEFORE-$(seq -s ' ' 25)}"; fi
+                printf '%s\n' "$ledger" | tr ' ' '\n'
                 exit 0
                 ;;
             *query_to_xml*)
@@ -760,7 +761,7 @@ def test_unknown_relations_are_reported_and_startup_is_still_attempted(tmp_path)
     assert "after startup, unknown: operator_notes\n" in summary
     assert any(line.endswith(" up -d --no-build app") for line in run.compose_lines)
     assert "startup: failed (app exited with code 3)\n" in summary
-    assert (run.state / "contract-arg").read_text().strip() == "25"
+    assert (run.state / "contract-arg").read_text().split() == [str(v) for v in range(1, 26)]
 
 
 def test_relation_comparison_matches_the_startup_contract_check():
@@ -781,6 +782,7 @@ def test_successful_rehearsal_reports_counts_timings_and_identities(tmp_path):
     assert "schema before: 25\n" in summary
     assert "schema after: 45\n" in summary
     assert "candidate latest migration: 45\n" in summary
+    assert "pending migrations: " + ", ".join(f"{v:03d}" for v in range(26, 46)) + "\n" in summary
     assert "startup: healthy\n" in summary
     assert "role contract verify: pass\n" in summary
     assert "candidate app image: source build of the candidate commit\n" in summary
@@ -834,6 +836,39 @@ def test_migration_timings_are_parsed_from_timestamped_logs(tmp_path, logs, expe
     section = run.summary.split("migrations (seconds, from container log timestamps):\n", 1)[1]
     section = section.split("\n\n", 1)[0].splitlines()
     assert section == ([f"  {line}" for line in expected] or ["  none recorded"])
+
+
+_THROUGH_52 = " ".join(map(str, range(1, 53)))
+
+
+@pytest.mark.parametrize(("after", "finding"), [
+    (f"{_THROUGH_52} 53 100", None),
+    (f"{_THROUGH_52} 54 100", "missing 053, unknown 054"),
+    (f"{_THROUGH_52} 100", "missing 053, unknown none"),
+])
+def test_ledgers_are_compared_as_sets_across_a_numbering_gap(tmp_path, after, finding):
+    run = _run(
+        tmp_path, FAKE_KNOWN=f"REHEARSAL known {_THROUGH_52} 53 100 end",
+        FAKE_LEDGER_BEFORE=f"{_THROUGH_52} 100", FAKE_LEDGER_AFTER=after,
+    )
+
+    assert "schema before: 100\n" in run.summary
+    # Below the restored maximum, and still pending.
+    assert "pending migrations: 053\n" in run.summary
+    assert (run.result.returncode == 0) is (finding is None), run.result.stderr
+    if finding:
+        assert f"FAIL: migrations after startup are not the candidate's: {finding}\n" in run.summary
+
+
+@pytest.mark.parametrize(("fake", "message"), [
+    ({"FAKE_KNOWN": "REHEARSAL known 1 2"}, "could not read the candidate contract table list"),
+    ({"FAKE_LEDGER_BEFORE": "1 2 x"}, "could not read the restored migrations"),
+])
+def test_an_unreadable_migration_set_stops_the_rehearsal(tmp_path, fake, message):
+    run = _run(tmp_path, **fake)
+
+    assert run.result.returncode != 0
+    assert message in run.result.stderr
 
 
 def test_role_contract_failure_is_a_failed_rehearsal(tmp_path):

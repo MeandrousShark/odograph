@@ -411,6 +411,7 @@ FINISHED=0
 FINDINGS=()
 SCHEMA_BEFORE="unknown"
 SCHEMA_AFTER="unknown"
+PENDING_MIGRATIONS="unknown"
 LATEST_MIGRATION="unknown"
 STARTUP_RESULT="not attempted"
 STARTUP_SECONDS="unknown"
@@ -489,6 +490,7 @@ write_summary() {
         echo "schema before: $SCHEMA_BEFORE"
         echo "schema after: $SCHEMA_AFTER"
         echo "candidate latest migration: $LATEST_MIGRATION"
+        echo "pending migrations: $PENDING_MIGRATIONS"
         echo "startup: $STARTUP_RESULT"
         if [ "$STARTUP_SECONDS" = unknown ]; then
             echo "start to healthy or failure: unknown"
@@ -664,17 +666,40 @@ db_query() {
 # tables that no extension owns. Sequences are not part of that comparison.
 RELATION_FILTER="n.nspname='public' AND c.relkind IN ('r','p','v','m','f') AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid=c.oid AND d.deptype='e')"
 
-capture_schema_version() {
-    local present version
+# Prints every applied migration in ascending order on one line, or an empty
+# line for a database without any.
+capture_ledger() {
+    local present versions
     present="$(db_query "SELECT to_regclass('public.schema_migrations') IS NOT NULL")" || return 1
     case "$present" in
-        f) printf '0\n'; return 0 ;;
+        f) printf '\n'; return 0 ;;
         t) ;;
         *) return 1 ;;
     esac
-    version="$(db_query "SELECT COALESCE(max(version), 0) FROM schema_migrations")" || return 1
-    [[ "$version" =~ ^[0-9]+$ ]] || return 1
-    printf '%s\n' "$version"
+    versions="$(db_query "SELECT version FROM schema_migrations ORDER BY version")" || return 1
+    [ -n "$versions" ] || { printf '\n'; return 0; }
+    awk '
+        !/^[0-9]+$/ || (NR > 1 && $0 + 0 <= last) { bad = 1 }
+        { last = $0 + 0; set = set (NR > 1 ? " " : "") last }
+        END { if (bad) exit 1; print set }
+    ' <<< "$versions"
+}
+
+# The newest migration in a ledger, 0 for an empty one.
+newest_in() {
+    local newest="${1##* }"
+    printf '%s\n' "${newest:-0}"
+}
+
+# Prints the migrations in the first ledger that the second lacks.
+ledger_difference() {
+    awk -v from="$1" -v without="$2" 'BEGIN {
+        count = split(without, words, " ")
+        for (i = 1; i <= count; i++) skip[words[i]] = 1
+        count = split(from, words, " ")
+        for (i = 1; i <= count; i++) if (!(words[i] in skip)) { printf "%s%03d", sep, words[i]; sep = ", " }
+        if (sep) printf "\n"
+    }'
 }
 
 capture_relations() {
@@ -987,34 +1012,40 @@ read_candidate_contract() {
     output="$(compose_cand run --rm --no-deps -T app python -c '
 import re, sys
 from app.application_roles import TABLES
-from app.db import MIGRATIONS_DIR
-restored = int(sys.argv[1])
+from app import db
+restored = {int(version) for version in sys.argv[1].split()}
 drop = re.compile(r"DROP\s+(?:TABLE|VIEW|MATERIALIZED\s+VIEW)\s+(?:IF\s+EXISTS\s+)?(?:public\.)?\"?([A-Za-z_][A-Za-z0-9_]*)", re.I)
 for table in TABLES:
     print("REHEARSAL table", table)
-latest = 0
-for path in sorted(MIGRATIONS_DIR.glob("*.sql")):
-    version = int(path.name.split("_", 1)[0])
-    latest = max(latest, version)
-    if version > restored:
-        for match in drop.finditer(path.read_text()):
-            print("REHEARSAL drop", "%03d" % version, match.group(1))
-print("REHEARSAL latest", latest)
-' "$SCHEMA_BEFORE")" || return 1
+files = {int(path.name.split("_", 1)[0]): path for path in db.MIGRATIONS_DIR.glob("*.sql")}
+# A 1.x image has no known_migrations and knows the files it ships.
+known = db.known_migrations() if hasattr(db, "known_migrations") else files
+for version in sorted(set(known) - restored):
+    for match in drop.finditer(files[version].read_text()):
+        print("REHEARSAL drop", "%03d" % version, match.group(1))
+print("REHEARSAL known", *sorted(known), "end")
+' "$LEDGER_BEFORE")" || return 1
     # A Compose frontend may add lines of its own; only marked lines count,
     # and every marked line must be well formed.
     output="$(printf '%s\n' "$output" | awk '$1 == "REHEARSAL" { sub(/^REHEARSAL /, ""); print }')"
     printf '%s\n' "$output" | awk '
         $1 == "table" && NF == 2 && $2 ~ /^[a-z_][a-z0-9_]*$/ { next }
         $1 == "drop" && NF == 3 && $2 ~ /^[0-9]+$/ { next }
-        $1 == "latest" && NF == 2 && $2 ~ /^[0-9]+$/ { latest++; next }
+        $1 == "known" && NF > 2 && $NF == "end" {
+            known++
+            for (i = 2; i < NF; i++) if ($i !~ /^[0-9]+$/ || (i > 2 && $i + 0 <= $(i - 1) + 0)) bad = 1
+            next
+        }
         { bad = 1 }
-        END { exit (bad || latest != 1) }
+        END { exit (bad || known != 1) }
     ' || return 1
     printf '%s\n' "$output" | awk '$1 == "table" { print $2 }' > "$STATE_DIR/contract-tables.txt"
     printf '%s\n' "$output" | awk '$1 == "drop" { print $3 "\t" $2 }' > "$STATE_DIR/pending-drops.tsv"
-    LATEST_MIGRATION="$(printf '%s\n' "$output" | awk '$1 == "latest" { print $2 }')"
-    [ -s "$STATE_DIR/contract-tables.txt" ] && [ -n "$LATEST_MIGRATION" ]
+    KNOWN_MIGRATIONS="$(printf '%s\n' "$output" | sed -n 's/^known \(.*\) end$/\1/p')"
+    [ -s "$STATE_DIR/contract-tables.txt" ] && [ -n "$KNOWN_MIGRATIONS" ] || return 1
+    LATEST_MIGRATION="$(newest_in "$KNOWN_MIGRATIONS")"
+    PENDING_MIGRATIONS="$(ledger_difference "$KNOWN_MIGRATIONS" "$LEDGER_BEFORE")"
+    PENDING_MIGRATIONS="${PENDING_MIGRATIONS:-none}"
 }
 
 # Prints relations from FILE that are not contract tables, comma-separated.
@@ -1029,7 +1060,8 @@ join_lines() {
 
 step_before() {
     local outside name version
-    SCHEMA_BEFORE="$(capture_schema_version)" || step_fail "step 5: could not read the restored schema version"
+    LEDGER_BEFORE="$(capture_ledger)" || step_fail "step 5: could not read the restored migrations"
+    SCHEMA_BEFORE="$(newest_in "$LEDGER_BEFORE")"
     capture_relations "$STATE_DIR/relations-before.txt" \
         || step_fail "step 5: could not list restored public relations"
     capture_counts "$STATE_DIR/counts-before.tsv" \
@@ -1187,8 +1219,9 @@ step_startup() {
 }
 
 step_after() {
-    local outside
-    SCHEMA_AFTER="$(capture_schema_version)" || step_fail "step 7: could not read the schema version after startup"
+    local outside ledger missing extra
+    ledger="$(capture_ledger)" || step_fail "step 7: could not read the applied migrations after startup"
+    SCHEMA_AFTER="$(newest_in "$ledger")"
     capture_relations "$STATE_DIR/relations-after.txt" \
         || step_fail "step 7: could not list public relations after startup"
     capture_counts "$STATE_DIR/counts-after.tsv" \
@@ -1199,8 +1232,10 @@ step_after() {
         if [ -n "$outside" ]; then
             add_finding "FAIL: public relations outside the candidate contract after startup: $outside"
         fi
-        if [ "$SCHEMA_AFTER" != "$LATEST_MIGRATION" ]; then
-            add_finding "FAIL: schema after startup ($SCHEMA_AFTER) is not the candidate latest migration ($LATEST_MIGRATION)"
+        missing="$(ledger_difference "$KNOWN_MIGRATIONS" "$ledger")"
+        extra="$(ledger_difference "$ledger" "$KNOWN_MIGRATIONS")"
+        if [ -n "$missing$extra" ]; then
+            add_finding "FAIL: migrations after startup are not the candidate's: missing ${missing:-none}, unknown ${extra:-none}"
         fi
     fi
     awk -F '\t' 'FILENAME == ARGV[1] { before[$1] = $2; next } ($1 in before) && $2 + 0 < before[$1] + 0 { print $1 }' \

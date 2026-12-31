@@ -32,6 +32,7 @@ _SCHEMA_REPLAY_MODULE_STEMS = {
     "test_m2_full_app_acceptance_db",  # first-install role provisioning at startup
     "test_migration_027_db",
     "test_migration_052_db",
+    "test_migration_orders_db",  # schema 52, then later migrations in two orders
     "test_migrations_concurrency_db",
     "test_ownership_db",  # legacy schema 25 upgrades
     "test_role_setup_db",  # account context scenarios drop the roles

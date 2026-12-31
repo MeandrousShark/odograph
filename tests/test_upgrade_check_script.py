@@ -54,6 +54,8 @@ def _install_repo(
     schema: int = 26,
     example_signup: str = "1",
     candidate_detector_version: int = 2,
+    base_migrations: tuple[int, ...] = (),
+    candidate_migrations: tuple[int, ...] = (),
 ) -> tuple[Path, str, str]:
     repo = tmp_path / "repo"
     scripts_dir = repo / "scripts"
@@ -111,6 +113,8 @@ def _install_repo(
     if owned_schema:
         for version in range(2, schema + 1):
             (migrations_dir / f"{version:03d}_fixture.sql").write_text("SELECT 1;\n")
+        for version in base_migrations:
+            (migrations_dir / f"{version:03d}_fixture.sql").write_text("SELECT 1;\n")
         (scripts_dir / "dev_seed.py").write_text(
             "import os, pathlib\n"
             "assert pathlib.Path(os.environ['FAKE_SIGNUP_EMAIL']).read_text() == 'development@localhost.invalid'\n"
@@ -123,6 +127,8 @@ def _install_repo(
     _git(repo, "commit", "-qm", "base")
     base_ref = _git(repo, "rev-parse", "HEAD")
 
+    for version in candidate_migrations:
+        (migrations_dir / f"{version:03d}_fixture.sql").write_text("SELECT 1;\n")
     (repo / "compose.yaml").write_text(_compose_yaml(candidate_db_image, "candidate"))
     runner.write_text(f"DETECTOR_VERSION = {candidate_detector_version}  # fixture\n")
     _write_executable(
@@ -371,14 +377,28 @@ case "${1-}" in
                 ;;
             *"count(*) FROM local_admin WHERE id = 1"*) printf '%s\n' 1; exit 0 ;;
             *"count(*) FROM ingest_credentials"*) printf '%s\n' 1; exit 0 ;;
-            *"find migrations"*) printf '%s\n' "${FAKE_SCHEMA_VERSION:-1}"; exit 0 ;;
+            *known_migrations*)
+                printf '%s\n' "${FAKE_IMAGE_MIGRATIONS-odograph-known-migrations $(seq -s ' ' "${FAKE_SCHEMA_VERSION:-1}") end}"
+                exit 0
+                ;;
             *"sh -c"*) printf '%s\n' 1; exit 0 ;;
             *"count(*) FROM trips"*) printf '%s\n' 1; exit 0 ;;
             *"count(*) FROM points"*)
                 if [ -f "$FAKE_INGEST_MARKER" ]; then cat "$FAKE_INGEST_MARKER"; else printf '%s\n' 0; fi
                 exit 0
                 ;;
-            *schema_migrations*) printf '%s\n' "${FAKE_SCHEMA_VERSION:-1}"; exit 0 ;;
+            *schema_migrations*)
+                ledger="$(seq -s ' ' "${FAKE_SCHEMA_VERSION:-1}")"
+                case "$PWD" in
+                    */cand/*) ledger="${FAKE_CANDIDATE_LEDGER-$ledger}" ;;
+                    *) ledger="${FAKE_BASE_LEDGER-$ledger}" ;;
+                esac
+                case "$original" in
+                    *"max(version)"*) printf '%s\n' "${ledger##* }" ;;
+                    *) printf '%s\n' "$ledger" | tr ' ' '\n' ;;
+                esac
+                exit 0
+                ;;
             *postgis_full_version*)
                 case "$PWD" in
                     */cand/*) printf '%s\n' "${FAKE_CANDIDATE_DB_VERSIONS:-PostgreSQL 16.15|POSTGIS=3.6.4}" ;;
@@ -1152,10 +1172,12 @@ def test_defaulted_addition_floor_is_shared_by_every_drill_base():
         )
         if listing.returncode != 0:
             pytest.skip(f"release tag {base} is not available in this checkout")
-        schemas[base] = sum(name.endswith(".sql") for name in listing.stdout.splitlines())
+        schemas[base] = {int(Path(name).name.split("_", 1)[0])
+                         for name in listing.stdout.splitlines() if name.endswith(".sql")}
 
-    # A base older than the floor could miss columns added in between.
-    assert all(schema >= floor for schema in schemas.values()), (floor, schemas)
+    # A base without every migration up to the floor could miss columns.
+    missing = {base: set(range(1, floor + 1)) - schema for base, schema in schemas.items()}
+    assert not any(missing.values()), (floor, missing)
 
 
 def test_current_defaulted_additions_are_the_trip_geocode_and_snap_columns():
@@ -1985,6 +2007,56 @@ def test_drill_fails_when_a_restore_leaves_an_api_credential_usable(tmp_path, fa
     assert f"[FAIL] {message}" in result.stderr
 
 
+_BASE_WITH_GAP = " ".join(map(str, [*range(1, 53), 54]))
+
+
+def _run_with_numbering_gap(tmp_path, *, published: bool = False, **ledgers: str):
+    repo, base_ref, candidate_ref = _install_repo(
+        tmp_path, modern_auth=True, owned_schema=True, schema=52,
+        base_migrations=(54,), candidate_migrations=(100,))
+    args = ["--base", base_ref, "--candidate", candidate_ref]
+    if published:
+        args += ["--candidate-image", "registry.example.test/odograph:v9.9.9"]
+    result, _, _, _ = _run(
+        repo, args, tmp_path, fail_up=False, modern_auth=True, owned_schema=True,
+        extra_env={
+            "FAKE_BASE_LEDGER": _BASE_WITH_GAP,
+            "FAKE_CANDIDATE_LEDGER": f"{_BASE_WITH_GAP} 100",
+            "FAKE_IMAGE_MIGRATIONS": f"odograph-known-migrations {_BASE_WITH_GAP} 100 end",
+            **ledgers,
+        },
+    )
+    return result
+
+
+@pytest.mark.parametrize("published", [False, True], ids=["source", "published-image"])
+def test_drill_accepts_migration_numbers_with_a_gap(tmp_path, published):
+    result = _run_with_numbering_gap(tmp_path, published=published)
+
+    assert result.returncode == 0, result.stderr
+    assert "step 7a: candidate healthy, schema_version=100, every known migration applied" in result.stdout
+    assert "all drill steps passed" in result.stdout
+
+
+# Each wrong ledger keeps the expected length and newest number.
+@pytest.mark.parametrize(("ledgers", "published", "message"), [
+    ({"FAKE_CANDIDATE_LEDGER": f"{_BASE_WITH_GAP} 100".replace(" 52 ", " 53 ")}, False,
+     "step 7: the applied migrations"),
+    ({"FAKE_BASE_LEDGER": _BASE_WITH_GAP.replace(" 52 ", " 53 ")}, False,
+     "step 8: the applied migrations"),
+    ({"FAKE_CANDIDATE_LEDGER": ""}, False, "step 7: could not read the applied migrations"),
+    ({"FAKE_IMAGE_MIGRATIONS": f"odograph-known-migrations {_BASE_WITH_GAP} 100"}, True,
+     "step 7: could not read the migrations the candidate knows"),
+    ({"FAKE_IMAGE_MIGRATIONS": "odograph-known-migrations end"}, True,
+     "step 7: could not read the migrations the candidate knows"),
+], ids=["candidate-ledger", "base-ledger", "unreadable-ledger", "cut-off-image-set", "empty-image-set"])
+def test_drill_fails_on_a_ledger_that_is_not_the_expected_set(tmp_path, ledgers, published, message):
+    result = _run_with_numbering_gap(tmp_path, published=published, **ledgers)
+
+    assert result.returncode != 0
+    assert f"[FAIL] {message}" in result.stderr
+
+
 def test_drill_exports_the_project_name_right_after_defining_it():
     source = UPGRADE_SCRIPT.read_text()
     define = 'PROJECT="mtdrill${STAMP}"\n'
@@ -2381,7 +2453,7 @@ def test_step_7a_applies_the_rate_correction_in_both_branches(
         'SCRATCH="$1"; BASE_SCHEMA_VERSION=51; BASE_DETECTOR_VERSION=2; CANDIDATE_DETECTOR_VERSION="$2"\n'
         'DATABASE_IMAGE_MODE=""; IMAGE_ONLY=0; CANDIDATE_IMAGE=""; CAND_DIR=candidate\n'
         "compose_base() { :; }; compose_cand() { :; }; wait_for_healthz() { :; }\n"
-        "schema_version() { echo 52; }; migration_count() { echo 52; }\n"
+        "schema_version() { echo 52; }; candidate_versions() { echo 52; }; assert_ledger_is() { :; }\n"
         "verify_detector_reprocess() { :; }\n"
         'capture_manifest() { cp "$SCRATCH/candidate-rows.txt" "$2"; }\n'
         f"{step_7a}}}\nstep7_upgrade",
@@ -2515,7 +2587,7 @@ def test_detector_version_change_still_fails_on_real_data_changes(tmp_path, chan
     assert result.returncode != 0
     assert _REPROCESS_PASS in result.stdout
     assert (
-        "[FAIL] step 7a: candidate healthy, schema_version=1 matches migration count, "
+        "[FAIL] step 7a: candidate healthy, schema_version=1, every known migration applied, "
         + _REPROCESSED_DATA_DESC
     ) in result.stderr
     assert shown in result.stderr
@@ -2542,7 +2614,7 @@ def test_unchanged_detector_version_compares_reprocess_fields_exactly(
     result, log, _, _ = _run_detector_change(tmp_path, rows, candidate_version=2)
     assert result.returncode != 0
     assert (
-        "[FAIL] step 7a: candidate healthy, schema_version=1 matches migration count, data unchanged\n"
+        "[FAIL] step 7a: candidate healthy, schema_version=1, every known migration applied, data unchanged\n"
     ) in result.stderr
     assert "reprocess" not in result.stdout + result.stderr
     assert "AS detector_reprocessed" not in log.read_text()
@@ -2555,7 +2627,7 @@ def test_unchanged_detector_version_passes_identical_rows_without_a_reprocess_wa
     result, log, _, _ = _run_detector_change(tmp_path, rows, candidate_version=2)
     assert result.returncode == 0, result.stderr
     assert (
-        "[PASS] step 7a: candidate healthy, schema_version=1 matches migration count, data unchanged\n"
+        "[PASS] step 7a: candidate healthy, schema_version=1, every known migration applied, data unchanged\n"
     ) in result.stdout
     assert "DETECTOR_VERSION" not in result.stdout
     assert "AS detector_reprocessed" not in log.read_text()

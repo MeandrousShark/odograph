@@ -573,13 +573,70 @@ schema_version() {
         "SELECT COALESCE(max(version), 0) FROM schema_migrations"
 }
 
-migration_count() {
-    if [ -n "$CANDIDATE_IMAGE" ] && [ "$1" = "$CAND_DIR" ]; then
-        compose_cand exec -T app sh -c \
-            "find migrations -maxdepth 1 -name '*.sql' | wc -l" | tr -d '[:space:]'
+# Reads one migration number per line and prints them as one ascending line.
+# Fails on no numbers, a repeated number, or anything that is not one.
+version_set() {
+    local versions
+    versions="$(sort -n)" || return 1
+    awk '
+        !/^[0-9]+$/ || length($0) > 9 || seen[$0 + 0]++ { bad = 1 }
+        { set = set (NR > 1 ? " " : "") ($0 + 0) }
+        END { if (bad) exit 1; print set }
+    ' <<< "$versions"
+}
+
+ledger_versions() {
+    local versions
+    versions="$(db_query "$1" "SELECT version FROM schema_migrations")" || return 1
+    version_set <<< "$versions"
+}
+
+tree_versions() {
+    local path name versions=""
+    for path in "$1"/migrations/*.sql; do
+        name="${path##*/}"
+        versions="$versions${name%%_*}"$'\n'
+    done
+    version_set <<< "${versions%$'\n'}"
+}
+
+# An image from before known_migrations knows the files it ships. The closing
+# word shows that nothing was cut off.
+image_versions() {
+    local output versions
+    output="$(compose_cand exec -T app python -c 'from app import db
+if hasattr(db, "known_migrations"):
+    known = db.known_migrations()
+else:
+    known = [int(path.name.split("_", 1)[0]) for path in db.MIGRATIONS_DIR.glob("*.sql")]
+print("odograph-known-migrations", *known, "end")')" || return 1
+    versions="$(awk '
+        $1 == "odograph-known-migrations" {
+            answers++
+            if ($NF != "end") bad = 1
+            for (i = 2; i < NF; i++) print $i
+        }
+        END { if (answers != 1 || bad) exit 1 }
+    ' <<< "$output")" || return 1
+    version_set <<< "$versions"
+}
+
+candidate_versions() {
+    if [ -n "$CANDIDATE_IMAGE" ]; then
+        image_versions
     else
-        find "$1/migrations" -maxdepth 1 -name '*.sql' | wc -l | tr -d '[:space:]'
+        tree_versions "$CAND_DIR"
     fi
+}
+
+# Compares the whole ledger, since its newest number and its length can both
+# be right while a migration is missing.
+assert_ledger_is() {
+    local step="$1" dir="$2" expected="$3" release="$4" applied
+    applied="$(ledger_versions "$dir")" \
+        || step_fail "$step: could not read the applied migrations"
+    [ "$applied" = "$expected" ] \
+        || step_fail "$step: the applied migrations ($applied) are not the $release's ($expected)"
 }
 
 count_points() {
@@ -742,7 +799,7 @@ assert_manifests_equal() {
 # schema_version legitimately changes across an upgrade that runs a
 # migration, so step 7 (the only caller that spans an upgrade) can't reuse
 # assert_manifests_equal's whole-file diff; it checks schema_version
-# separately against the candidate's migration count instead. This strips
+# separately against the migrations the candidate knows instead. This strips
 # just that one section before comparing everything else, so every data
 # section still has to match byte-for-byte.
 strip_schema_version_section() {
@@ -1722,7 +1779,7 @@ assert_image_only_install() {
 }
 
 step7_upgrade() {
-    local v mig account_count identity_count
+    local v expected account_count identity_count
     case "$DATABASE_IMAGE_MODE" in
         migration) step7_database_image_migration ;;
         swap) step7_database_image_swap ;;
@@ -1738,9 +1795,10 @@ step7_upgrade() {
     fi
     wait_for_healthz 120 || step_fail "step 7: candidate app did not become healthy"
 
+    expected="$(candidate_versions)" \
+        || step_fail "step 7: could not read the migrations the candidate knows"
+    assert_ledger_is "step 7" "$CAND_DIR" "$expected" candidate
     v="$(schema_version "$CAND_DIR")"
-    mig="$(migration_count "$CAND_DIR")"
-    [ "$v" = "$mig" ] || step_fail "step 7: schema_version ($v) does not equal the candidate's migration count ($mig)"
 
     if [ "$BASE_DETECTOR_VERSION" = "$CANDIDATE_DETECTOR_VERSION" ]; then
         capture_manifest "$CAND_DIR" "$SCRATCH/manifest-after-upgrade.txt"
@@ -1748,7 +1806,7 @@ step7_upgrade() {
             "$SCRATCH/manifest-expected.txt" "$SCRATCH/manifest-upgraded.txt" \
             || step_fail "step 7a: could not derive the expected 2026 rate"
         assert_data_manifests_equal "$SCRATCH/manifest-expected.txt" "$SCRATCH/manifest-upgraded.txt" \
-            "step 7a: candidate healthy, schema_version=$v matches migration count, data unchanged"
+            "step 7a: candidate healthy, schema_version=$v, every known migration applied, data unchanged"
     else
         verify_detector_reprocess "$v"
         capture_manifest "$CAND_DIR" "$SCRATCH/manifest-after-upgrade.txt"
@@ -1756,7 +1814,7 @@ step7_upgrade() {
             "$SCRATCH/manifest-expected.txt" "$SCRATCH/manifest-upgraded.txt" \
             || step_fail "step 7a: could not derive the expected 2026 rate"
         assert_reprocessed_data_manifests_equal "$SCRATCH/manifest-expected.txt" "$SCRATCH/manifest-upgraded.txt" \
-            "step 7a: candidate healthy, schema_version=$v matches migration count, data unchanged apart from the reprocess-owned fields (detected trip detector_version and updated_at, stay ids)"
+            "step 7a: candidate healthy, schema_version=$v, every known migration applied, data unchanged apart from the reprocess-owned fields (detected trip detector_version and updated_at, stay ids)"
     fi
     verify_defaulted_additions "$CAND_DIR" "$v"
     verify_ownership_upgrade "$CAND_DIR" "$v"
@@ -1800,7 +1858,7 @@ step7_upgrade() {
 }
 
 step8_rollback() {
-    local v mig has_accounts oidc_relation local_admin_relation local_admin_count session credentials
+    local expected has_accounts oidc_relation local_admin_relation local_admin_count session credentials
     local base_image candidate_image
     if [ "$DATABASE_IMAGE_MODE" = swap ]; then
         step8_database_image_swap_back
@@ -1850,9 +1908,9 @@ step8_rollback() {
         step_pass "step 8: the second restore ended all earlier API credentials"
     fi
 
-    v="$(schema_version "$BASE_DIR")"
-    mig="$(migration_count "$BASE_DIR")"
-    [ "$v" = "$mig" ] || step_fail "step 8: schema_version ($v) does not equal the base release's migration count ($mig)"
+    expected="$(tree_versions "$BASE_DIR")" \
+        || step_fail "step 8: could not read the base release's migrations"
+    assert_ledger_is "step 8" "$BASE_DIR" "$expected" "base release"
 
     print_detector_watermark "$BASE_DIR" "step 8a"
     capture_manifest "$BASE_DIR" "$SCRATCH/manifest-after-rollback.txt"
