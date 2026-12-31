@@ -147,11 +147,13 @@ def test_captures_cover_every_account_and_reuse_the_report(tmp_path):
 
     # A login that row security would hide rows from cannot make a capture.
     assert hidden.returncode == 2
-    assert "row-level security" in hidden.stderr
+    assert "row-level security" not in hidden.stderr
+    assert "row-level security" in (records / "hidden.trips.error-1").read_text()
     assert not (records / "hidden.trips").exists()
 
     assert figures.returncode == 0, figures.stderr
     years = [json.loads(line) for line in (records / "all.figures").read_text().splitlines()[1:-1]]
+    assert not any("account" in row for row in years)
     assert [(row["account_id"], row["year"], row["timezone"]) for row in years] == [
         (41, 2024, str(TZ)), (41, 2025, str(TZ))]
     book = load_workbook(BytesIO(to_report_xlsx(

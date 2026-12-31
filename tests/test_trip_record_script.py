@@ -26,7 +26,7 @@ _RESHAPE = {"account_id": 1, "account": "someone@example.invalid", "device_id": 
 _SUMMARY = [["Annual Mileage Report"], ["Tax Year", 2026], [], ["Status", "Complete"], ["Business miles", 10.0], [],
             ["Business mileage by month"], ["Month", "Miles"], ["January", 10.0], [],
             ["Year-end readiness"], ["one sentence"], []]
-_YEAR = {"account_id": 1, "account": "someone@example.invalid", "timezone": "UTC", "year": 2026, "summary": _SUMMARY}
+_YEAR = {"account_id": 1, "timezone": "UTC", "year": 2026, "summary": _SUMMARY}
 
 
 def _json(row):
@@ -41,10 +41,11 @@ def _run(*args):
 
 def _source(tmp_path, *lines, ledger=(51, 52), status=0, first=""):
     """A command that answers the ledger query, then the given lines. It runs
-    `first`."""
+    `first`, and its errors quote a trip."""
     command = tmp_path / "source.py"
     command.write_text(
         f"import os, sys\nsql = sys.stdin.read()\nprint('compose frontend noise')\n{first}\n"
+        f"print({_TRIP!r}, file=sys.stderr)\n"
         f"rows = {[f'migration {v}' for v in ledger] + [f'end {len(ledger)}']!r} if 'schema_migrations' in sql else {list(lines)!r}\n"
         f"print('\\n'.join(rows))\nsys.exit({status})\n")
     return [sys.executable, command]
@@ -109,6 +110,13 @@ def test_a_capture_that_may_miss_trips_is_refused(tmp_path, lines, options, code
     assert message in result.stderr
     records = tmp_path / "records"
     assert not (records / "before.trips").exists()
+    # What the command printed as errors can quote a row.
+    _assert_private(result.stdout + result.stderr)
+    errors = records / "before.trips.error-1"
+    if errors.exists():
+        assert str(errors) in result.stderr and str(_TRIP["trip_id"]) in errors.read_text()
+        assert stat.S_IMODE(errors.stat().st_mode) == 0o600
+    assert errors.exists() is (message.startswith(("output", "the command")))
 
 
 def test_compare_prints_counts_and_keeps_the_details_in_the_directory(tmp_path):

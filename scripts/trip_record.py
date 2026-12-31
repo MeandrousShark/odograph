@@ -5,14 +5,35 @@
     scripts/trip_record.py figures --dir DIR --name NAME -- COMMAND...
     scripts/trip_record.py compare --dir DIR BEFORE AFTER
 
-`trips` records every trip, and every deletion, merge and split of one.
-COMMAND runs psql as the database superuser, for example
-`docker compose exec -T db psql -U mileage -d mileage`.
+`trips` records every trip with its linked expenses, and every deletion, merge
+and split of one. COMMAND runs psql as the database superuser:
+
+    docker compose exec -T db psql -U mileage -d mileage
+    podman-compose exec -T db psql -U mileage -d mileage
+    podman exec -i DB_CONTAINER psql -U mileage -d mileage
 
 `figures` records the annual report's Summary sheet for every enabled account
-and every year with a trip. COMMAND runs a program in the app image under test
-with the app's environment, for example `docker compose exec -T app` or
-`docker compose run --rm --no-deps -T app`.
+and every year with a trip. COMMAND runs a program in the app under test:
+
+    docker compose exec -T app
+    podman-compose exec -T app
+    podman exec -i APP_CONTAINER
+
+Use the `podman exec` forms for quadlets. COMMAND prints personal data for this
+script to read. The output of `exec` in a running container is in no log, but
+everything a one-off container prints goes to its log, which the journal keeps
+even with `--rm`. When the app cannot be running, turn that log off. For
+Compose, put this line in no-log.yaml:
+
+    services: {app: {logging: {driver: none}}}
+
+and use one of these, with `-f` for any other Compose file the install has:
+
+    docker compose -f compose.yaml -f no-log.yaml run --rm --no-deps -T app
+    podman-compose -f compose.yaml -f no-log.yaml run --rm --no-deps -T app
+    podman run --rm -i --log-driver none APP_OPTIONS IMAGE
+
+APP_OPTIONS are the network, environment and secrets the app's quadlet sets.
 
 `compare` reads the captures named BEFORE and AFTER, prints the number of
 differences per field and lists each one in DIR.
@@ -25,7 +46,8 @@ the figures.
 
 The files hold personal data. DIR and the files must belong to the user running
 this and be closed to everyone else, links are not followed, and no file is
-ever overwritten or deleted. Trip ids are written nowhere else.
+ever overwritten or deleted. Trip ids are written nowhere else. When COMMAND
+fails, what it printed as errors goes to a file in DIR too.
 
 Exit status: 0 done, or nothing differs; 1 differences found; 2 failed; 3 the
 database is older than any this script reads.
@@ -59,7 +81,7 @@ CAPTURES = {
             "account_id", "account", "device_id", "device", "kind", "range_start", "range_end", "point_id",
             "point_at"},
     },
-    "figures": {YEAR_SECTION: {"account_id", "account", "timezone", "year", "summary"}},
+    "figures": {YEAR_SECTION: {"account_id", "timezone", "year", "summary"}},
 }
 EXPENSE_FIELDS = {"expense_id", "incurred_on", "category", "amount", "treatment", "vehicle_id", "notes"}
 
@@ -201,9 +223,9 @@ async def main():
     async with application_role_pools(cfg.database_url) as pools:
         async with control_connection(pools.control) as conn:
             cur = await conn.execute(
-                "SELECT id, is_enabled, auth_version, email FROM accounts WHERE is_enabled ORDER BY id")
+                "SELECT id, is_enabled, auth_version FROM accounts WHERE is_enabled ORDER BY id")
             accounts = await cur.fetchall()
-        for *binding, email in accounts:
+        for binding in accounts:
             pool = AccountPool(pools.runtime, AccountPrincipal(*binding))
             # The report puts a trip in the year Python's zone rules give, which
             # can differ from the database's.
@@ -214,8 +236,8 @@ async def main():
                 years = {started_at.astimezone(timezone).year for started_at, in await cur.fetchall()}
             for year in sorted(years):
                 rows = await summary(cfg, capacity, pools, pool, year)
-                print("year", json.dumps({"account_id": binding[0], "account": email, "timezone": timezone.key,
-                                          "year": year, "summary": rows}))
+                print("year", json.dumps({"account_id": binding[0], "timezone": timezone.key, "year": year,
+                                          "summary": rows}))
                 count += 1
     print("end", count)
 
@@ -311,16 +333,15 @@ class Records:
         return path
 
 
-def run_command(command: list[str], text: str, kinds: tuple[str, ...]) -> list[tuple[str, str]]:
+def run_command(records: Records, capture: str, command: list[str], text: str,
+                kinds: tuple[str, ...]) -> list[tuple[str, str]]:
     """Give the command `text` on stdin and return its marked lines. Lines a
     Compose frontend adds are skipped. A last line that is missing or has
     another count means that rows were lost."""
     try:
-        result = subprocess.run(command, input=text.encode(), stdout=subprocess.PIPE)
+        result = subprocess.run(command, input=text.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError as exc:
         raise RecordError(f"could not run {command[0]}: {exc.strerror}") from None
-    if result.returncode != 0:
-        raise RecordError(f"the command failed (exit {result.returncode})")
     lines = []
     try:
         for line in result.stdout.decode().split("\n"):
@@ -330,8 +351,16 @@ def run_command(command: list[str], text: str, kinds: tuple[str, ...]) -> list[t
         complete = bool(lines) and lines[-1] == ("end", str(len(lines) - 1))
     except UnicodeDecodeError:
         complete = False
-    if not complete:
-        raise RecordError("the command's output is incomplete")
+    if result.returncode != 0 or not complete:
+        problem = (f"the command failed (exit {result.returncode})" if result.returncode != 0
+                   else "the command's output is incomplete")
+        # An error can quote a row, so it is never repeated here.
+        if result.stderr:
+            number = 1
+            while records.exists(f"{capture}.error-{number}"):
+                number += 1
+            problem += f"; its messages are in {records.publish(f'{capture}.error-{number}', result.stderr)}"
+        raise RecordError(problem)
     return lines[:-1]
 
 
@@ -399,11 +428,11 @@ def capture_trips(records: Records, name: str, command: list[str]) -> None:
     records.require_new(capture)
     psql = [*command, "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1"]
     ledger = {int(value) for _, value in run_command(
-        psql, SESSION_SQL + LEDGER_SQL + "COMMIT;\n", ("migration",))}
+        records, capture, psql, SESSION_SQL + LEDGER_SQL + "COMMIT;\n", ("migration",))}
     query = next((sql for migration, sql in QUERIES if migration in ledger), None)
     if query is None:
         raise RecordError(f"the database is older than schema {QUERIES[-1][0]}, the oldest this script reads", 3)
-    rows = run_command(psql, SESSION_SQL + query + "COMMIT;\n", ("trip", "reshape"))
+    rows = run_command(records, capture, psql, SESSION_SQL + query + "COMMIT;\n", ("trip", "reshape"))
     trips = [value for kind, value in rows if kind == "trip"]
     reshapes = [value for kind, value in rows if kind == "reshape"]
     path = publish_capture(records, name, "trips", {TRIP_SECTION: trips, RESHAPE_SECTION: reshapes})
@@ -413,7 +442,7 @@ def capture_trips(records: Records, name: str, command: list[str]) -> None:
 def capture_figures(records: Records, name: str, command: list[str]) -> None:
     capture = f"{name}.figures"
     records.require_new(capture)
-    rows = run_command([*command, "python", "-"], FIGURES_PROGRAM, ("year",))
+    rows = run_command(records, capture, [*command, "python", "-"], FIGURES_PROGRAM, ("year",))
     path = publish_capture(records, name, "figures", {YEAR_SECTION: [value for _, value in rows]})
     print(f"captured the figures of {len(rows)} account years in {path}")
 
