@@ -22,6 +22,13 @@ category, and calculate estimated IRS mileage deductions.
 
 Start with [Install](#install), then see [Use Odograph](docs/usage.md).
 
+> [!IMPORTANT]
+> This branch is Odograph 2.0, which is not released yet, and its guides may
+> describe features you do not have. To run Odograph, use the
+> [latest release](https://github.com/MeandrousShark/odograph/releases/latest)
+> and the guides at its tag, such as
+> [v1.10.0](https://github.com/MeandrousShark/odograph/tree/v1.10.0#readme).
+
 > [!NOTE]
 > **US users only**: Odograph's deduction reports use IRS standard mileage rates. Trip tracking still works anywhere, but the tax figures are only meaningful for US filers.
 
@@ -223,9 +230,10 @@ release means restoring a backup.
 
 ## Contributing
 
-Development happens here through pull requests, and `main` may contain
-unreleased work. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup and project
-scope, and [AI and contributions](ai-contribution.md).
+Development happens here through pull requests. `main` holds unreleased work for
+2.0, and `release/1.x` takes fixes for 1.x. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for setup and project scope, and
+[AI and contributions](ai-contribution.md).
 
 ## Support
 
