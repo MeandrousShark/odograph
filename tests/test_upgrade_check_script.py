@@ -380,8 +380,8 @@ case "${1-}" in
                 cat > "$FAKE_ISSUANCE_SCRIPT.api"
                 [ "${FAKE_AUTH_FAULT:-}" != api-issuance-failed ] || exit 96
                 # Tokens name the versions in force when they were issued.
-                printf 'Authorization: Bearer issued-at-%s\n' "$(cat "$FAKE_VERSION_READS")"
-                printf '{"refresh_token": "issued-at-%s"}\n' "$(cat "$FAKE_VERSION_READS")"
+                printf 'Authorization: Bearer issued-at-%s-new\n' "$(cat "$FAKE_VERSION_READS")"
+                printf '{"refresh_token": "issued-at-%s-%s"}\n' "$(cat "$FAKE_VERSION_READS")" "$$"
                 exit 0
                 ;;
             *"python -m app.application_roles verify"*) exit 0 ;;
@@ -658,6 +658,7 @@ def _run(
         "  fi\n"
         "fi\n"
         "status=200\n"
+        "location=\"\"\n"
         "case \"$url\" in\n"
         "  */signup)\n"
         "    case \"$args\" in *--data-urlencode*) status=303; printf '%s' \"$password\" > \"$FAKE_ORIGINAL_PASSWORD\"; printf '%s' \"$email\" > \"$FAKE_SIGNUP_EMAIL\";; esac\n"
@@ -684,6 +685,8 @@ def _run(
         "        [ \"${FAKE_AUTH_FAULT:-}\" != page-error ] || status=500\n"
         "        [ \"${FAKE_AUTH_FAULT:-}\" != session-ends-with-upgrade ] "
         "|| [ \"$(cat \"$FAKE_ACTIVE_APP\")\" = base ] || status=303\n"
+        "        [ \"$status\" != 303 ] || location=http://127.0.0.1:8077/login\n"
+        "        [ \"$status:${FAKE_AUTH_FAULT:-}\" != 303:session-sent-elsewhere ] || location=http://127.0.0.1:8077/setup\n"
         "        ;;\n"
         "    esac\n"
         "    ;;\n"
@@ -692,10 +695,11 @@ def _run(
         "else echo '{\"mobile_signin_available\": true}'; fi\n"
         "    ;;\n"
         "  */api/v1/*)\n"
-        "    kind=access; refused=401\n"
-        "    case \"$url\" in */auth/token) kind=refresh; refused=400;; esac\n"
+        "    kind=access; refused=401; code=invalid_token\n"
+        "    case \"$url\" in */auth/token) kind=refresh; refused=400; code=invalid_grant;; esac\n"
+        "    [ \"${FAKE_AUTH_FAULT:-}\" != \"api-$kind-other-code\" ] || code=invalid_request\n"
         "    tokens=$(printf '%s\\n' \"$args\" | sed -E 's/.*@([^ ]+\\.(header|json)).*/\\1/')\n"
-        "    grep -Eq \"issued-at-$(cat \"$FAKE_VERSION_READS\")(\\\"|\\$)\" \"$tokens\" "
+        "    grep -Eq \"issued-at-$(cat \"$FAKE_VERSION_READS\")-\" \"$tokens\" "
         "|| [ \"${FAKE_AUTH_FAULT:-}\" = \"api-$kind-survives\" ] "
         "|| [ \"${FAKE_AUTH_FAULT:-}\" = \"api-$kind-survives-$(cat \"$FAKE_VERSION_READS\")\" ] || status=$refused\n"
         "    [ \"${FAKE_AUTH_FAULT:-}\" != \"api-$kind-always-refused\" ] || status=$refused\n"
@@ -704,12 +708,19 @@ def _run(
         "&& { [ \"$kind\" = access ] || [ \"$(cat \"$FAKE_VERSION_READS\")\" -gt 1 ]; }; then status=503; fi\n"
         "    [ \"${FAKE_AUTH_FAULT:-}\" != \"api-$kind-ends-with-upgrade\" ] "
         "|| [ \"$(cat \"$FAKE_ACTIVE_APP\")\" = base ] || status=$refused\n"
-        "    grant=grant-1\n"
-        "    if [ \"${FAKE_AUTH_FAULT:-}\" = new-grant ]; then grant=\"grant-$(cat \"$FAKE_ACTIVE_APP\")\"; fi\n"
+        # A refresh token works once. Sending a spent one ends the grant.
         "    if [ \"$kind\" = refresh ]; then\n"
-        "      issued=\"issued-at-$(cat \"$FAKE_VERSION_READS\")\"\n"
+        "      if grep -qxFf \"$tokens\" \"$FAKE_SPENT_TOKENS\" 2>/dev/null; then echo reused-token >> \"$FAKE_LOG\"; status=$refused; fi\n"
+        "      [ \"$status\" != 200 ] || { cat \"$tokens\"; echo; } >> \"$FAKE_SPENT_TOKENS\"\n"
+        "    fi\n"
+        "    grant='\"grant-1\"'\n"
+        "    [ \"${FAKE_AUTH_FAULT:-}\" != no-grant ] || grant=null\n"
+        "    if [ \"${FAKE_AUTH_FAULT:-}\" = new-grant ]; then grant=\"\\\"grant-$(cat \"$FAKE_ACTIVE_APP\")\\\"\"; fi\n"
+        "    if [ \"$kind\" = refresh ]; then\n"
+        "      issued=\"issued-at-$(cat \"$FAKE_VERSION_READS\")-$$\"\n"
         "      body=\"{\\\"access_token\\\": \\\"$issued\\\", \\\"refresh_token\\\": \\\"$issued\\\"}\"\n"
-        "    else body=\"{\\\"grant_id\\\": \\\"$grant\\\"}\"; fi\n"
+        "    else body=\"{\\\"grant_id\\\": $grant}\"; fi\n"
+        "    [ \"$status\" = 200 ] || body=\"{\\\"error\\\": {\\\"code\\\": \\\"$code\\\"}}\"\n"
         "    case \"$args\" in *' -f '*) [ \"$status\" = 200 ] || exit 22;; esac\n"
         "    if [ -z \"$outfile\" ]; then echo \"$body\"; elif [ \"$outfile\" != /dev/null ]; then echo \"$body\" > \"$outfile\"; fi\n"
         "    ;;\n"
@@ -730,7 +741,11 @@ def _run(
         "    echo $((count + 1)) > \"$FAKE_INGEST_MARKER\"\n"
         "    ;;\n"
         "esac\n"
-        "case \"$args\" in *'-w %'*|*\"-w %\"*) printf '%s' \"$status\";; esac",
+        "case \"$args\" in\n"
+        "  *'-w %{http_code} %{redirect_url} '*) printf '%s %s' \"$status\" \"$location\";;\n"
+        "  *'-w \\n%{http_code} '*) printf '\\n%s' \"$status\";;\n"
+        "  *'-w %'*) printf '%s' \"$status\";;\n"
+        "esac",
     )
     _write_executable(
         bin_dir / "python3",
@@ -2162,6 +2177,7 @@ def test_drill_requires_each_restore_to_end_every_earlier_session(tmp_path):
         ("small-step", "step 5: the restore did not advance every account version"),
         ("lost-account", "step 5: the restore did not advance every account version"),
         ("session-survives", "step 6: a session from before the backup was not refused"),
+        ("session-sent-elsewhere", "step 6: a session from before the backup was not refused"),
         ("session-ends-with-upgrade", "step 7: the session signed in before the upgrade does not work after it"),
         ("same-versions", "step 8: two restores of one archive gave an account the same version"),
         ("same-candidate-versions", "step 9: two restores of one archive gave an account the same version"),
@@ -2197,13 +2213,16 @@ def test_drill_requires_each_restore_to_end_every_earlier_api_credential(tmp_pat
     requests = [line for line in log.read_text().splitlines() if "/api/v1/" in line]
     me, token, offer = [f"http|http://127.0.0.1:8077/api/v1/{path}" for path in ("me", "auth/token", "capabilities")]
     refused = [me, token]
+    working = [token, me, me]  # refreshed, accepted, and its grant read
     assert requests == [
-        offer, me, token,  # before the backup, and the control
-        *refused, me, me,  # between the restores, and its grant
-        offer, token, me, me,  # refreshed after the upgrade, and a new one
-        *refused * 3, me,  # after the rollback
+        offer, *working,  # before the backup
+        *refused, *working,  # between the restores
+        offer, token, me, *working,  # refreshed after the upgrade, and a new one
+        *refused * 3, *working,  # after the rollback
         *refused * 4,  # after the restore into the candidate
     ]
+    # A spent refresh token would be refused whatever the restore did.
+    assert "reused-token" not in log.read_text()
     assert "issued-at-" not in result.stdout + result.stderr + log.read_text()
 
 
@@ -2224,6 +2243,9 @@ def test_drill_skips_api_credentials_for_a_base_without_them(tmp_path):
         ("api-access-survives", "step 6: an API access token from before the backup was not refused"),
         ("api-refresh-survives", "step 6: an API refresh token from before the backup was not refused"),
         ("api-refresh-error", "step 6: an API refresh token from before the backup was not refused"),
+        ("api-access-other-code", "step 6: an API access token from before the backup was not refused"),
+        ("api-refresh-other-code", "step 6: an API refresh token from before the backup was not refused"),
+        ("no-grant", "step 3: could not read the grant of the API credentials issued before the backup"),
         ("mobile-off-candidate", "step 7: the candidate does not offer mobile sign-in"),
         ("api-refresh-ends-with-upgrade", "step 7: the API credentials issued before the upgrade could not be refreshed"),
         ("new-grant", "step 7: the refreshed API credentials do not read the account under their grant"),

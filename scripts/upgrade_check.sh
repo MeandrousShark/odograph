@@ -1301,14 +1301,15 @@ account_versions_differ() {
     ' "$1" "$2"
 }
 
-# Prints accepted, refused or the unexpected status of a signed-in page.
+# Prints accepted for a signed-in page, refused for the redirect to the login
+# page that a signed-out browser gets, else what came instead.
 session_state() {
-    local status
-    status="$(curl -sS -m 8 -b "$1" -o /dev/null -w '%{http_code}' "${BASE_URL}/")" || return 1
-    case "$status" in
-        200) echo accepted ;;
-        302|303|307|401) echo refused ;;
-        *) echo "HTTP $status" ;;
+    local answer
+    answer="$(curl -sS -m 8 -b "$1" -o /dev/null -w '%{http_code} %{redirect_url}' "${BASE_URL}/")" || return 1
+    case "$answer" in
+        "200 ") echo accepted ;;
+        "303 ${BASE_URL}/login") echo refused ;;
+        *) echo "HTTP $answer" ;;
     esac
 }
 
@@ -1320,8 +1321,8 @@ mobile_signin_offered() {
         | python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["mobile_signin_available"] is not True)'
 }
 
-# Signs a synthetic app in with the running release's own code and refreshes it
-# once, then keeps the usable pair for curl in $2.header and $2.json.
+# Signs a synthetic app in with the running release's own code and keeps the
+# pair for curl in $2.header and $2.json.
 issue_api_credentials() {
     local dir="$1"; shift
     (
@@ -1334,7 +1335,7 @@ import sys
 
 from app.account_context import control_connection
 from app.accounts import get_account_by_email
-from app.api_grants import create_grant, refresh_grant
+from app.api_grants import create_grant
 from app.application_roles import application_role_pools
 
 async def main():
@@ -1342,9 +1343,8 @@ async def main():
         async with control_connection(pools.control) as conn:
             account = await get_account_by_email(conn, sys.argv[2])
             issued = await create_grant(conn, account["id"], account["auth_version"], "upgrade drill")
-            tokens = (await refresh_grant(conn, issued.refresh_token)).tokens
-    print("Authorization: Bearer " + tokens.access_token)
-    print(json.dumps({"grant_type": "refresh_token", "refresh_token": tokens.refresh_token}))
+    print("Authorization: Bearer " + issued.access_token)
+    print(json.dumps({"grant_type": "refresh_token", "refresh_token": issued.refresh_token}))
 
 asyncio.run(main())
 PYEOF
@@ -1355,35 +1355,42 @@ PYEOF
     )
 }
 
-# Prints accepted, refused or the unexpected status of an API access token.
+# Asks the API with the given curl arguments. Prints accepted for a 200, refused
+# for exactly the status and error code in $1, else what came instead. The
+# answer may hold tokens, so it stays in the pipe.
+api_state() {
+    local refusal="$1" answer; shift
+    answer="$(curl -sS -m 8 -w '\n%{http_code}' "$@" | python3 -c '
+import json, sys
+body, _, status = sys.stdin.read().rpartition("\n")
+try:
+    code = json.loads(body)["error"]["code"]
+except (ValueError, KeyError, TypeError):
+    code = "without an error code"
+print("accepted" if status == "200" else f"{status} {code}")')" || return 1
+    if [ "$answer" = "$refusal" ]; then answer=refused; fi
+    echo "$answer"
+}
+
 api_access_state() {
-    local status
-    status="$(curl -sS -m 8 -H "@$1.header" -o /dev/null -w '%{http_code}' "${BASE_URL}/api/v1/me")" || return 1
-    case "$status" in
-        200) echo accepted ;;
-        401) echo refused ;;
-        *) echo "HTTP $status" ;;
-    esac
+    api_state "401 invalid_token" -H "@$1.header" "${BASE_URL}/api/v1/me"
 }
 
-# The same for its refresh token. An accepted one is spent by the check. An
-# access token expires within minutes, a refresh token does not, so only this
-# shows that a restore ended the sign-in.
+# An access token expires within minutes, a refresh token does not, so only
+# this shows that a restore ended the sign-in. An accepted token is spent.
 api_refresh_state() {
-    local status
-    status="$(curl -sS -m 8 -H 'Content-Type: application/json' --data "@$1.json" \
-        -o /dev/null -w '%{http_code}' "${BASE_URL}/api/v1/auth/token")" || return 1
-    case "$status" in
-        200) echo accepted ;;
-        400) echo refused ;;
-        *) echo "HTTP $status" ;;
-    esac
+    api_state "400 invalid_grant" -H 'Content-Type: application/json' --data "@$1.json" \
+        "${BASE_URL}/api/v1/auth/token"
 }
 
-# Prints the grant an API access token belongs to.
+# Prints the grant an API access token belongs to. Fails when none is named.
 api_grant_id() {
-    curl -sS -m 8 -f -H "@$1.header" "${BASE_URL}/api/v1/me" \
-        | python3 -c 'import json, sys; print(json.load(sys.stdin)["grant_id"])'
+    curl -sS -m 8 -f -H "@$1.header" "${BASE_URL}/api/v1/me" | python3 -c '
+import json, sys
+grant = json.load(sys.stdin)["grant_id"]
+if not isinstance(grant, str) or not grant.strip():
+    sys.exit("error: the API names no grant for the access token")
+print(grant)'
 }
 
 # Spends the refresh token and keeps the new pair in its place.
@@ -1407,6 +1414,22 @@ PYEOF
     )
 }
 
+# Issues API credentials under NAME and shows that this very grant works: it
+# refreshes, and the new pair reads the account. That pair is the one kept. No
+# request has spent its refresh token, so a later refusal is not the answer to
+# a reused one. The grant's id is kept in api-NAME.grant.
+issue_working_api_credentials() {
+    local step="$1" dir="$2" pair="$SCRATCH/http/api-$3" when="$4"
+    issue_api_credentials "$dir" "$pair" \
+        || step_fail "$step: could not issue API credentials $when"
+    renew_api_credentials "$pair" \
+        || step_fail "$step: a live API refresh token was not accepted"
+    [ "$(api_access_state "$pair")" = accepted ] \
+        || step_fail "$step: the API credentials issued $when do not work"
+    api_grant_id "$pair" > "$pair.grant" \
+        || step_fail "$step: could not read the grant of the API credentials issued $when"
+}
+
 # Signs a browser and an app in under NAME, and shows that both work.
 issue_sign_ins() {
     local step="$1" dir="$2" name="$3" password="$4"
@@ -1417,10 +1440,7 @@ issue_sign_ins() {
             || step_fail "$step: the session signed in $name does not work"
     fi
     if issues_api_credentials; then
-        issue_api_credentials "$dir" "$SCRATCH/http/api-$name" \
-            || step_fail "$step: could not issue API credentials $name"
-        [ "$(api_access_state "$SCRATCH/http/api-$name")" = accepted ] \
-            || step_fail "$step: the API credentials issued $name do not work"
+        issue_working_api_credentials "$step" "$dir" "$name" "$name"
     fi
 }
 
@@ -2046,16 +2066,7 @@ step3_manifest_before() {
     fi
     if issues_api_credentials; then
         mobile_signin_offered || step_fail "step 3: the base does not offer mobile sign-in"
-        issue_api_credentials "$BASE_DIR" "$SCRATCH/http/api-before-backup" \
-            || step_fail "step 3: could not issue API credentials before the backup"
-        [ "$(api_access_state "$SCRATCH/http/api-before-backup")" = accepted ] \
-            || step_fail "step 3: the API credentials issued before the backup do not work"
-        # Shows that the refresh request itself works, so that a later refusal
-        # means something. The check spends the token, hence a separate pair.
-        issue_api_credentials "$BASE_DIR" "$SCRATCH/http/api-control" \
-            || step_fail "step 3: could not issue the control API credentials"
-        [ "$(api_refresh_state "$SCRATCH/http/api-control")" = accepted ] \
-            || step_fail "step 3: a live API refresh token was not accepted"
+        issue_working_api_credentials "step 3" "$BASE_DIR" before-backup "before the backup"
     fi
 }
 
@@ -2117,12 +2128,7 @@ step6_post_restore_check() {
             || step_fail "step 6: an API access token from before the backup was not refused after the restore"
         [ "$(api_refresh_state "$SCRATCH/http/api-before-backup")" = refused ] \
             || step_fail "step 6: an API refresh token from before the backup was not refused after the restore"
-        issue_api_credentials "$BASE_DIR" "$SCRATCH/http/api-between-restores" \
-            || step_fail "step 6: could not issue API credentials between the restores"
-        [ "$(api_access_state "$SCRATCH/http/api-between-restores")" = accepted ] \
-            || step_fail "step 6: the API credentials issued between the restores do not work"
-        GRANT_BEFORE_UPGRADE="$(api_grant_id "$SCRATCH/http/api-between-restores")" \
-            || step_fail "step 6: could not read the grant of the API credentials issued between the restores"
+        issue_working_api_credentials "step 6" "$BASE_DIR" between-restores "between the restores"
         step_pass "step 6: the restore ended the API credentials from before the backup"
     fi
 
@@ -2423,7 +2429,7 @@ step7_sign_ins() {
         mobile_signin_offered || step_fail "step 7: the candidate does not offer mobile sign-in"
         renew_api_credentials "$pair" \
             || step_fail "step 7: the API credentials issued before the upgrade could not be refreshed after it"
-        [ "$(api_grant_id "$pair")" = "$GRANT_BEFORE_UPGRADE" ] \
+        [ "$(api_grant_id "$pair")" = "$(cat "$pair.grant")" ] \
             || step_fail "step 7: the refreshed API credentials do not read the account under their grant from before the upgrade"
         step_pass "step 7: the API credentials issued before the upgrade refresh and keep their grant"
     fi
