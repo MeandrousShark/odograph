@@ -42,8 +42,8 @@
 
 {% set filters_active = filter_category or filter_from or filter_to or filter_vehicle or filter_q or filter_exclusion or filter_place %}
 {% set active_date_preset = archive_date_preset | default('all', true) %}
-{# The archive filter surface keeps the high-frequency search and category
-   choices together, with compact secondary controls below them. #}
+{# Two rows on desktop: search and category, then the compact controls with
+   Select all matching at their right. #}
 <div class="filter-bar trip-filter-bar trip-filter-surface"
      data-archive-filter-surface data-archive-filter-active="{{ 'true' if filters_active else 'false' }}">
   <button type="button" class="control control-secondary trip-filter-toggle"
@@ -56,14 +56,14 @@
     <form class="trip-filter-form" method="get"
           data-archive-filter-form>
     <div class="trip-filter-primary">
-      <div class="filter-search-row">
-        <label>Search
-          <input type="search" name="q" value="{{ filter_q }}"
-                 placeholder="Notes, purpose, places, addresses">
-        </label>
-      </div>
+      <label class="trip-filter-search">
+        <span class="visually-hidden">Search</span>
+        {{ icon('search') }}
+        <input type="search" name="q" value="{{ filter_q }}"
+               placeholder="Notes, purpose, places">
+      </label>
       <fieldset class="category-segmented trip-filter-category">
-        <legend>Category</legend>
+        <legend class="visually-hidden">Category</legend>
         <div class="category-segmented-options">
           <input class="category-segmented-input" type="radio" id="trip-filter-category-all" name="category" value=""{% if not filter_category %} checked{% endif %}>
           <label class="category-segmented-option category-segmented-all" for="trip-filter-category-all">All</label>
@@ -76,8 +76,9 @@
         </div>
       </fieldset>
     </div>
-    <div class="trip-filter-secondary filter-apply-row">
-      <label class="trip-filter-date">Date
+    <div class="trip-filter-secondary">
+      <label class="trip-filter-select trip-filter-date">
+        <span>Date</span>{{ icon('caret-down') }}
         <select name="date_preset" data-archive-date-preset>
           <option value="all"{% if active_date_preset == 'all' %} selected{% endif %}>All dates</option>
           <option value="this_month"{% if active_date_preset == 'this_month' %} selected{% endif %}>This month</option>
@@ -86,11 +87,12 @@
           <option value="custom"{% if active_date_preset == 'custom' %} selected{% endif %}>Custom</option>
         </select>
       </label>
-      <div class="trip-filter-custom-dates filter-date-row" data-custom-date-range{% if active_date_preset != 'custom' %} hidden{% endif %}>
-        <label>From <input type="date" name="from" value="{{ filter_from }}"{% if active_date_preset != 'custom' %} disabled{% endif %}></label>
-        <label>To <input type="date" name="to" value="{{ filter_to }}"{% if active_date_preset != 'custom' %} disabled{% endif %}></label>
+      <div class="trip-filter-custom-dates" data-custom-date-range{% if active_date_preset != 'custom' %} hidden{% endif %}>
+        <label class="trip-filter-bound trip-filter-from"><span>From</span><input type="date" name="from" value="{{ filter_from }}"{% if active_date_preset != 'custom' %} disabled{% endif %}></label>
+        <label class="trip-filter-bound trip-filter-to"><span>To</span><input type="date" name="to" value="{{ filter_to }}"{% if active_date_preset != 'custom' %} disabled{% endif %}></label>
       </div>
-      <label>Vehicle
+      <label class="trip-filter-select trip-filter-vehicle">
+        <span>Vehicle</span>{{ icon('caret-down') }}
         <select name="vehicle">
           <option value="">All</option>
           <option value="none" {{ 'selected' if filter_vehicle == 'none' }}>Unassigned</option>
@@ -99,7 +101,8 @@
           {% endfor %}
         </select>
       </label>
-      <label>Exclusion
+      <label class="trip-filter-select trip-filter-exclusion">
+        <span>Exclusion</span>{{ icon('caret-down') }}
         <select name="exclusion">
           <option value=""{{ ' selected' if not filter_exclusion }}>All</option>
           <option value="none"{{ ' selected' if filter_exclusion == 'none' }}>Normal trips</option>
@@ -198,9 +201,13 @@
     const filterToggle = () => document.querySelector('[data-archive-filter-toggle]');
     const filterControls = () => document.getElementById('trip-filter-controls');
 
-    const announce = (message) => {
+    // Quiet messages are announced but not shown: one follows every filter
+    // change, and showing it would add a row to the bar each time.
+    const announce = (message, { quiet = false } = {}) => {
       const region = document.getElementById('archive-status');
-      if (region) region.textContent = message;
+      if (!region) return;
+      region.classList.toggle('visually-hidden', quiet);
+      region.textContent = message;
     };
 
     const showRetry = (visible) => {
@@ -251,6 +258,21 @@
         window.addEventListener('resize', refreshForViewport);
       }
       syncFilterDisclosure(filterDisclosureOpen);
+    };
+
+    // The bar's height depends on what wraps and on the text size, so the
+    // space kept clear for a focused row control below it is measured. A bar
+    // that would cover half the window is not pinned at all.
+    const trackPinnedHeight = () => {
+      const surface = filterSurface();
+      if (!surface || typeof ResizeObserver !== 'function') return;
+      const update = () => {
+        const height = surface.offsetHeight;
+        surface.classList.toggle('is-pinned', height <= window.innerHeight / 2);
+        document.documentElement.style.setProperty('--archive-bar-height', `${height}px`);
+      };
+      new ResizeObserver(update).observe(surface);
+      window.addEventListener('resize', update);
     };
 
     const setBusy = (busy) => {
@@ -393,7 +415,7 @@
       queryHandoff.set(token, applied);
       window.archiveSelectionBusyChanged?.();
       if (settings.afterWrite) writeRefreshTokens.add(token);
-      announce('Updating trips');
+      announce('Updating trips', { quiet: true });
       showRetry(false);
       const headers = {};
       headers[REQUEST_TOKEN_HEADER] = String(token);
@@ -866,7 +888,7 @@
         }
         persistLoadedDepth();
         window.archiveSelectionBusyChanged?.();
-        announce(afterWrite ? 'Trips updated' : 'Trip list updated');
+        announce(afterWrite ? 'Trips updated' : 'Trip list updated', { quiet: true });
         showRetry(false);
         // A batch update keeps its selection so the next field can be
         // changed on the same trips; only a filter navigation ends it.
@@ -963,7 +985,7 @@
       }
       historyRetry.start(path);
       lastAttempt = { kind: 'history', path };
-      announce('Restoring trips');
+      announce('Restoring trips', { quiet: true });
       showRetry(false);
       setBusy(true);
     });
@@ -1116,6 +1138,7 @@
     });
 
     initializeFilterDisclosure();
+    trackPinnedHeight();
     updateCustomDates();
     lastApplied = currentQuery();
     // The initial result root appears immediately after this script, so wait
@@ -1419,7 +1442,7 @@
     selectionLoading = true;
     selectionAbortController = typeof AbortController === 'function' ? new AbortController() : null;
     updateSelectionShell();
-    window.archiveController?.announce?.('Selecting matching trips');
+    window.archiveController?.announce?.('Selecting matching trips', { quiet: true });
     let response;
     try {
       response = await fetch(query ? `/trips/selection?${query}` : '/trips/selection', {
@@ -1441,6 +1464,7 @@
       updateSelectionShell();
       window.archiveController?.announce?.(
         ids.length ? `${tripCountLabel(ids.length)} selected` : 'No matching trips to select',
+        { quiet: true },
       );
     } catch (error) {
       if (generation !== selectionGeneration) return;

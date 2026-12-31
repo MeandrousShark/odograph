@@ -75,10 +75,15 @@ function makeElement(name, options = {}) {
     className: options.className || "",
     isConnected: true,
     attributes: {},
+    classes: new Set(),
     classList: {
-      add() {},
-      remove() {},
-      toggle() {},
+      add(name) { element.classes.add(name); },
+      remove(name) { element.classes.delete(name); },
+      toggle(name, force) {
+        const on = force === undefined ? !element.classes.has(name) : force;
+        if (on) element.classes.add(name);
+        else element.classes.delete(name);
+      },
     },
     addEventListener(type, callback) {
       const callbacks = handlers.get(type) || [];
@@ -651,6 +656,7 @@ function completeCategoryRefresh() {
       retryVisible: !retry.hidden,
       busy: window.archiveController.isWriteBusy(),
       statusText: status.textContent,
+      statusShown: !status.classes.has("visually-hidden"),
     };
     emit("click", { target: retry });
     const retryCall = requests.at(-1);
@@ -661,6 +667,7 @@ function completeCategoryRefresh() {
       retryVisible: !retry.hidden,
       busy: window.archiveController.isWriteBusy(),
       statusText: status.textContent,
+      statusShown: !status.classes.has("visually-hidden"),
     };
   } else if (scenario.action === "validation") {
     const item = beginMutation("/trips/1/edit");
@@ -669,6 +676,7 @@ function completeCategoryRefresh() {
     result.requestCount = requests.length;
     result.busy = window.archiveController.isWriteBusy();
     result.statusText = status.textContent;
+    result.statusShown = !status.classes.has("visually-hidden");
   } else if (scenario.action === "failure") {
     const item = beginMutation("/trips/1/tag");
     const outcome = await finishMutation(item, { successful: false, marker: false });
@@ -676,6 +684,7 @@ function completeCategoryRefresh() {
     result.requestCount = requests.length;
     result.busy = window.archiveController.isWriteBusy();
     result.statusText = status.textContent;
+    result.statusShown = !status.classes.has("visually-hidden");
   } else if (scenario.action === "deferred-filter") {
     const item = beginMutation("/trips/1/tag");
     values.from = scenario.next.from;
@@ -981,6 +990,8 @@ function completeCategoryRefresh() {
       deleteDisabled: deleteSelectedOpen.disabled,
       inlineWritePrevented: inlineWriteAttempt.defaultPrevented,
     };
+    result.statusText = status.textContent;
+    result.statusShown = !status.classes.has("visually-hidden");
     window.archiveClearSelection();
     resolveSelectionFetch({ ok: true, json: async () => ({ trip_ids: [1], count: 1 }) });
     await pending;
@@ -1046,6 +1057,7 @@ function completeCategoryRefresh() {
       checked: checkbox.checked, disabled: checkbox.disabled,
     }));
     result.statusText = status.textContent;
+    result.statusShown = !status.classes.has("visually-hidden");
     result.selectDisabled = selectionSelectAll.disabled;
     result.fetches = bulkFetchCalls.map((call) => ({
       url: call.url,
@@ -1131,6 +1143,7 @@ def test_failed_post_write_refresh_exposes_read_only_retry():
         "retryVisible": True,
         "busy": True,
         "statusText": "The update was saved, but the trip list could not be refreshed.",
+        "statusShown": True,
     }
     assert result["retryMethod"] == "GET"
     assert result["afterRetry"] == {
@@ -1138,6 +1151,7 @@ def test_failed_post_write_refresh_exposes_read_only_retry():
         "retryVisible": False,
         "busy": False,
         "statusText": "Trips updated",
+        "statusShown": False,
     }
 
 
@@ -1155,6 +1169,7 @@ def test_inline_controller_reports_transport_failure_without_refresh():
     assert result["requestCount"] == 0
     assert result["busy"] is False
     assert result["statusText"] == "The update could not be saved."
+    assert result["statusShown"] is True
 
 
 def test_inline_controller_defers_date_and_vehicle_filter_until_write_refresh():
@@ -1431,6 +1446,7 @@ def test_empty_matching_snapshot_clears_the_previous_selection_cleanly():
     assert result["selection"] == []
     assert result["selectionHidden"] is True
     assert result["statusText"] == "No matching trips to select"
+    assert result["statusShown"] is False
 
 
 @pytest.mark.parametrize(
@@ -1449,6 +1465,7 @@ def test_failed_or_malformed_matching_snapshot_preserves_the_previous_selection(
     assert result["selection"] == [1]
     assert result["selectionCount"] == "1 trip selected"
     assert result["statusText"] == "Matching trips could not be selected. Try again."
+    assert result["statusShown"] is True
     assert result["selectDisabled"] is False
 
 
@@ -1459,6 +1476,7 @@ def test_matching_snapshot_can_retry_after_a_transport_failure():
     assert result["selection"] == [1, 2, 99]
     assert len(result["fetches"]) == 2
     assert result["statusText"] == "3 trips selected"
+    assert result["statusShown"] is False
 
 
 @pytest.mark.parametrize(
@@ -1478,6 +1496,9 @@ def test_late_matching_snapshot_cannot_restore_selection_after_navigation_or_cle
 
 def test_loading_snapshot_blocks_row_changes_and_write_entry_points_until_cancelled():
     result = _run("selection-loading", selection=True)
+
+    assert result["statusText"] == "Selecting matching trips"
+    assert result["statusShown"] is False
 
     assert result["loading"] == {
         "selectDisabled": True,

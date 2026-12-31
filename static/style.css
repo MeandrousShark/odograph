@@ -1300,41 +1300,39 @@ input.notes:hover, input.notes:focus { border-color: var(--border-strong); }
 .filter-bar .date-range { display: flex; gap: .5rem; align-items: end; }
 .filter-bar .date-range label { display: flex; flex-direction: column; font-size: .75rem; gap: .15rem; }
 .filter-bar .date-range input[type="date"] { box-sizing: border-box; }
-.filter-search-row, .filter-date-row, .filter-apply-row {
+.filter-date-row, .filter-apply-row {
   display: flex; gap: var(--space-2); align-items: end;
 }
-/* The filter form keeps its groups on one line and asks the bar for the
-   width to do it, rather than wrapping internally: an internally wrapped form
-   costs the bar a whole extra row. Only the search field flexes, so the date,
-   vehicle, and submit groups can never be shrunk into the one-letter-per-line
-   submit button this layout produced when search was added as a fourth
-   competitor for a fixed width. When the bar cannot grant the form its basis,
-   the bar wraps instead, which keeps the controls intact.
+/* Stats' form keeps its groups on one line and never shrinks them; when the
+   bar cannot grant the form its basis, the bar wraps instead.
    Must stay after `.filter-bar .date-range` (equal specificity, later wins). */
 .filter-bar .trip-filter-form { flex: 1 1 34rem; flex-wrap: nowrap; }
 .filter-date-row, .filter-apply-row { flex: 0 0 auto; }
-.filter-search-row { flex: 1 1 10rem; min-width: 0; }
-.filter-search-row label { display: flex; flex-direction: column; font-size: .75rem; gap: .15rem; width: 100%; }
-.filter-search-row input[type="search"] { box-sizing: border-box; width: 100%; min-width: 0; }
 .filter-clear { white-space: nowrap; }
 .trip-filter-form {
-  display: grid; width: 100%; min-width: 0; gap: var(--space-3);
+  display: grid; width: 100%; min-width: 0; gap: var(--space-2);
 }
 .trip-filter-primary {
-  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: var(--space-4); align-items: end; min-width: 0;
+  display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-3); min-width: 0;
 }
-.trip-filter-primary .filter-search-row { min-width: 0; }
+.trip-filter-search { position: relative; display: block; flex: 1 1 14rem; min-width: 0; }
+.trip-filter-search .icon {
+  position: absolute; top: 50%; left: .8rem; width: 1.05rem; height: 1.05rem;
+  transform: translateY(-50%); color: var(--fg-muted); pointer-events: none;
+}
+.trip-filter-search input[type="search"] {
+  width: 100%; min-width: 0; padding: 0 .8rem 0 2.4rem; font-size: .875rem;
+}
 .trip-filter-category {
-  min-width: 0;
+  flex: 0 1 27rem; min-width: 0;
 }
-.trip-filter-category legend {
-  margin-bottom: var(--space-1); font-size: .75rem;
+.trip-filter-category .category-segmented-option {
+  min-width: var(--control-height); font-size: .875rem;
 }
 /* The filter's category control reuses .category-segmented's styling (see
    _category_segmented.html) so the page does not carry two differently
    styled segmented controls. It adds a fourth "All" choice, so the shared
-   four-column grid and a checked-state accent color for "All" are extended
+   three-column grid and a checked-state accent color for "All" are extended
    here, scoped to this wrapper, rather than touching the shared rules that
    trip.html, _trip_edit_card.html, and _review_card.html also depend on. */
 .trip-filter-category .category-segmented-options {
@@ -1345,22 +1343,46 @@ input.notes:hover, input.notes:focus { border-color: var(--border-strong); }
   background: color-mix(in srgb, var(--accent-primary) 20%, var(--control-bg));
 }
 .trip-filter-secondary {
-  display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: end; min-width: 0;
+  display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; min-width: 0;
 }
-.trip-filter-secondary > label,
-.trip-filter-custom-dates label {
-  display: flex; flex-direction: column; gap: var(--space-1); min-width: 7rem;
-  font-size: .75rem;
+/* The label sits over the control's own padding, so the native select or date
+   field fills the whole box and a press on the label reaches it.
+   --label-inset is the width that label needs. */
+.trip-filter-select, .trip-filter-bound { position: relative; display: block; min-width: 0; }
+.trip-filter-date { --label-inset: 3.1rem; }
+.trip-filter-vehicle { --label-inset: 4.1rem; }
+.trip-filter-exclusion { --label-inset: 5.1rem; }
+.trip-filter-from { --label-inset: 2.9rem; width: 10.7rem; }
+.trip-filter-to { --label-inset: 1.9rem; width: 9.7rem; }
+.trip-filter-select > span, .trip-filter-bound > span {
+  position: absolute; top: 50%; left: .8rem; transform: translateY(-50%);
+  color: var(--fg-muted); font-size: .8rem; pointer-events: none;
 }
-.trip-filter-secondary select,
-.trip-filter-secondary input[type="date"] { box-sizing: border-box; min-width: 0; }
-.trip-filter-custom-dates { display: flex; gap: var(--space-2); align-items: end; }
+.trip-filter-select > .icon {
+  position: absolute; top: 50%; right: .7rem; width: .85rem; height: .85rem;
+  transform: translateY(-50%); color: var(--fg-muted); pointer-events: none;
+}
+/* field-sizing fits the select to its value; without support it is as wide
+   as its longest option, up to the same limit. */
+.trip-filter-select select {
+  appearance: none; field-sizing: content; width: 100%; min-width: 0; max-width: 15rem;
+  padding: 0 1.8rem 0 var(--label-inset); font-size: .875rem; font-weight: 500;
+  text-overflow: ellipsis; cursor: pointer;
+}
+.trip-filter-select select:hover { border-color: var(--accent-hover); }
+.trip-filter-select:has(option:checked:not([value=""], [value="all"])) select {
+  border-color: var(--accent-primary); background-color: var(--accent-soft);
+}
+.trip-filter-bound input[type="date"] {
+  width: 100%; min-width: 0; padding: 0 .25rem 0 var(--label-inset); font-size: .875rem;
+}
+.trip-filter-custom-dates { display: flex; min-width: 0; gap: var(--space-2); align-items: center; }
 .trip-filter-custom-dates[hidden] { display: none; }
-/* Its own row under the controls: the filter form already asks the surface
-   for a full-width line of its own. */
+/* Outside the form so it survives a collapsed filter panel on a phone. A
+   visible message takes a full row, or it would squeeze the filters. */
 .trip-archive-status {
   display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center;
-  width: 100%; min-width: 0; font-size: .75rem;
+  min-width: 0; font-size: .75rem;
 }
 .trip-archive-status-message { margin: 0; }
 .trip-archive-status-message:empty { display: none; }
@@ -1422,22 +1444,35 @@ input.notes:hover, input.notes:focus { border-color: var(--border-strong); }
 .trip-filter-toggle[hidden], .trip-filter-controls[hidden] { display: none; }
 .trip-filter-active-indicator { color: var(--accent-primary); font-size: .75rem; }
 @media (min-width: 761px) {
-  .trip-filter-surface { position: sticky; top: 0; }
+  /* The page script pins the bar only while it leaves room for the list. */
+  .trip-filter-surface.is-pinned { position: sticky; top: 0; }
+  .trip-filter-surface { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
+  .trip-selection-select-all { max-width: 8.5rem; }
+  /* The filters and the status region share one grid cell, which puts Select
+     all matching at the end of the second row from outside the form. The row
+     keeps room for it. A visible message moves the region to its own row,
+     where it also stays without :has(). */
+  @supports selector(:has(*)) {
+    .trip-filter-surface:not(:has(.trip-archive-status-message:not(:empty, .visually-hidden)))
+      :is(.trip-filter-controls, .trip-archive-status) { grid-area: 1 / 1; }
+    .trip-filter-surface:not(:has(.trip-archive-status-message:not(:empty, .visually-hidden)))
+      .trip-archive-status { place-self: end; }
+    .trip-filter-surface:not(:has(.trip-archive-status-message:not(:empty, .visually-hidden)))
+      .trip-filter-secondary { padding-right: 9rem; }
+  }
   /* A sticky bar visually covers whatever scrolls underneath it, but a
      browser's automatic scroll-into-view on Tab has no idea that is
      happening -- it only checks the newly focused element's own box against
      the scrollport, so without this, tabbing into a row control near the
-     top of the list can land it hidden behind the bar. 8rem is an
-     unverified estimate of the surface's worst-case (two-line-wrap)
-     rendered height plus its own padding, pending browser confirmation; the
-     app header itself is never at risk, since it is not sticky and has
+     top of the list can land it hidden behind the bar. The
+     page script supplies the bar's measured height. The app header itself is never at risk, since it is not sticky and has
      already scrolled out of view by the time this bar reaches the top.
      Both selectors are needed: the descendant one covers a focusable
      element nested inside a later sibling, and the plain sibling one covers
      a later sibling that is itself focusable. */
-  .trip-filter-surface ~ * :is(a, button, input, select, textarea, summary),
-  .trip-filter-surface ~ :is(a, button, input, select, textarea, summary) {
-    scroll-margin-top: 8rem;
+  .trip-filter-surface.is-pinned ~ * :is(a, button, input, select, textarea, summary),
+  .trip-filter-surface.is-pinned ~ :is(a, button, input, select, textarea, summary) {
+    scroll-margin-top: calc(var(--archive-bar-height) + var(--space-2));
   }
 }
 .gap { cursor: help; }
@@ -2568,17 +2603,6 @@ a { color: var(--accent-primary); text-underline-offset: 3px; }
   .trip-filter-surface.is-js-enhanced .trip-filter-toggle[hidden] { display: none; }
   .trip-filter-surface.is-js-enhanced .trip-filter-controls[hidden] { display: none; }
   .trip-filter-bar .trip-filter-form { display: grid; width: 100%; gap: var(--space-2); }
-  .trip-filter-primary { grid-template-columns: minmax(0, 1fr); gap: var(--space-3); }
-  .trip-filter-secondary {
-    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2);
-  }
-  .trip-filter-secondary > label { min-width: 0; }
-  .trip-filter-secondary .trip-filter-custom-dates {
-    grid-column: 1 / -1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .trip-filter-secondary .trip-filter-custom-dates[hidden] { display: none; }
-  .trip-filter-secondary .filter-clear { justify-self: start; }
-  .trip-filter-bar .filter-search-row input { width: 100%; min-width: 0; }
   .trip-filter-bar .filter-date-row {
     display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-1);
   }
@@ -2587,10 +2611,37 @@ a { color: var(--accent-primary); text-underline-offset: 3px; }
     display: grid; grid-template-columns: minmax(0, 1fr) auto auto;
     gap: var(--space-2); align-items: end;
   }
-  .trip-filter-bar .trip-filter-secondary.filter-apply-row {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
   .trip-filter-bar .filter-apply-row select { width: 100%; min-width: 0; }
+  /* Archive filters: wrapping rows whose controls grow, so an odd number of
+     them never leaves a hole. */
+  .trip-filter-surface { display: flex; flex-flow: row wrap; gap: var(--space-2); }
+  .trip-filter-surface.is-js-enhanced .trip-filter-toggle { flex: 1 1 7rem; width: auto; }
+  .trip-filter-controls { flex: 1 0 100%; }
+  .trip-archive-status { flex: 1 1 100%; }
+  @supports selector(:has(*)) {
+    .trip-archive-status:not(:has(.trip-archive-status-message:not(:empty, .visually-hidden))) {
+      flex-basis: 8.5rem;
+    }
+  }
+  .trip-selection-select-all { flex: 1 1 auto; margin: 0; }
+  .trip-filter-search, .trip-filter-category { flex: 1 0 100%; }
+  .trip-filter-category .category-segmented-options { grid-template-columns: repeat(4, auto); }
+  .trip-filter-category .category-segmented-option {
+    padding-inline: var(--space-1); font-size: clamp(.75rem, 3.7vw, .875rem); overflow-wrap: anywhere;
+  }
+  .trip-filter-search input[type="search"] { font-size: 1rem; }
+  .trip-filter-select { flex: 1 1 8rem; }
+  .trip-filter-exclusion { flex: 4 1 9rem; }
+  .trip-filter-custom-dates { flex: 1 1 100%; }
+  .trip-filter-bound { flex: 1 1 0; width: auto; }
+  .trip-filter-secondary > .control { flex: 1 1 auto; min-height: 3.25rem; justify-content: center; }
+  .trip-filter-select > span, .trip-filter-bound > span {
+    top: .45rem; transform: none; font-size: .7rem; line-height: 1;
+  }
+  .trip-filter-select select, .trip-filter-bound input[type="date"] {
+    max-width: none; height: 3.25rem; padding: 1.1rem 1.8rem 0 .8rem; font-size: 1rem;
+  }
+  .trip-filter-bound input[type="date"] { padding-right: .5rem; }
   .filter-bar .pills a { min-height: var(--control-height); }
   /* The archive header's own actions wrap and stack the same way the
      filter-bar groups above it do, rather than staying pinned to one edge
