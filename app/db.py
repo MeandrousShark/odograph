@@ -294,16 +294,20 @@ async def migration_connection(pool: AsyncConnectionPool):
         yield conn
 
 
+async def _create_ledger(conn) -> None:
+    await conn.execute(
+        "CREATE TABLE IF NOT EXISTS schema_migrations ("
+        " version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())"
+    )
+
+
 async def apply_migrations(conn, paths, config=None) -> None:
     """Apply every migration in `paths` that is not recorded yet.
 
     The plain step behind run_migrations, which first refuses a database this
     release does not support.
     """
-    await conn.execute(
-        "CREATE TABLE IF NOT EXISTS schema_migrations ("
-        " version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())"
-    )
+    await _create_ledger(conn)
     cur = await conn.execute("SELECT version FROM schema_migrations")
     applied = {row[0] for row in await cur.fetchall()}
     for path in paths:
@@ -327,4 +331,10 @@ async def run_migrations(pool: AsyncConnectionPool, config=None) -> None:
     paths = migration_paths()
     async with migration_connection(pool) as conn:
         await check_database_schema(conn)
+        # A restore does not take the migration lock, so it may have committed
+        # tables since that check. Check again before migrating a ledger.
+        await _create_ledger(conn)
+        cur = await conn.execute("SELECT EXISTS (SELECT 1 FROM schema_migrations)")
+        if (await cur.fetchone())[0]:
+            check_ledger(await read_ledger(conn))
         await apply_migrations(conn, paths, config)

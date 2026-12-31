@@ -13,8 +13,12 @@ from pathlib import Path
 
 import pytest
 
+import app.db as db_module
 from app.config import Config
-from app.db import SchemaUnversionedError, known_migrations, make_pool, read_ledger, run_migrations
+from app.db import (
+    SchemaDamagedError, SchemaTooOldError, SchemaUnversionedError, known_migrations, make_pool,
+    read_ledger, run_migrations,
+)
 from app.main import create_app
 from conftest import drop_and_recreate_schema
 
@@ -121,6 +125,34 @@ def test_a_first_start_that_commits_between_the_reads_is_never_unversioned():
             async with pool.connection() as conn:
                 await conn.execute("DROP TABLE trips, schema_migrations")
         assert seen == [set(range(1, 53)), None]
+
+    _with_database("SELECT 1", action)
+
+
+def test_tables_committed_after_the_first_check_are_checked_before_migrating(monkeypatch):
+    check = db_module.check_database_schema
+
+    async def action(pool):
+        for ledger, refusal in (("generate_series(1, 51)", SchemaTooOldError),
+                                ("generate_series(2, 52)", SchemaDamagedError)):
+            async def check_then_another_session_commits(conn, ledger=ledger):
+                await check(conn)
+                async with pool.connection() as other:
+                    await other.execute(
+                        "CREATE TABLE trips (id int); INSERT INTO trips VALUES (1);"
+                        "CREATE TABLE schema_migrations (version int PRIMARY KEY);"
+                        f"INSERT INTO schema_migrations SELECT {ledger}")
+
+            monkeypatch.setattr(db_module, "check_database_schema", check_then_another_session_commits)
+            with pytest.raises(refusal):
+                await run_migrations(pool)
+            async with pool.connection() as conn:
+                cur = await conn.execute(f"SELECT version FROM schema_migrations EXCEPT SELECT {ledger}")
+                assert await cur.fetchall() == []
+                assert await (await conn.execute("SELECT id FROM trips")).fetchall() == [(1,)]
+                assert {name for _, name in await _relations(pool)} == {
+                    "trips", "schema_migrations", "schema_migrations_pkey"}
+                await conn.execute("DROP TABLE trips, schema_migrations")
 
     _with_database("SELECT 1", action)
 
