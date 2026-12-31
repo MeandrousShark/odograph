@@ -287,6 +287,14 @@ start_base_app() {
     fi
 }
 
+start_candidate_app() {
+    if [ -n "$CANDIDATE_IMAGE" ]; then
+        compose_cand up -d --no-build app
+    else
+        compose_cand up -d --build app
+    fi
+}
+
 # Same rule as compose_base above: each side keeps its own file set stable for
 # every invocation. Source mode opts into a shipped source-build override when
 # present; image mode instead appends the generated app-only image override.
@@ -464,6 +472,36 @@ run_install_script() {
         compose_files="$compose_files:compose.build.override.yml"
     fi
     (cd "$dir" && COMPOSE_FILE="$compose_files" COMPOSE_PATH_SEPARATOR=: COMPOSE_CMD="$compose_cmd" "$@")
+}
+
+# Prints one digest over the app code, migrations and static files below the
+# current directory, which is laid out alike in a checkout and in the image.
+APP_FILES_DIGEST='import hashlib, pathlib
+digest = hashlib.sha256()
+for root in ("app", "migrations", "static"):
+    for path in sorted(pathlib.Path(root).rglob("*")):
+        if path.is_file() and "__pycache__" not in path.parts:
+            digest.update(f"{path}\0{hashlib.sha256(path.read_bytes()).hexdigest()}\n".encode())
+print("odograph-app-files", digest.hexdigest())'
+
+# A restore runs the app image and never builds it, and source builds of base
+# and candidate share one tag. This builds the checkout's own image and fails
+# unless the image Compose would run holds that checkout's files.
+prepare_app_image() {
+    local step="$1" dir="$2" release="$3" published="$CANDIDATE_IMAGE" expected output found
+    [ "$dir" != "$BASE_DIR" ] || published="$BASE_IMAGE"
+    if [ -z "$published" ]; then
+        compose_dir "$dir" build app >/dev/null \
+            || step_fail "$step: could not build the $release app image before the restore"
+    fi
+    expected="$(cd "$dir" && python3 -c "$APP_FILES_DIGEST")" \
+        || step_fail "$step: could not read the $release app files"
+    output="$(compose_dir "$dir" run --rm --no-deps -T app python -c "$APP_FILES_DIGEST")" \
+        || step_fail "$step: could not read the files of the $release app image"
+    found="$(awk '$1 == "odograph-app-files"' <<< "$output")"
+    [ "$found" = "$expected" ] \
+        || step_fail "$step: the app image the restore would use is not the $release's"
+    step_pass "$step: the restore uses the $release app image"
 }
 
 db_query() {
@@ -853,7 +891,7 @@ verify_ownership_upgrade() {
 # nonzero snap_capacity_needed_bytes is written together with
 # snap_attempted_at. Either would already fail the exact-row comparison.
 verify_defaulted_additions() {
-    local dir="$1" version="$2" entry field rule table column default since mismatched checked=""
+    local dir="$1" version="$2" step="${3:-step 7a}" entry field rule table column default since mismatched checked=""
     for entry in "${INTENDED_DIFFERENCES[@]}"; do
         IFS='|' read -r _ field rule since default <<< "$entry"
         [ "$rule" = new-default ] || continue
@@ -865,10 +903,10 @@ verify_defaulted_additions() {
         mismatched="$(db_query "$dir" \
             "SELECT count(*) FILTER (WHERE $column IS DISTINCT FROM $default) FROM $table")"
         [ "$mismatched" = "0" ] \
-            || step_fail "step 7a: $mismatched $table row(s) do not hold the $column default ($default) after upgrade"
+            || step_fail "$step: $mismatched $table row(s) do not hold the $column default ($default) after upgrade"
         checked="$checked $table.$column"
     done
-    [ -z "$checked" ] || step_pass "step 7a: upgraded rows hold the defaults of added columns:$checked"
+    [ -z "$checked" ] || step_pass "$step: upgraded rows hold the defaults of added columns:$checked"
 }
 
 assert_manifests_equal() {
@@ -1103,10 +1141,10 @@ login_local_admin() {
     [ "$status" = "303" ]
 }
 
-# The archive is restored twice, both times finalized by the base release. A
-# session signed in before the backup or between the restores must not work
-# after a later one, though the session secret never changes. Accounts and
-# their versions exist from schema 20 on.
+# One archive is restored twice, both times finalized by the base release, and
+# another of the same state once by the candidate. No sign-in from before a
+# restore may work after it, though the session secret never changes. Accounts
+# and their versions exist from schema 20 on.
 tracks_account_versions() { [ "$BASE_SCHEMA_VERSION" -ge 20 ]; }
 
 capture_account_versions() {
@@ -1148,12 +1186,18 @@ session_state() {
 # API credentials exist from schema 48 on.
 issues_api_credentials() { [ "$BASE_SCHEMA_VERSION" -ge 48 ]; }
 
-# Signs a synthetic app in with the base release's own code and refreshes it
-# once, then keeps the usable pair for curl in $1.header and $1.json.
+mobile_signin_offered() {
+    curl -sS -m 8 "${BASE_URL}/api/v1/capabilities" \
+        | python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["mobile_signin_available"] is not True)'
+}
+
+# Signs a synthetic app in with the running release's own code and refreshes it
+# once, then keeps the usable pair for curl in $2.header and $2.json.
 issue_api_credentials() {
+    local dir="$1"; shift
     (
         umask 077
-        compose_base exec -T app python - api-credentials "$ADMIN_EMAIL" > "$1" <<'PYEOF'
+        compose_dir "$dir" exec -T app python - api-credentials "$ADMIN_EMAIL" > "$1" <<'PYEOF'
 import asyncio
 import json
 import os
@@ -1205,6 +1249,92 @@ api_refresh_state() {
         400) echo refused ;;
         *) echo "HTTP $status" ;;
     esac
+}
+
+# Prints the grant an API access token belongs to.
+api_grant_id() {
+    curl -sS -m 8 -f -H "@$1.header" "${BASE_URL}/api/v1/me" \
+        | python3 -c 'import json, sys; print(json.load(sys.stdin)["grant_id"])'
+}
+
+# Spends the refresh token and keeps the new pair in its place.
+renew_api_credentials() {
+    (
+        umask 077
+        curl -sS -m 8 -f -H 'Content-Type: application/json' --data "@$1.json" \
+            -o "$1" "${BASE_URL}/api/v1/auth/token" || exit 1
+        python3 - "$1" <<'PYEOF' || exit 1
+import json
+import sys
+
+path = sys.argv[1]
+tokens = json.load(open(path))
+with open(path + ".header", "w") as header:
+    header.write("Authorization: Bearer " + tokens["access_token"] + "\n")
+with open(path + ".json", "w") as body:
+    json.dump({"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"]}, body)
+PYEOF
+        rm -f -- "$1"
+    )
+}
+
+# Signs a browser and an app in under NAME, and shows that both work.
+issue_sign_ins() {
+    local step="$1" dir="$2" name="$3" password="$4"
+    if tracks_account_versions; then
+        login_local_admin "$ADMIN_EMAIL" "$password" "$SCRATCH/http/session-$name" \
+            || step_fail "$step: local admin sign-in $name failed"
+        [ "$(session_state "$SCRATCH/http/session-$name")" = accepted ] \
+            || step_fail "$step: the session signed in $name does not work"
+    fi
+    if issues_api_credentials; then
+        issue_api_credentials "$dir" "$SCRATCH/http/api-$name" \
+            || step_fail "$step: could not issue API credentials $name"
+        [ "$(api_access_state "$SCRATCH/http/api-$name")" = accepted ] \
+            || step_fail "$step: the API credentials issued $name do not work"
+    fi
+}
+
+# Fails unless the session and the API credentials of every NAME are refused.
+assert_sign_ins_refused() {
+    local step="$1" when="$2" name; shift 2
+    for name in "$@"; do
+        if tracks_account_versions; then
+            [ "$(session_state "$SCRATCH/http/session-$name")" = refused ] \
+                || step_fail "$step: session-$name was not refused $when"
+        fi
+        if issues_api_credentials; then
+            [ "$(api_access_state "$SCRATCH/http/api-$name")" = refused ] \
+                || step_fail "$step: the api-$name access token was not refused $when"
+            [ "$(api_refresh_state "$SCRATCH/http/api-$name")" = refused ] \
+                || step_fail "$step: the api-$name refresh token was not refused $when"
+        fi
+    done
+}
+
+# Fails unless this restore gave every account a version of its own: far above
+# the archived one, and unlike the one each earlier restore named here gave.
+assert_restored_account_versions() {
+    local step="$1" dir="$2" name="$3" earlier; shift 3
+    tracks_account_versions || return 0
+    capture_account_versions "$dir" "$SCRATCH/versions-$name.txt"
+    account_versions_advanced "$SCRATCH/versions-archived.txt" "$SCRATCH/versions-$name.txt" \
+        || step_fail "$step: the restore did not advance every account version by at least 1,000,000,000"
+    for earlier in "$@"; do
+        account_versions_differ "$SCRATCH/versions-$earlier.txt" "$SCRATCH/versions-$name.txt" \
+            || step_fail "$step: two restores of one archive gave an account the same version"
+    done
+}
+
+# Fails unless the original tracker login still stores a point.
+assert_ingest_accepted() {
+    local step="$1" dir="$2" before after
+    before="$(count_points "$dir" "$POSTRESTORE_DEVICE")"
+    ingest_one_point "$INGEST_PASSWORD" "$POSTRESTORE_DEVICE" \
+        || step_fail "$step: the original ingest credential was rejected after the restore"
+    after="$(count_points "$dir" "$POSTRESTORE_DEVICE")"
+    [ "$after" -eq "$((before + 1))" ] \
+        || step_fail "$step: the restored tracker did not accept a new point ($before -> $after)"
 }
 
 # Posts a form as the signed-in administrator. Prints the response body, and
@@ -1630,6 +1760,9 @@ step1_base_up() {
     set_env_value "$BASE_DIR/.env" OIDC_ISSUER "$OIDC_ISSUER"
     set_env_value "$BASE_DIR/.env" OIDC_CLIENT_ID "$OIDC_CLIENT_ID"
     set_env_value "$BASE_DIR/.env" OIDC_CLIENT_SECRET "$OIDC_CLIENT_SECRET"
+    # Both sides also share the generated SESSION_SECRET from here on, so a
+    # refused session was ended by a restore and not by another secret.
+    set_env_value "$BASE_DIR/.env" MOBILE_SIGNIN 1
     cp "$BASE_DIR/.env" "$CAND_DIR/.env"
     auth_env_matches \
         || step_fail "step 1: complete synthetic OIDC configuration was not preserved into the candidate environment"
@@ -1783,13 +1916,14 @@ step3_manifest_before() {
             || step_fail "step 3: the session signed in before the backup does not work"
     fi
     if issues_api_credentials; then
-        issue_api_credentials "$SCRATCH/http/api-before-backup" \
+        mobile_signin_offered || step_fail "step 3: the base does not offer mobile sign-in"
+        issue_api_credentials "$BASE_DIR" "$SCRATCH/http/api-before-backup" \
             || step_fail "step 3: could not issue API credentials before the backup"
         [ "$(api_access_state "$SCRATCH/http/api-before-backup")" = accepted ] \
             || step_fail "step 3: the API credentials issued before the backup do not work"
         # Shows that the refresh request itself works, so that a later refusal
         # means something. The check spends the token, hence a separate pair.
-        issue_api_credentials "$SCRATCH/http/api-control" \
+        issue_api_credentials "$BASE_DIR" "$SCRATCH/http/api-control" \
             || step_fail "step 3: could not issue the control API credentials"
         [ "$(api_refresh_state "$SCRATCH/http/api-control")" = accepted ] \
             || step_fail "step 3: a live API refresh token was not accepted"
@@ -1807,6 +1941,10 @@ step4_backup_and_verify() {
     run_install_script "$BASE_DIR" "$CAND_DIR/scripts/restore_database.sh" --verify-only "$BACKUP_ARCHIVE" \
         || step_fail "step 4: restore_database.sh --verify-only rejected the archive it just produced"
     step_pass "step 4: online backup produced and verified via the candidate's backup/restore scripts"
+    BASE_RELEASE_ARCHIVE="$SCRATCH/backup/base-release.dump"
+    run_install_script "$BASE_DIR" "$BASE_DIR/scripts/backup_database.sh" --output "$BASE_RELEASE_ARCHIVE" \
+        || step_fail "step 4: the base release's own backup_database.sh failed"
+    step_pass "step 4: the base release's own backup script made an archive for step 9"
 }
 
 step5_destroy_and_restore() {
@@ -1816,16 +1954,13 @@ step5_destroy_and_restore() {
     # First-init PostGIS provisioning on a fresh volume can run well past a
     # minute, more so under CPU emulation.
     wait_for_pg_ready "$BASE_DIR" 180 || step_fail "step 5: fresh db did not become ready"
+    prepare_app_image "step 5" "$BASE_DIR" "base release"
     run_install_script "$BASE_DIR" "$CAND_DIR/scripts/restore_database.sh" "$BACKUP_ARCHIVE" \
         || step_fail "step 5: restore_database.sh failed against the fresh volume"
     capture_manifest "$BASE_DIR" "$SCRATCH/manifest-after-restore.txt"
     assert_manifests_equal "$SCRATCH/manifest-before.txt" "$SCRATCH/manifest-after-restore.txt" \
         "step 5: semantic manifest matches after destroy + fresh-volume restore"
-    if tracks_account_versions; then
-        capture_account_versions "$BASE_DIR" "$SCRATCH/versions-first-restore.txt"
-        account_versions_advanced "$SCRATCH/versions-archived.txt" "$SCRATCH/versions-first-restore.txt" \
-            || step_fail "step 5: the restore did not advance every account version by at least 1,000,000,000"
-    fi
+    assert_restored_account_versions "step 5" "$BASE_DIR" first-restore
 }
 
 step6_post_restore_check() {
@@ -1853,10 +1988,12 @@ step6_post_restore_check() {
             || step_fail "step 6: an API access token from before the backup was not refused after the restore"
         [ "$(api_refresh_state "$SCRATCH/http/api-before-backup")" = refused ] \
             || step_fail "step 6: an API refresh token from before the backup was not refused after the restore"
-        issue_api_credentials "$SCRATCH/http/api-between-restores" \
+        issue_api_credentials "$BASE_DIR" "$SCRATCH/http/api-between-restores" \
             || step_fail "step 6: could not issue API credentials between the restores"
         [ "$(api_access_state "$SCRATCH/http/api-between-restores")" = accepted ] \
             || step_fail "step 6: the API credentials issued between the restores do not work"
+        GRANT_BEFORE_UPGRADE="$(api_grant_id "$SCRATCH/http/api-between-restores")" \
+            || step_fail "step 6: could not read the grant of the API credentials issued between the restores"
         step_pass "step 6: the restore ended the API credentials from before the backup"
     fi
 
@@ -1920,13 +2057,14 @@ step7_database_image_migration() {
         || step_fail "step 7: candidate db container is still using the original image identity"
     step_pass "step 7: candidate db image identity differs from the original base image ($base_image -> $candidate_image)"
 
+    prepare_app_image "step 7" "$CAND_DIR" candidate
     run_install_script "$CAND_DIR" "$CAND_DIR/scripts/restore_database.sh" "$DB_IMAGE_CHANGE_BACKUP_ARCHIVE" \
         || step_fail "step 7: candidate restore_database.sh failed on the fresh candidate-image volume"
     capture_manifest "$CAND_DIR" "$SCRATCH/manifest-after-database-image-restore.txt"
     assert_data_manifests_equal "$SCRATCH/manifest-after-ingest.txt" \
         "$SCRATCH/manifest-after-database-image-restore.txt" \
         "step 7a: candidate image fresh-volume restore preserved the post-ingest data"
-
+    assert_restored_account_versions "step 7" "$CAND_DIR" image-migration first-restore
 }
 
 # Compose down keeps named volumes, and both checkouts share the pinned
@@ -2019,14 +2157,15 @@ assert_image_only_install() {
     step_pass "step 7: image-only candidate keeps the base compose.yaml and .env byte-for-byte"
 }
 
-# Compares the state right before the upgrade with the candidate's, as the
-# listed differences allow. NAME labels the candidate's manifest, and COMPARISON
-# is one of the two assert_*data_manifests_equal functions.
+# Compares the base's state, right before the upgrade unless another manifest is
+# named, with the candidate's, as the listed differences allow. NAME labels the
+# candidate's manifest, and COMPARISON is one of the two
+# assert_*data_manifests_equal functions.
 compare_with_upgraded() {
-    local name="$1" comparison="$2" version="$3" desc="$4"
-    apply_intended_differences "$SCRATCH/manifest-after-ingest.txt" "$SCRATCH/$name.txt" "$version" \
+    local name="$1" comparison="$2" version="$3" desc="$4" from="${5:-manifest-after-ingest}"
+    apply_intended_differences "$SCRATCH/$from.txt" "$SCRATCH/$name.txt" "$version" \
         "$SCRATCH/$name-expected.txt" "$SCRATCH/$name-found.txt" \
-        || step_fail "step 7a: could not apply the intended differences"
+        || step_fail "${desc%%:*}: could not apply the intended differences"
     "$comparison" "$SCRATCH/$name-expected.txt" "$SCRATCH/$name-found.txt" "$desc"
 }
 
@@ -2102,6 +2241,31 @@ step7_replay() {
     wait_for_healthz 120 || step_fail "step 7: candidate app did not come back healthy after the replay"
 }
 
+# An upgrade in place keeps the browser and the app signed in. An upgrade to
+# another database image is a restore, which signs both out. The access token
+# may expire on the way, so the refresh is what counts.
+step7_sign_ins() {
+    local pair="$SCRATCH/http/api-between-restores"
+    if [ "$DATABASE_IMAGE_MODE" = migration ]; then
+        assert_sign_ins_refused "step 7" "after the database image migration" before-backup between-restores
+        step_pass "step 7: the restore into the new database image ended every earlier sign-in"
+        return 0
+    fi
+    if tracks_account_versions; then
+        [ "$(session_state "$SCRATCH/http/session-between-restores")" = accepted ] \
+            || step_fail "step 7: the session signed in before the upgrade does not work after it"
+        step_pass "step 7: the session signed in before the upgrade still works"
+    fi
+    if issues_api_credentials; then
+        mobile_signin_offered || step_fail "step 7: the candidate does not offer mobile sign-in"
+        renew_api_credentials "$pair" \
+            || step_fail "step 7: the API credentials issued before the upgrade could not be refreshed after it"
+        [ "$(api_grant_id "$pair")" = "$GRANT_BEFORE_UPGRADE" ] \
+            || step_fail "step 7: the refreshed API credentials do not read the account under their grant from before the upgrade"
+        step_pass "step 7: the API credentials issued before the upgrade refresh and keep their grant"
+    fi
+}
+
 step7_upgrade() {
     local v expected account_count identity_count lock_key
     case "$DATABASE_IMAGE_MODE" in
@@ -2122,11 +2286,7 @@ step7_upgrade() {
     if [ "$IMAGE_ONLY" -eq 1 ]; then
         assert_image_only_install
     fi
-    if [ -n "$CANDIDATE_IMAGE" ]; then
-        compose_cand up -d --no-build app
-    else
-        compose_cand up -d --build app
-    fi
+    start_candidate_app
     wait_for_healthz 120 || step_fail "step 7: candidate app did not become healthy"
 
     expected="$(candidate_versions)" \
@@ -2147,6 +2307,7 @@ step7_upgrade() {
         compare_with_upgraded manifest-after-reprocess assert_reprocessed_data_manifests_equal "$v" \
             "step 7a: candidate healthy, schema_version=$v, every known migration applied, data unchanged apart from the reprocess-owned fields (detected trip detector_version and updated_at, stay ids)"
     fi
+    step7_sign_ins
     verify_ownership_upgrade "$CAND_DIR" "$v"
 
     oidc_env_loaded "$CAND_DIR" \
@@ -2185,10 +2346,11 @@ step7_upgrade() {
         step_fail "step 7: original local password still signed in after rotation"
     fi
     step_pass "step 7d: supported account recovery command rotated the password; the new password works and the original fails"
+    issue_sign_ins "step 7" "$CAND_DIR" after-upgrade "$ROTATED_PASSWORD"
 }
 
 step8_rollback() {
-    local expected has_accounts oidc_relation local_admin_relation local_admin_count session credentials
+    local expected has_accounts oidc_relation local_admin_relation local_admin_count
     local base_image candidate_image
     if [ "$DATABASE_IMAGE_MODE" = swap ]; then
         step8_database_image_swap_back
@@ -2209,32 +2371,18 @@ step8_rollback() {
         [ "$base_image" != "$candidate_image" ] \
             || step_fail "step 8: rollback db image identity unexpectedly matches the candidate image"
     fi
+    prepare_app_image "step 8" "$BASE_DIR" "base release"
     run_install_script "$BASE_DIR" "$CAND_DIR/scripts/restore_database.sh" "$BACKUP_ARCHIVE" \
         || step_fail "step 8: restore_database.sh failed restoring the pre-upgrade archive"
-    if tracks_account_versions; then
-        capture_account_versions "$BASE_DIR" "$SCRATCH/versions-second-restore.txt"
-        account_versions_advanced "$SCRATCH/versions-archived.txt" "$SCRATCH/versions-second-restore.txt" \
-            || step_fail "step 8: the restore did not advance every account version by at least 1,000,000,000"
-        account_versions_differ "$SCRATCH/versions-first-restore.txt" "$SCRATCH/versions-second-restore.txt" \
-            || step_fail "step 8: two restores of one archive gave an account the same version"
-    fi
+    assert_restored_account_versions "step 8" "$BASE_DIR" second-restore first-restore
 
     start_base_app app
     wait_for_healthz 120 || step_fail "step 8: rolled-back base app did not become healthy"
+    assert_sign_ins_refused "step 8" "after the second restore" before-backup between-restores after-upgrade
     if tracks_account_versions; then
-        for session in session-before-backup session-between-restores; do
-            [ "$(session_state "$SCRATCH/http/$session")" = refused ] \
-                || step_fail "step 8: $session was not refused after the second restore"
-        done
         step_pass "step 8: the second restore gave every account another version and ended every earlier session"
     fi
     if issues_api_credentials; then
-        for credentials in api-before-backup api-between-restores; do
-            [ "$(api_access_state "$SCRATCH/http/$credentials")" = refused ] \
-                || step_fail "step 8: the $credentials access token was not refused after the second restore"
-            [ "$(api_refresh_state "$SCRATCH/http/$credentials")" = refused ] \
-                || step_fail "step 8: the $credentials refresh token was not refused after the second restore"
-        done
         step_pass "step 8: the second restore ended all earlier API credentials"
     fi
 
@@ -2281,6 +2429,52 @@ step8_rollback() {
             || step_fail "step 8: legacy local_admin state was not restored exactly once"
         step_pass "step 8b: original password and legacy OIDC login restored; rotated password and candidate-only auth state absent"
     fi
+    assert_ingest_accepted "step 8" "$BASE_DIR"
+    issue_sign_ins "step 8" "$BASE_DIR" after-rollback "$ADMIN_PASSWORD"
+}
+
+# Moving to the candidate by restore instead of in place: a new install, with
+# the same .env, loads the archive the base release's own script made.
+step9_restore_into_candidate() {
+    local expected v lock_key
+    compose_base down
+    remove_stamp_volumes
+    compose_cand up -d db || step_fail "step 9: db did not start for the fresh candidate install"
+    wait_for_pg_ready "$CAND_DIR" 180 || step_fail "step 9: fresh candidate db did not become ready"
+    prepare_app_image "step 9" "$CAND_DIR" candidate
+    run_install_script "$CAND_DIR" "$CAND_DIR/scripts/restore_database.sh" "$BASE_RELEASE_ARCHIVE" \
+        || step_fail "step 9: restore_database.sh failed restoring the base release's own archive"
+    assert_restored_account_versions "step 9" "$CAND_DIR" candidate-restore first-restore second-restore
+
+    # As in step 7: no background pass may change a trip before the comparison.
+    lock_key="$(detector_lock_key_of "$CAND_DIR")" \
+        || step_fail "step 9: could not read DETECTOR_ADVISORY_LOCK_KEY from the candidate app/db.py"
+    hold_detector_lock "$lock_key" \
+        || step_fail "step 9: could not hold the detector lock before the candidate starts"
+    start_candidate_app
+    wait_for_healthz 120 || step_fail "step 9: candidate app did not become healthy on the restored archive"
+    expected="$(candidate_versions)" \
+        || step_fail "step 9: could not read the migrations the candidate knows"
+    assert_ledger_is "step 9" "$CAND_DIR" "$expected" candidate
+    v="$(schema_version "$CAND_DIR")"
+    capture_manifest "$CAND_DIR" "$SCRATCH/manifest-restored-into-candidate.txt"
+    detector_lock_is_held "$lock_key" \
+        || step_fail "step 9: the detector lock was lost before the comparison"
+    compare_with_upgraded manifest-restored-into-candidate assert_data_manifests_equal "$v" \
+        "step 9: the base release's own archive restored into a fresh candidate install matches the data before that backup" \
+        manifest-before
+    verify_defaulted_additions "$CAND_DIR" "$v" "step 9"
+    assert_seeded_edits manifest-restored-into-candidate \
+        || step_fail "step 9: a seeded edit did not survive the restore into the candidate"
+    release_detector_lock \
+        || step_fail "step 9: the drill's detector lock session did not end"
+
+    assert_sign_ins_refused "step 9" "after the restore into the candidate" \
+        before-backup between-restores after-upgrade after-rollback
+    login_local_admin "$ADMIN_EMAIL" "$ADMIN_PASSWORD" \
+        || step_fail "step 9: the archived local password did not sign in"
+    assert_ingest_accepted "step 9" "$CAND_DIR"
+    step_pass "step 9: every earlier sign-in is refused, while the archived password and tracker login work"
 }
 
 # --- run the drill -------------------------------------------------------
@@ -2294,6 +2488,7 @@ step5_destroy_and_restore
 step6_post_restore_check
 step7_upgrade
 step8_rollback
+step9_restore_into_candidate
 
 echo
 echo "==== upgrade_check.sh: all drill steps passed ===="

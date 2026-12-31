@@ -101,7 +101,10 @@ def _install_repo(
     )
     _write_executable(
         scripts_dir / "backup_database.sh",
-        "#!/usr/bin/env bash\nexit 77",
+        "#!/usr/bin/env bash\n"
+        "printf 'child|own-backup|%s|%s|%s\\n' \"$PWD\" \"${COMPOSE_FILE:-}\" \"${COMPOSE_CMD:-}\" >> \"$FAKE_LOG\"\n"
+        "printf 'project|child|%s\\n' \"${COMPOSE_PROJECT_NAME-unset}\" >> \"$FAKE_LOG\"\n"
+        "[ \"$1\" = --output ] && printf 'made by the base release\\n' > \"$2\"",
     )
     _write_executable(scripts_dir / "restore_database.sh", "#!/usr/bin/env bash\nexit 78")
     (scripts_dir / "dev_seed.py").write_text("raise SystemExit(0)\n")
@@ -133,6 +136,7 @@ def _install_repo(
         (migrations_dir / f"{version:03d}_fixture.sql").write_text("SELECT 1;\n")
     (repo / "compose.yaml").write_text(_compose_yaml(candidate_db_image, "candidate"))
     runner.write_text(f"DETECTOR_VERSION = {candidate_detector_version}  # fixture\n")
+    (repo / "app" / "release.py").write_text("RELEASE = 'candidate'\n")
     _write_executable(
         scripts_dir / "backup_database.sh",
         "#!/usr/bin/env bash\nset -u\n"
@@ -149,6 +153,10 @@ def _install_repo(
         "#!/usr/bin/env bash\n"
         "printf 'child|restore|%s|%s|%s\\n' \"$PWD\" \"${COMPOSE_FILE:-}\" \"${COMPOSE_CMD:-}\" >> \"$FAKE_LOG\"\n"
         "printf 'project|child|%s\\n' \"${COMPOSE_PROJECT_NAME-unset}\" >> \"$FAKE_LOG\"\n"
+        "for archive in \"$@\"; do :; done\n"
+        "[ ! -s \"$archive\" ] || printf 'restored|%s|%s\\n' \"$PWD\" \"$(cat \"$archive\")\" >> \"$FAKE_LOG\"\n"
+        # A database restored into the candidate has none of its later changes.
+        "case \"$PWD\" in */cand/*) rm -f \"$FAKE_STAGE\" \"$FAKE_ROTATED_PASSWORD\" \"$FAKE_LINK_MARKER\";; esac\n"
         "exit 0",
     )
     _write_executable(scripts_dir / "db_image_identity.sh", _FAKE_IDENTITY_PROBE)
@@ -234,17 +242,31 @@ original="$*"
 printf 'compose|%s|%s\n' "$PWD" "$original" >> "$FAKE_LOG"
 printf 'project|compose|%s\n' "${COMPOSE_PROJECT_NAME-unset}" >> "$FAKE_LOG"
 
+published=
 while [ "${1-}" = "-f" ]; do
     [ "$#" -ge 2 ] || exit 90
+    case "$2" in compose.base-image.override.yml|compose.candidate-image.override.yml) published=1 ;; esac
     if [ "$2" = "compose.candidate-image.override.yml" ]; then
         cp "$2" "$FAKE_OVERRIDE_CAPTURE"
     fi
     shift 2
 done
 
+# Both checkouts build one tag, so it holds whichever was built last.
+build_app_image() {
+    case "$PWD:${FAKE_FAILED_BUILD:-}" in */cand/*:candidate|*/base/*:rollback)
+        [ ! -s "$FAKE_APP_IMAGE" ] || return 0 ;;
+    esac
+    printf '%s\n' "$PWD" > "$FAKE_APP_IMAGE"
+}
+
 case "${1-}" in
     config)
         cat compose.yaml
+        ;;
+    build)
+        [ "$*" = "build app" ] && [ -z "$published" ] || exit 89
+        build_app_image
         ;;
     up)
         printf '%s\n' "${PWD##*/}" > "$FAKE_PROJECT_FILE"
@@ -271,6 +293,7 @@ case "${1-}" in
                     *) side=base ;;
                 esac
                 printf '%s\n' "$side" > "$FAKE_ACTIVE_APP"
+                case " $original " in *" --build "*) build_app_image ;; esac
                 if [ -n "${FAKE_INSTALL_CAPTURE:-}" ]; then
                     cat compose.yaml .env > "$FAKE_INSTALL_CAPTURE-$side"
                 fi
@@ -292,6 +315,11 @@ case "${1-}" in
     down|stop|start)
         ;;
     run)
+        case "$original" in *" run --rm --no-deps -T app python -c "*odograph-app-files*)
+            image="$PWD"
+            [ -n "$published" ] || image="$(cat "$FAKE_APP_IMAGE")"
+            cd "$image" && exec python3 -c "${!#}"
+        ;; esac
         [ "$original" = "${original%% run *} run --rm --no-deps -T app python - QA-IPHONE test" ] || exit 95
         cat > "$FAKE_STAGE.program"
         echo replay > "$FAKE_STAGE"
@@ -431,7 +459,7 @@ case "${1-}" in
                 case "$reads:${FAKE_AUTH_FAULT:-}" in
                     1:*) echo '7|1' ;;
                     *:small-step) echo '7|1000000000' ;;
-                    *:same-versions) echo '7|1000000001' ;;
+                    *:same-versions|[24]:same-candidate-versions) echo '7|1000000001' ;;
                     *:lost-account) echo '8|1000000001' ;;
                     *) echo "7|$((1000000000 + reads))" ;;
                 esac
@@ -627,8 +655,14 @@ def _run(
         "      */session-*)\n"
         "        cmp -s \"$sent\" \"$FAKE_VERSION_READS\" || [ \"${FAKE_AUTH_FAULT:-}\" = session-survives ] || status=303\n"
         "        [ \"${FAKE_AUTH_FAULT:-}\" != page-error ] || status=500\n"
+        "        [ \"${FAKE_AUTH_FAULT:-}\" != session-ends-with-upgrade ] "
+        "|| [ \"$(cat \"$FAKE_ACTIVE_APP\")\" = base ] || status=303\n"
         "        ;;\n"
         "    esac\n"
+        "    ;;\n"
+        "  */api/v1/capabilities)\n"
+        "    if [ \"${FAKE_AUTH_FAULT:-}\" = \"mobile-off-$(cat \"$FAKE_ACTIVE_APP\")\" ]; then echo '{\"mobile_signin_available\": false}'; "
+        "else echo '{\"mobile_signin_available\": true}'; fi\n"
         "    ;;\n"
         "  */api/v1/*)\n"
         "    kind=access; refused=401\n"
@@ -641,6 +675,16 @@ def _run(
         # A refresh error starts after the first restore, past the control.
         "    if [ \"${FAKE_AUTH_FAULT:-}\" = \"api-$kind-error\" ] "
         "&& { [ \"$kind\" = access ] || [ \"$(cat \"$FAKE_VERSION_READS\")\" -gt 1 ]; }; then status=503; fi\n"
+        "    [ \"${FAKE_AUTH_FAULT:-}\" != \"api-$kind-ends-with-upgrade\" ] "
+        "|| [ \"$(cat \"$FAKE_ACTIVE_APP\")\" = base ] || status=$refused\n"
+        "    grant=grant-1\n"
+        "    if [ \"${FAKE_AUTH_FAULT:-}\" = new-grant ]; then grant=\"grant-$(cat \"$FAKE_ACTIVE_APP\")\"; fi\n"
+        "    if [ \"$kind\" = refresh ]; then\n"
+        "      issued=\"issued-at-$(cat \"$FAKE_VERSION_READS\")\"\n"
+        "      body=\"{\\\"access_token\\\": \\\"$issued\\\", \\\"refresh_token\\\": \\\"$issued\\\"}\"\n"
+        "    else body=\"{\\\"grant_id\\\": \\\"$grant\\\"}\"; fi\n"
+        "    case \"$args\" in *' -f '*) [ \"$status\" = 200 ] || exit 22;; esac\n"
+        "    if [ -z \"$outfile\" ]; then echo \"$body\"; elif [ \"$outfile\" != /dev/null ]; then echo \"$body\" > \"$outfile\"; fi\n"
         "    ;;\n"
         "  */trips/*)\n"
         "    case \"$args\" in *'X-CSRF-Token: page-csrf'*) status=204;; *) status=403;; esac\n"
@@ -712,6 +756,7 @@ def _run(
         "FAKE_DETECTOR_UNSETTLED": "1" if detector_unsettled else "",
         "FAKE_SIGNUP_EMAIL": str(tmp_path / "signup-email"),
         "FAKE_VERSION_READS": str(tmp_path / "version-reads"),
+        "FAKE_APP_IMAGE": str(tmp_path / "app-image"),
         "FAKE_ISSUANCE_SCRIPT": str(tmp_path / "issuance.py"),
         "FAKE_DB_EVENTS": str(tmp_path / "db-events"),
         "FAKE_ACTIVE_DB": str(tmp_path / "active-db"),
@@ -860,10 +905,12 @@ def test_candidate_image_uses_app_only_override_without_build_and_tears_down(
     assert "compose.candidate-image.override.yml" in config_lines[1]
     up_lines = [line for line in lines if " up " in f" {line} "]
     candidate_up = [line for line in up_lines if "compose.candidate-image.override.yml" in line]
-    assert candidate_up.pop(0).endswith(" up -d db")
-    assert len(candidate_up) == 1
-    assert candidate_up[0].endswith(" up -d --no-build app")
-    assert "--build" not in candidate_up[0]
+    # Once in place, and once on a new volume for the restored archive.
+    for db_up, app_up in (candidate_up[:2], candidate_up[2:]):
+        assert db_up.endswith(" up -d db")
+        assert app_up.endswith(" up -d --no-build app")
+        assert "--build" not in app_up
+    assert not any(line.endswith(" build app") and "compose.candidate-image" in line for line in lines)
     assert any(line.endswith(" down") for line in lines)
     assert "auth|oidc-link|candidate" in lines
     assert "auth|password-reset|candidate" in lines
@@ -1528,6 +1575,7 @@ def test_database_image_migration_rebuilds_db_and_rolls_back_to_original_image(
         "base",
         "candidate",
         "base",
+        "candidate",
     ]
     inspect_events = (tmp_path / "inspect-events").read_text().splitlines()
     assert "base-image-id" in inspect_events
@@ -1542,7 +1590,7 @@ def test_database_image_migration_rebuilds_db_and_rolls_back_to_original_image(
         for index, line in enumerate(compose_lines)
         if "/cand/" in line and " up " in f" {line} " and " db" in line
     ]
-    assert len(candidate_db_up) == 1
+    assert len(candidate_db_up) == 2
     assert any(
         index < candidate_db_up[0]
         and "/base/" in line
@@ -1705,15 +1753,16 @@ def test_image_only_keeps_the_base_install_and_changes_only_the_app_image(
     candidate_up = [
         line for line in lines if "/cand/" in line and " up " in f" {line} "
     ]
-    assert candidate_up.pop(0).endswith(" up -d db")
-    assert len(candidate_up) == 1
-    if candidate_image:
-        assert "compose.candidate-image.override.yml" in candidate_up[0]
-        assert candidate_up[0].endswith(" up -d --no-build app")
-        assert f"image: '{candidate_image}'" in override_capture.read_text()
-    else:
-        assert "compose.build.override.yml" in candidate_up[0]
-        assert candidate_up[0].endswith(" up -d --build app")
+    # Once in place, and once on a new volume for the restored archive.
+    for db_up, app_up in (candidate_up[:2], candidate_up[2:]):
+        assert db_up.endswith(" up -d db")
+        if candidate_image:
+            assert "compose.candidate-image.override.yml" in app_up
+            assert app_up.endswith(" up -d --no-build app")
+            assert f"image: '{candidate_image}'" in override_capture.read_text()
+        else:
+            assert "compose.build.override.yml" in app_up
+            assert app_up.endswith(" up -d --build app")
     assert list(scratch_root.glob("upgrade_check.*")) == []
 
 
@@ -1822,9 +1871,10 @@ def test_database_image_swap_upgrades_and_rolls_back_on_the_same_volume(
     first_up = next(i for i, line in enumerate(lines) if " up " in f" {line} ")
     assert all(i < first_up for i, line in enumerate(lines) if line.startswith("identity|"))
     # Base install, fresh restore, candidate on the same volume, base back on
-    # that volume, then the standard fresh-volume rollback.
+    # that volume, then the standard fresh-volume rollback and the restore into
+    # a fresh candidate install.
     assert (tmp_path / "db-events").read_text().splitlines() == [
-        "base", "base", "candidate", "base", "base",
+        "base", "base", "candidate", "base", "base", "candidate",
     ]
     assert (tmp_path / "inspect-events").read_text().splitlines() == [
         "base-image-id", "candidate-image-id", "base-image-id", "base-image-id",
@@ -1854,11 +1904,11 @@ def test_database_image_swap_upgrades_and_rolls_back_on_the_same_volume(
         for line in lines[swap_back_up:fresh_rollback_up]
     )
     app_up = [i for i, line in enumerate(lines) if "/cand/" in line and " up " in f" {line} " and line.endswith(" app")]
-    assert len(app_up) == 1 and candidate_db_up < app_up[0] < swap_back_up
+    assert len(app_up) == 2 and candidate_db_up < app_up[0] < swap_back_up < db_ups[5] < app_up[1]
     if candidate_image:
         assert lines[app_up[0]].endswith(" up -d --no-build app")
     children = [line for line in lines if line.startswith("child|")]
-    assert len(children) == 6
+    assert len(children) == 8
     assert "same database identity (postgresql=16.15" in result.stdout
     assert "step 7a: candidate db image on the existing volume serves the same data" in result.stdout
     assert "step 8: db on the existing volume uses the original base image again" in result.stdout
@@ -1978,7 +2028,7 @@ def test_backup_restore_children_use_the_parent_compose_file_set(tmp_path, front
     config = {line.split("|")[1]: re.findall(r"-f (\S+)", line)
               for line in lines if line.startswith("compose|") and line.endswith(" config")}
     children = [line.split("|") for line in lines if line.startswith("child|")]
-    assert len(children) == 7
+    assert len(children) == 9
     assert {"/base/" in child[2] for child in children} == {False, True}
     for _, _, directory, files, command in children:
         assert files.split(":") == config[directory]
@@ -2004,22 +2054,27 @@ def test_drill_pins_the_project_name_for_compose_calls_and_children(tmp_path, fr
     first = next(i for i, line in enumerate(lines) if line.startswith("compose|"))
     assert lines[first + 1] == f"project|compose|{stamped}"
     assert re.fullmatch(r"mtdrill\d+", stamped)
-    assert compose_names and len(child_names) == 7
+    assert compose_names and len(child_names) == 9
     assert set(compose_names) == set(child_names) == {stamped}
     assert "unrelated" not in log.read_text()
 
 
 def test_drill_requires_each_restore_to_end_every_earlier_session(tmp_path):
     repo, base_ref, candidate_ref = _install_repo(tmp_path, modern_auth=True, owned_schema=True)
-    result, _, _, _ = _run(
+    result, log, _, _ = _run(
         repo, ["--base", base_ref, "--candidate", candidate_ref], tmp_path,
         fail_up=False, modern_auth=True, owned_schema=True,
     )
 
     assert result.returncode == 0, result.stderr
-    assert (tmp_path / "version-reads").read_text() == "3\n"
+    assert (tmp_path / "version-reads").read_text() == "4\n"
     assert "step 6: the restore advanced every account version" in result.stdout
+    assert "step 7: the session signed in before the upgrade still works" in result.stdout
     assert "step 8: the second restore gave every account another version" in result.stdout
+    assert "step 9: every earlier sign-in is refused" in result.stdout
+    # Only the last restore loads the base release's own archive, in the candidate.
+    [restored] = [line for line in log.read_text().splitlines() if line.startswith("restored|")]
+    assert "/cand/" in restored and restored.endswith("|made by the base release")
 
 
 @pytest.mark.parametrize(
@@ -2029,7 +2084,9 @@ def test_drill_requires_each_restore_to_end_every_earlier_session(tmp_path):
         ("small-step", "step 5: the restore did not advance every account version"),
         ("lost-account", "step 5: the restore did not advance every account version"),
         ("session-survives", "step 6: a session from before the backup was not refused"),
+        ("session-ends-with-upgrade", "step 7: the session signed in before the upgrade does not work after it"),
         ("same-versions", "step 8: two restores of one archive gave an account the same version"),
+        ("same-candidate-versions", "step 9: two restores of one archive gave an account the same version"),
     ],
 )
 def test_drill_fails_when_a_restore_leaves_an_earlier_session_usable(tmp_path, fault, message):
@@ -2060,8 +2117,15 @@ def test_drill_requires_each_restore_to_end_every_earlier_api_credential(tmp_pat
     assert "step 6: the restore ended the API credentials from before the backup" in result.stdout
     assert "step 8: the second restore ended all earlier API credentials" in result.stdout
     requests = [line for line in log.read_text().splitlines() if "/api/v1/" in line]
-    me, token = "http|http://127.0.0.1:8077/api/v1/me", "http|http://127.0.0.1:8077/api/v1/auth/token"
-    assert requests == [me, token, me, token, me, me, token, me, token]
+    me, token, offer = [f"http|http://127.0.0.1:8077/api/v1/{path}" for path in ("me", "auth/token", "capabilities")]
+    refused = [me, token]
+    assert requests == [
+        offer, me, token,  # before the backup, and the control
+        *refused, me, me,  # between the restores, and its grant
+        offer, token, me, me,  # refreshed after the upgrade, and a new one
+        *refused * 3, me,  # after the rollback
+        *refused * 4,  # after the restore into the candidate
+    ]
     assert "issued-at-" not in result.stdout + result.stderr + log.read_text()
 
 
@@ -2082,8 +2146,12 @@ def test_drill_skips_api_credentials_for_a_base_without_them(tmp_path):
         ("api-access-survives", "step 6: an API access token from before the backup was not refused"),
         ("api-refresh-survives", "step 6: an API refresh token from before the backup was not refused"),
         ("api-refresh-error", "step 6: an API refresh token from before the backup was not refused"),
+        ("mobile-off-candidate", "step 7: the candidate does not offer mobile sign-in"),
+        ("api-refresh-ends-with-upgrade", "step 7: the API credentials issued before the upgrade could not be refreshed"),
+        ("new-grant", "step 7: the refreshed API credentials do not read the account under their grant"),
         ("api-access-survives-3", "step 8: the api-before-backup access token was not refused"),
         ("api-refresh-survives-3", "step 8: the api-before-backup refresh token was not refused"),
+        ("api-refresh-survives-4", "step 9: the api-before-backup refresh token was not refused"),
     ],
 )
 def test_drill_fails_when_a_restore_leaves_an_api_credential_usable(tmp_path, fault, message):
@@ -2091,6 +2159,47 @@ def test_drill_fails_when_a_restore_leaves_an_api_credential_usable(tmp_path, fa
 
     assert result.returncode != 0
     assert f"[FAIL] {message}" in result.stderr
+
+
+def _run_database_image_migration(tmp_path, **options):
+    repo, base_ref, candidate_ref = _install_repo(
+        tmp_path, candidate_db_image="db:native", modern_auth=True, owned_schema=True, schema=48)
+    return _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref, "--database-image-migration"], tmp_path,
+        fail_up=False, modern_auth=True, owned_schema=True,
+        extra_env={"FAKE_SCHEMA_VERSION": "48", **options.pop("extra_env", {})}, **options)
+
+
+def test_database_image_migration_ends_every_earlier_sign_in(tmp_path):
+    result, _, _, _ = _run_database_image_migration(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "step 7: the restore into the new database image ended every earlier sign-in" in result.stdout
+    assert "still works" not in result.stdout
+
+
+def test_database_image_migration_fails_when_a_sign_in_survives_it(tmp_path):
+    result, _, _, _ = _run_database_image_migration(tmp_path, auth_fault="api-refresh-survives-3")
+
+    assert result.returncode != 0
+    assert ("[FAIL] step 7: the api-before-backup refresh token was not refused after the database image migration"
+            in result.stderr)
+
+
+# Both checkouts build one tag, so a build that did not happen leaves the other
+# side's image there for the restore to run.
+@pytest.mark.parametrize(("failed", "message"), [
+    ("candidate", "step 7: the app image the restore would use is not the candidate's"),
+    ("rollback", "step 8: the app image the restore would use is not the base release's"),
+])
+def test_drill_fails_when_a_restore_would_run_the_other_app_image(tmp_path, failed, message):
+    result, log, _, _ = _run_database_image_migration(tmp_path, extra_env={"FAKE_FAILED_BUILD": failed})
+
+    assert result.returncode != 0
+    assert f"[FAIL] {message}" in result.stderr
+    restores = [line for line in log.read_text().splitlines() if line.startswith("child|restore|")]
+    # What ran: the checks of archives and the restores before this one.
+    assert len(restores) == {"candidate": 3, "rollback": 4}[failed]
 
 
 _BASE_WITH_GAP = " ".join(map(str, [*range(1, 53), 54]))
@@ -2330,7 +2439,8 @@ def test_schema26_base_uses_the_seed_account_and_issued_device_logins(tmp_path, 
         assert "tracking-issued-login" not in lines
     else:
         assert "tracking-issued-login" in lines
-        assert lines.count("ingest-issued-login") == 2
+        # After each of the three restores and after the upgrade.
+        assert lines.count("ingest-issued-login") == 4
         assert any("c.kind = 'device'" in line and "odograph_restore" in line for line in lines)
         assert "all drill steps passed" in result.stdout
     for secret in ("synthetic-track-secret", "synthetic-restore-secret"):
@@ -2544,6 +2654,7 @@ def test_step_7a_applies_the_rate_correction_in_both_branches(
         "verify_detector_reprocess() { :; }; verify_defaulted_additions() { :; }; wait_for_pg_ready() { :; }\n"
         "detector_lock_key_of() { echo 1; }; hold_detector_lock() { :; }; detector_lock_is_held() { :; }\n"
         "release_detector_lock() { :; }; replay_detector() { :; }; assert_seeded_edits() { :; }\n"
+        "start_candidate_app() { :; }; step7_sign_ins() { :; }\n"
         'capture_manifest() { cp "$SCRATCH/candidate-rows.txt" "$2"; }\n'
         f"{step_7a}}}\nstep7_upgrade",
     )
@@ -2646,9 +2757,9 @@ def test_detector_version_change_waits_for_the_reprocess_and_ignores_its_fields(
         assert "WHERE s.id = 1" in lines[waits[0]]
     stale = next(i for i, line in enumerate(lines)
                  if "source = 'detected' AND detector_version <> 3" in line)
-    strict, replayed, reprocessed = [i for i, line in enumerate(lines)
+    strict, replayed, reprocessed, restored = [i for i, line in enumerate(lines)
                                      if "/cand/" in line and "FROM trips t ORDER BY id" in line]
-    assert strict < replayed < waits[0] < stale < reprocessed
+    assert strict < replayed < waits[0] < stale < reprocessed < restored
     assert result.stdout.index(_REPROCESS_PASS) < result.stdout.index(_REPROCESSED_DATA_DESC)
 
 
