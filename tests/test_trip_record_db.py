@@ -19,6 +19,8 @@ from openpyxl import load_workbook
 from app.account_context import account_id
 from app.db import make_pool
 from app.export import to_report_xlsx
+from app.expense_ledger import EXPENSE_FIELDS
+from app.trip_writes import UPDATE_FIELDS
 from app.ui.reports import _build_annual_report_data
 from conftest import add_test_account, reset_account_db, reset_db, seed_tracking_device
 
@@ -162,3 +164,61 @@ def test_captures_cover_every_account_and_reuse_the_report(tmp_path):
     years = [json.loads(line) for line in (records / "other-rules.figures").read_text().splitlines()]
     assert [row["year"] for row in years] == [2024, 2025, 2026]
     assert ["Business miles", 10.0] in years[2]["summary"]
+
+
+def test_a_change_to_every_editable_field_is_found(tmp_path):
+    psql = tmp_path / "psql.py"
+    psql.write_text(_PSQL)
+    records = tmp_path / "records"
+
+    async def run():
+        raw = make_pool(TEST_DB)
+        await raw.open(wait=True)
+        try:
+            pool = await reset_account_db(raw)
+            async with pool.connection() as conn:
+                owner = account_id(conn)
+                late = await _seed_account(conn)
+            results = [await asyncio.to_thread(
+                _capture, "trips", records, "before", sys.executable, str(psql), "postgres")]
+            async with pool.connection() as conn:
+                vehicle, place = [(await (await conn.execute(sql, (owner,))).fetchone())[0] for sql in (
+                    "INSERT INTO vehicles (account_id, name) VALUES (%s, 'Second') RETURNING id",
+                    "INSERT INTO places (account_id, name, kind, geom, radius_m) VALUES "
+                    "(%s, 'Home', 'home', ST_GeogFromText('POINT(-122.3 47.6)'), 100) RETURNING id")]
+                await conn.execute(
+                    "UPDATE trips SET category = 'personal', purpose = 'Other', notes = 'other', vehicle_id = %s, "
+                    "exclusion = 'not_deductible', start_label = 'Here', end_label = 'There', "
+                    "started_at = started_at - interval '1 minute', ended_at = ended_at + interval '1 minute', "
+                    "distance_m = 5, distance_snapped_m = 6 WHERE id = %s", (vehicle, late))
+                await conn.execute(
+                    "UPDATE trips SET start_place_id = %s, end_place_id = %s WHERE exclusion = 'not_deductible' "
+                    "AND id <> %s", (place, place, late))
+                await conn.execute(
+                    "UPDATE expenses SET vehicle_id = %s, incurred_on = '2025-12-30', category = 'tolls', "
+                    "amount = 7.26, treatment = 'business_use_allocated', notes = 'other'", (vehicle,))
+            results.append(await asyncio.to_thread(
+                _capture, "trips", records, "after", sys.executable, str(psql), "postgres"))
+            async with pool.connection() as conn:
+                await conn.execute("UPDATE expenses SET trip_id = NULL")
+            results.append(await asyncio.to_thread(
+                _capture, "trips", records, "unlinked", sys.executable, str(psql), "postgres"))
+            return results
+        finally:
+            await reset_db(raw)
+            await raw.close()
+
+    for result in asyncio.run(run()):
+        assert result.returncode == 0, result.stderr
+
+    def changed(before, after):
+        result = subprocess.run(
+            [sys.executable, "scripts/trip_record.py", "compare", "--dir", str(records), before, after],
+            cwd=REPO_ROOT, capture_output=True, text=True, timeout=50)
+        assert result.returncode == 1, result.stderr
+        return {line.strip() for line in result.stdout.splitlines() if line.startswith("  ")}
+
+    expense = {f"expense {field}: 1" for field in EXPENSE_FIELDS if field != "trip_id"}
+    assert changed("before", "after") == expense | {f"{field}: 1" for field in (
+        *UPDATE_FIELDS, "vehicle", "displayed_distance_m", "start_place_id", "end_place_id")}
+    assert changed("after", "unlinked") == expense

@@ -17,6 +17,12 @@ with the app's environment, for example `docker compose exec -T app` or
 `compare` reads the captures named BEFORE and AFTER, prints the number of
 differences per field and lists each one in DIR.
 
+Every field a person can set on a trip or a linked expense is compared, with
+the trip's distances. Left out are what the app works out for itself (geometry,
+gaps, snapping state, detector version), row times, whether a person or a rule
+set the category, and dismissed warnings. Expenses on no trip appear only in
+the figures.
+
 The files hold personal data. Only their owner can read them, no file is ever
 overwritten or deleted, and trip ids are written nowhere else.
 
@@ -58,9 +64,14 @@ SELECT 'trip ' || json_build_object(
     'vehicle_id', t.vehicle_id,
     'vehicle', v.name,
     'exclusion', t.exclusion,
+    'start_label', t.start_label,
+    'end_label', t.end_label,
+    'start_place_id', t.start_place_id,
+    'end_place_id', t.end_place_id,
     'expenses', (
         SELECT coalesce(json_agg(json_build_object(
-            'expense_id', e.id, 'incurred_on', e.incurred_on, 'category', e.category, 'amount', e.amount
+            'expense_id', e.id, 'incurred_on', e.incurred_on, 'category', e.category, 'amount', e.amount,
+            'treatment', e.treatment, 'vehicle_id', e.vehicle_id, 'notes', e.notes
         ) ORDER BY e.id), '[]')
         FROM public.expenses e WHERE e.account_id = t.account_id AND e.trip_id = t.id),
     'distance_m', t.distance_m,
@@ -271,6 +282,16 @@ def read_lines(path: str) -> list[str]:
         raise RecordError(f"cannot read {path}: {exc.strerror}") from None
 
 
+def trip_fields(row: dict) -> dict:
+    """The trip with each field of each linked expense beside its own."""
+    fields = {field: value for field, value in row.items() if field != "expenses"}
+    for expense in row["expenses"]:
+        for field in expense:
+            if field != "expense_id":
+                fields[f"expense {field}", str(expense["expense_id"])] = expense[field]
+    return fields
+
+
 def read_trips(path: str) -> tuple[dict, dict]:
     sections: dict[str, list[str]] = {}
     for line in read_lines(path):
@@ -282,7 +303,7 @@ def read_trips(path: str) -> tuple[dict, dict]:
         raise RecordError(f"{path} is not a trip capture")
     trips = {}
     for row in map(json.loads, sections[TRIP_SECTION]):
-        trips[f"account {row['account_id']} trip {row['trip_id']}"] = row
+        trips[f"account {row['account_id']} trip {row['trip_id']}"] = trip_fields(row)
     return trips, {line: {} for line in sections[RESHAPE_SECTION]}
 
 
