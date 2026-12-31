@@ -179,10 +179,18 @@ _SEEDED_TRIPS = [
 _SEEDED_PLAN = json.dumps({
     "trips": _SEEDED_TRIPS, "split_point": {"id": 900, "at": "2026-01-01T01:15:00+00:00"}})
 
+
+def _extract_last_line() -> str:
+    source = (UPGRADE_SCRIPT.parent / "trip_record.py").read_text()
+    [function] = re.findall(r"^def last_line\(.*?(?=^\S)", source, re.M | re.S)
+    return function
+
+
 # What the replay reports for each device the base release has points for.
 _ALL_REPLAYED = "replayed 1 1 200 QA-IPHONE\nreplayed 1 2 37 test\nreplayed 1 3 1 postrestore-check"
 
-_FAKE_TRIP_RECORD = f"SEEDED = {_SEEDED_TRIPS!r}\n" + r"""
+# With the recorder's own last line, so that the two cannot drift apart.
+_FAKE_TRIP_RECORD = f"SEEDED = {_SEEDED_TRIPS!r}\n" + _extract_last_line() + r"""
 import json, os, pathlib, sys
 args = sys.argv[1:]
 assert args[:2] == ["trips", "--dir"] and args[3] == "--name" and args[5] == "--", args
@@ -203,9 +211,11 @@ trips[12]["exclusion"], trips[13]["exclusion"] = "not_my_vehicle", "not_deductib
 trips[8]["displayed_distance_m"] = 1050.0
 trips[6]["expenses"] = [{"expense_id": 1, "category": "parking", "amount": 7.25}]
 reshapes = [{"kind": kind} for kind in ("discard", "suppress", "force") if kind != lost]
+rows = {"trip_record": [*trips.values()], "removed_or_reshaped": reshapes}
 directory.mkdir(exist_ok=True)
 (directory / (name + ".trips")).write_text("\n".join(
-    ["== trip_record ==", *map(json.dumps, trips.values()), "== removed_or_reshaped ==", *map(json.dumps, reshapes)]) + "\n")
+    [line for name, section in rows.items() for line in (f"== {name} ==", *map(json.dumps, section))]
+    + [last_line(rows)]) + "\n")
 """
 
 
