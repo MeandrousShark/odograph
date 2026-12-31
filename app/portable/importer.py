@@ -49,16 +49,27 @@ class PortableImportError(Exception):
 
 
 def _source_refusal(format_version: int, schema_version: int) -> PortableImportError:
-    old = None
-    if format_version < min(version for version, _ in ACCEPTED_SOURCES):
+    formats = {version for version, _ in ACCEPTED_SOURCES}
+    old = unknown = None
+    if format_version > max(formats):
+        unknown = f"format version {format_version}"
+    elif format_version < min(formats):
         old = f"format version {format_version}"
     elif schema_version < SCHEMA_FLOOR:
         old = f"schema version {schema_version}"
+    elif schema_version not in REFUSED_SCHEMAS and schema_version not in known_migrations():
+        unknown = f"schema version {schema_version}"
+
     if old:
         detail = (
             f"This bundle was exported by an older release ({old}), which this release "
             "does not import. Import it into an empty account on the latest 1.x release, "
             "export it again there, then import the new file here."
+        )
+    elif unknown:
+        detail = (
+            f"This bundle was exported by a release this one does not know ({unknown}). "
+            "Update this instance to a newer release, then import it again."
         )
     elif schema_version in REFUSED_SCHEMAS:
         detail = (
@@ -66,9 +77,11 @@ def _source_refusal(format_version: int, schema_version: int) -> PortableImportE
             f"{REFUSED_SCHEMAS[schema_version]}"
         )
     else:
+        # Both versions are known, but not together.
         detail = (
-            f"This bundle was exported by a release this one does not know (schema version "
-            f"{schema_version}). Update this instance to a newer release, then import it again."
+            "This release does not import bundles with format version "
+            f"{format_version} and schema version {schema_version}. Update the instance "
+            "that exported it, export again, then import the new file here."
         )
     return PortableImportError("schema_version_mismatch", detail)
 
@@ -80,9 +93,10 @@ def check_bundle_source(payload: Any) -> None:
     if not isinstance(payload, dict) or payload.get("format") != FORMAT:
         return
     format_version, schema_version = payload.get("format_version"), payload.get("schema_version")
-    if type(format_version) is not int or format_version not in SUPPORTED_FORMAT_VERSIONS:
+    if type(format_version) is not int or type(schema_version) is not int:
         return
-    if type(schema_version) is not int:
+    # No release wrote a format below the oldest one normalize_bundle reads.
+    if format_version < min(SUPPORTED_FORMAT_VERSIONS):
         return
     if (format_version, schema_version) not in ACCEPTED_SOURCES:
         raise _source_refusal(format_version, schema_version)

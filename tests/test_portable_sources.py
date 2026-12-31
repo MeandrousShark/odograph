@@ -8,7 +8,7 @@ from __future__ import annotations
 import pytest
 
 from app.db import SCHEMA_FLOOR, known_migrations
-from app.portable import FORMAT
+from app.portable import FORMAT, importer
 from app.portable.importer import (
     ACCEPTED_SOURCES, REFUSED_SCHEMAS, PortableImportError, check_bundle_source,
 )
@@ -48,6 +48,8 @@ def _refusal(payload):
     (3, 51, f"(schema version 51), which this release does not import. {CONVERT}"),
     (3, 53, "(schema version 53). Update this instance to a newer release"),
     (3, 101, "(schema version 101). Update this instance to a newer release"),
+    (4, 52, "(format version 4). Update this instance to a newer release"),
+    (999, 21, "(format version 999). Update this instance to a newer release"),
 ])
 def test_a_source_is_accepted_or_told_what_to_do(format_version, schema_version, message):
     refusal = _refusal({"format": FORMAT, "format_version": format_version, "schema_version": schema_version})
@@ -65,9 +67,33 @@ def test_a_schema_refused_for_a_reason_says_it(monkeypatch):
     assert refusal.detail == "This release does not import bundles with schema version 60: it holds no trips."
 
 
+@pytest.mark.parametrize("format_version,schema_version,message", [
+    (3, 52, None),
+    (4, 100, None),
+    (4, 52, "format version 4 and schema version 52. Update the instance that exported it"),
+    (3, 100, "format version 3 and schema version 100. Update the instance that exported it"),
+    (2, 100, f"(format version 2), which this release does not import. {CONVERT}"),
+    (5, 100, "(format version 5). Update this instance to a newer release"),
+    (4, 101, "(schema version 101). Update this instance to a newer release"),
+])
+def test_two_accepted_formats_call_nothing_unknown_that_is_known(
+    monkeypatch, format_version, schema_version, message,
+):
+    known = known_migrations() | {100}
+    monkeypatch.setattr(importer, "ACCEPTED_SOURCES", frozenset({(3, 52), (4, 100)}))
+    monkeypatch.setattr(importer, "known_migrations", lambda: known)
+    monkeypatch.setattr(importer, "SUPPORTED_FORMAT_VERSIONS", (1, 2, 3, 4))
+    refusal = _refusal({"format": FORMAT, "format_version": format_version, "schema_version": schema_version})
+
+    assert refusal is None if message is None else message in refusal.detail
+
+
 def test_a_bundle_without_readable_versions_is_left_to_the_full_check():
     for payload in (None, [], {}, {"format": "other", "format_version": 1, "schema_version": 21},
                     {"format": FORMAT, "format_version": True, "schema_version": 21},
-                    {"format": FORMAT, "format_version": 4, "schema_version": 21},
+                    {"format": FORMAT, "format_version": 0, "schema_version": 52},
+                    {"format": FORMAT, "format_version": 4.0, "schema_version": 52},
+                    {"format": FORMAT, "format_version": 4},
+                    {"format": FORMAT, "schema_version": 52},
                     {"format": FORMAT, "format_version": 3, "schema_version": "51"}):
         assert _refusal(payload) is None

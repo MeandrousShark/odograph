@@ -376,7 +376,7 @@ def test_an_unsupported_source_is_refused_and_changes_no_table():
             for format_version, schema_version, advice in (
                 (1, 21, "latest 1.x release"), (2, 21, "latest 1.x release"), (2, 25, "latest 1.x release"),
                 (3, 26, "latest 1.x release"), (3, 51, "latest 1.x release"),
-                (3, 53, "newer release"), (3, 101, "newer release"),
+                (3, 53, "newer release"), (3, 101, "newer release"), (4, 52, "newer release"),
             ):
                 # Contents that today's rules reject do not hide the advice.
                 for contents in ({}, {"trips": "unreadable", "settings": None}):
@@ -896,7 +896,7 @@ def test_import_into_target_with_leftover_points_is_refused():
 
 @pytest.mark.parametrize("mutate,expected_field", [
     (lambda b: b.__setitem__("format", "something-else"), "format"),
-    (lambda b: b.__setitem__("format_version", 999), "format_version"),
+    (lambda b: b.__setitem__("format_version", "3"), "format_version"),
 ])
 def test_wrong_format_or_version_rejected(mutate, expected_field):
     async def run(pool):
