@@ -386,7 +386,8 @@ supervise() {
     set +m
     trap : TERM
     # A drill that died answers kill -0 until its parent has collected it.
-    ( while kill -0 "$$" && [[ "$(ps -o stat= -p "$$")" != Z* ]]; do sleep 0.5; done
+    ( trap '' TERM
+      while kill -0 "$$" && [[ "$(ps -o stat= -p "$$")" != Z* ]]; do sleep 0.5; done
       kill -KILL 0 ) </dev/null >/dev/null 2>&1 &
     "$@" </dev/null &
     command=$!

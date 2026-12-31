@@ -3102,11 +3102,13 @@ end_group "$GROUP_PID" "$SCRATCH/status"''')
     assert (result.returncode, result.stdout, result.stderr) == (0, "reserved\nreleased\n", "")
 
 
-def test_a_running_command_ends_when_the_drill_is_killed(tmp_path):
-    result = _run_groups(tmp_path, '''
-runs_on() { echo "$BASHPID" > "$SCRATCH/child"; sleep 30; }
+@pytest.mark.parametrize("before", ["", 'kill -TERM -- "-$GROUP_PID"; sleep 0.2'], ids=["running", "being-ended"])
+def test_a_running_command_ends_when_the_drill_is_killed(tmp_path, before):
+    result = _run_groups(tmp_path, f'''
+runs_on() {{ trap '' TERM; echo "$BASHPID" > "$SCRATCH/child"; sleep 30; }}
 start_group "$SCRATCH/status" runs_on
 until [ -s "$SCRATCH/child" ]; do sleep 0.05; done
+{before}
 kill -KILL "$$"''')
     assert result.returncode == -signal.SIGKILL
     _assert_gone(int((tmp_path / "child").read_text()))
