@@ -870,11 +870,11 @@ def test_trip_archive_header_and_filter_surface_reuse_shared_tokens():
     # (a later sibling that is itself focusable, e.g. a <summary>) are
     # needed to cover every case.
     assert (
-        ".trip-filter-surface ~ * :is(a, button, input, select, textarea, summary),\n"
-        "  .trip-filter-surface ~ :is(a, button, input, select, textarea, summary) {"
+        ".trip-filter-surface.is-pinned ~ * :is(a, button, input, select, textarea, summary),\n"
+        "  .trip-filter-surface.is-pinned ~ :is(a, button, input, select, textarea, summary) {"
         in stylesheet
     )
-    assert "scroll-margin-top: calc(var(--archive-bar-height, 15rem) + var(--space-2));" in stylesheet
+    assert "scroll-margin-top: calc(var(--archive-bar-height) + var(--space-2));" in stylesheet
 
 
 def test_archive_header_shows_ytd_deduction_when_a_rate_is_on_file():

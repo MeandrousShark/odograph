@@ -268,11 +268,8 @@
       if (!surface || typeof ResizeObserver !== 'function') return;
       const update = () => {
         const height = surface.offsetHeight;
-        const pinned = height <= window.innerHeight / 2;
-        surface.classList.toggle('is-pinned', pinned);
-        document.documentElement.style.setProperty(
-          '--archive-bar-height', pinned ? `${height}px` : '0px',
-        );
+        surface.classList.toggle('is-pinned', height <= window.innerHeight / 2);
+        document.documentElement.style.setProperty('--archive-bar-height', `${height}px`);
       };
       new ResizeObserver(update).observe(surface);
       window.addEventListener('resize', update);

@@ -1470,9 +1470,9 @@ input.notes:hover, input.notes:focus { border-color: var(--border-strong); }
      Both selectors are needed: the descendant one covers a focusable
      element nested inside a later sibling, and the plain sibling one covers
      a later sibling that is itself focusable. */
-  .trip-filter-surface ~ * :is(a, button, input, select, textarea, summary),
-  .trip-filter-surface ~ :is(a, button, input, select, textarea, summary) {
-    scroll-margin-top: calc(var(--archive-bar-height, 15rem) + var(--space-2));
+  .trip-filter-surface.is-pinned ~ * :is(a, button, input, select, textarea, summary),
+  .trip-filter-surface.is-pinned ~ :is(a, button, input, select, textarea, summary) {
+    scroll-margin-top: calc(var(--archive-bar-height) + var(--space-2));
   }
 }
 .gap { cursor: help; }
