@@ -41,6 +41,7 @@ OIDC_EMAIL="drill-oidc@example.test"
 SEEDED_DEVICES=(QA-IPHONE test)
 DETECTOR_LOCK_NAME="odograph-upgrade-drill"
 DETECTOR_LOCK_CLIENT=""
+DETECTOR_LOCK_RESULT=""
 DETECTOR_LOCK_BACKEND=""
 # Seconds to get the lock, to end its session, and for one question about it.
 DETECTOR_LOCK_WAIT_S=90
@@ -375,40 +376,71 @@ remove_stamp_images() {
 # question about it is cut off in time, so a frontend or psql that hangs can
 # neither outlast a deadline nor keep cleanup from finishing.
 
-# Starts a command in a process group of its own, since a Compose frontend runs
-# the container client as a child. Sets GROUP_PID.
+# Runs a command in a process group of its own, since a Compose frontend runs
+# the container client as a child. This shell leads the group and outlives the
+# command, so the group id stays the drill's until end_group ends them all. The
+# command's status goes to the file $1. Should the drill die, the group ends.
+supervise() {
+    local result="$1" command status; shift
+    set +m
+    trap : TERM
+    "$@" </dev/null &
+    command=$!
+    while :; do
+        status=0
+        wait "$command" || status=$?
+        # A signal ends the wait before the command.
+        kill -0 "$command" 2>/dev/null || break
+    done
+    echo "$status" > "$result"
+    while kill -0 "$$" 2>/dev/null; do sleep 0.5; done
+    kill -KILL 0
+}
+
+# Starts a supervised command, with the file for its status. Sets GROUP_PID.
 start_group() {
     set -m
-    "$@" </dev/null &
+    supervise "$@" &
     GROUP_PID=$!
     set +m
 }
 
+# Whether the command itself still runs, whatever it started.
+group_command_runs() { [ ! -s "$2" ] && kill -0 "$1" 2>/dev/null; }
+
+# Ends the whole group. Without its leader the id may be another group's by
+# now, so nothing is signalled then.
 end_group() {
-    local pid="$1" _
-    kill -TERM -- "-$pid" 2>/dev/null || true
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-        kill -0 -- "-$pid" 2>/dev/null || break
-        sleep 0.1
-    done
-    kill -KILL -- "-$pid" 2>/dev/null || true
+    local pid="$1" result="$2"
+    if kill -0 "$pid" 2>/dev/null; then
+        if group_command_runs "$pid" "$result"; then
+            kill -TERM -- "-$pid" 2>/dev/null || true
+            sleep 1
+        fi
+        kill -KILL -- "-$pid" 2>/dev/null || true
+    fi
     wait "$pid" 2>/dev/null || true
 }
 
-# Runs a command for at most that many seconds. Fails when it had to be ended.
+# Runs a command for at most that many seconds, then prints its output. Fails
+# when it had to be ended. The output goes through a file, so that no process
+# left behind can keep the caller waiting on a pipe.
 bounded() {
-    local deadline pid
+    local deadline pid result status=1
     deadline=$(( $(date +%s) + $1 )); shift
-    start_group "$@"
+    result="$(mktemp "$SCRATCH/bounded.XXXXXX")" || return 1
+    start_group "$result" "$@" > "$result.out"
     pid="$GROUP_PID"
-    while kill -0 "$pid" 2>/dev/null; do
-        if [ "$(date +%s)" -ge "$deadline" ]; then
-            end_group "$pid"
-            return 1
-        fi
+    while group_command_runs "$pid" "$result" && [ "$(date +%s)" -lt "$deadline" ]; do
         sleep 0.05
     done
-    wait "$pid"
+    if [ -s "$result" ]; then
+        status="$(cat "$result")"
+    fi
+    end_group "$pid" "$result"
+    cat "$result.out"
+    rm -f -- "$result" "$result.out"
+    return "$status"
 }
 
 detector_lock_key_of() {
@@ -441,7 +473,9 @@ hold_detector_lock() {
     DETECTOR_LOCK_KEY="$key"
     DETECTOR_LOCK_BACKEND=""
     # The session ends by itself after half an hour, whatever happens here.
-    start_group compose_cand exec -T db psql -X -q -At -v ON_ERROR_STOP=1 -U mileage \
+    DETECTOR_LOCK_RESULT="$SCRATCH/detector-lock.status"
+    rm -f -- "$DETECTOR_LOCK_RESULT"
+    start_group "$DETECTOR_LOCK_RESULT" compose_cand exec -T db psql -X -q -At -v ON_ERROR_STOP=1 -U mileage \
         -d "dbname=mileage application_name=${DETECTOR_LOCK_NAME}" \
         -c "SET lock_timeout = '60s'" -c "SELECT pg_advisory_lock(${key})" -c "SELECT pg_sleep(1800)" \
         >"$SCRATCH/detector-lock.log" 2>&1
@@ -450,7 +484,7 @@ hold_detector_lock() {
     while :; do
         left=$(( deadline - $(date +%s) ))
         [ "$left" -gt 0 ] || return 1
-        kill -0 "$DETECTOR_LOCK_CLIENT" 2>/dev/null || return 1
+        group_command_runs "$DETECTOR_LOCK_CLIENT" "$DETECTOR_LOCK_RESULT" || return 1
         [ "$left" -le "$DETECTOR_LOCK_PROBE_S" ] || left="$DETECTOR_LOCK_PROBE_S"
         if DETECTOR_LOCK_BACKEND="$(detector_lock_holder "$key" "$left")"; then
             return 0
@@ -470,12 +504,12 @@ release_detector_lock() {
         bounded "$DETECTOR_LOCK_PROBE_S" db_query "$CAND_DIR" "SELECT count(pg_terminate_backend(a.pid)) AS detector_lock_released $(detector_lock_holder_sql "$DETECTOR_LOCK_KEY") AND a.pid = ${DETECTOR_LOCK_BACKEND}" \
             >/dev/null 2>&1 || result=1
         deadline=$(( $(date +%s) + DETECTOR_LOCK_RELEASE_S ))
-        while [ "$result" -eq 0 ] && kill -0 "$DETECTOR_LOCK_CLIENT" 2>/dev/null; do
+        while [ "$result" -eq 0 ] && group_command_runs "$DETECTOR_LOCK_CLIENT" "$DETECTOR_LOCK_RESULT"; do
             [ "$(date +%s)" -lt "$deadline" ] || result=1
             sleep 0.2
         done
     fi
-    end_group "$DETECTOR_LOCK_CLIENT"
+    end_group "$DETECTOR_LOCK_CLIENT" "$DETECTOR_LOCK_RESULT"
     DETECTOR_LOCK_CLIENT=""
     DETECTOR_LOCK_BACKEND=""
     return "$result"

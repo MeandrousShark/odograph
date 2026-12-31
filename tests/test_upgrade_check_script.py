@@ -6,6 +6,7 @@ import re
 import socket
 import subprocess
 import sys
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -2957,6 +2958,64 @@ def test_a_stalled_lock_call_is_cut_off_and_cleanup_still_finishes(tmp_path, fau
     assert list(scratch.glob("upgrade_check.*")) == []
     with pytest.raises(ProcessLookupError):
         os.kill(int((tmp_path / "lock-holder").read_text()), 0)
+
+
+def _run_groups(tmp_path: Path, body: str) -> subprocess.CompletedProcess:
+    script = _bash_with_functions(
+        tmp_path, "groups.sh", ("supervise", "start_group", "group_command_runs", "end_group", "bounded"),
+        f'SCRATCH="$1"\n{body}')
+    return subprocess.run([str(script), str(tmp_path)], capture_output=True, text=True, timeout=20)
+
+
+def _assert_gone(pid: int) -> None:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    pytest.fail(f"process {pid} is still there")
+
+
+@pytest.mark.parametrize("child", ["sleep 30", "trap '' TERM; sleep 30"], ids=["plain", "ignores-term"])
+def test_a_bound_holds_when_the_command_leaves_a_child_on_its_output(tmp_path, child):
+    started = time.monotonic()
+    result = _run_groups(tmp_path, f'''
+leaves_a_child() {{ ({child}) & echo "$!" > "$SCRATCH/child"; echo answer; return "$1"; }}
+for status in 0 7; do
+    code=0
+    answer="$(bounded 5 leaves_a_child "$status")" || code=$?
+    echo "$answer $code"
+done''')
+    # Well before the bound: the command's own end is what counts.
+    assert time.monotonic() - started < 5
+    assert (result.returncode, result.stdout, result.stderr) == (0, "answer 0\nanswer 7\n", "")
+    _assert_gone(int((tmp_path / "child").read_text()))
+
+
+def test_a_bound_ends_the_whole_group_of_a_command_that_runs_on(tmp_path):
+    started = time.monotonic()
+    result = _run_groups(tmp_path, '''
+runs_on() { (trap '' TERM; sleep 30) & echo "$!" > "$SCRATCH/child"; echo partial; sleep 30; }
+if answer="$(bounded 1 runs_on)"; then exit 9; fi
+echo ended''')
+    assert time.monotonic() - started < 8
+    assert (result.returncode, result.stdout, result.stderr) == (0, "ended\n", "")
+    _assert_gone(int((tmp_path / "child").read_text()))
+
+
+def test_a_group_id_stays_the_drills_after_its_command_ended(tmp_path):
+    result = _run_groups(tmp_path, '''
+start_group "$SCRATCH/status" true
+while group_command_runs "$GROUP_PID" "$SCRATCH/status"; do sleep 0.05; done
+kill -0 -- "-$GROUP_PID" && echo reserved
+end_group "$GROUP_PID" "$SCRATCH/status"
+kill -0 -- "-$GROUP_PID" 2>/dev/null || echo released
+# Without its leader, a saved id may name a group the drill never started.
+kill() { [ "$1" = -0 ] || echo "signalled $*"; [ "$1" != -0 ]; }
+end_group "$GROUP_PID" "$SCRATCH/status"''')
+    assert (result.returncode, result.stdout, result.stderr) == (0, "reserved\nreleased\n", "")
 
 
 def test_manifest_comparison_ends_lines_at_newlines_only(tmp_path):
