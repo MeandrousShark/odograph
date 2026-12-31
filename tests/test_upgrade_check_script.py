@@ -115,6 +115,9 @@ def _install_repo(
     runner.parent.mkdir(parents=True)
     runner.write_text("DETECTOR_VERSION = 2  # v2: fixture\n")
     (repo / "app" / "db.py").write_text("DETECTOR_ADVISORY_LOCK_KEY = 0x6D696C6531  # fixture\n")
+    (repo / "app" / "application_roles.py").write_text('SOURCES = ("bootstrap.sql", "001_base.sql")\n')
+    (scripts_dir / "sql").mkdir()
+    (scripts_dir / "sql" / "bootstrap.sql").write_text("SELECT 1;\n")
     (scripts_dir / "trip_record.py").write_text(_FAKE_TRIP_RECORD)
     if owned_schema:
         for version in range(2, schema + 1):
@@ -259,7 +262,7 @@ printf 'project|compose|%s\n' "${COMPOSE_PROJECT_NAME-unset}" >> "$FAKE_LOG"
 published=
 while [ "${1-}" = "-f" ]; do
     [ "$#" -ge 2 ] || exit 90
-    case "$2" in compose.base-image.override.yml|compose.candidate-image.override.yml) published=1 ;; esac
+    case "$2" in compose.base-image.override.yml|compose.candidate-image.override.yml) published="$2" ;; esac
     if [ "$2" = "compose.candidate-image.override.yml" ]; then
         cp "$2" "$FAKE_OVERRIDE_CAPTURE"
     fi
@@ -329,9 +332,10 @@ case "${1-}" in
     down|stop|start)
         ;;
     run)
-        case "$original" in *" run --rm --no-deps -T app python -c "*odograph-app-files*)
+        case "$original" in *" run --name ${COMPOSE_PROJECT_NAME}-image-check --no-deps -T app python -c "*odograph-app-files*)
             image="$PWD"
             [ -n "$published" ] || image="$(cat "$FAKE_APP_IMAGE")"
+            sed -n "s/^ *image: '\(.*\)'$/\1/p" ${published:+"$published"} /dev/null > "$FAKE_CHECKED_IMAGE"
             cd "$image" && exec python3 -c "${!#}"
         ;; esac
         [ "$original" = "${original%% run *} run --rm --no-deps -T app python - QA-IPHONE test" ] || exit 95
@@ -548,6 +552,12 @@ if [ "${1-}" = ps ]; then
     printf '%s\n' db-container
     exit 0
 fi
+# A container and an image both answer with the identity of the image's name.
+case "$*" in
+    "inspect --format {{.Image}} "*-image-check) echo "${FAKE_RESOLVED_IMAGE:-id of $(cat "$FAKE_CHECKED_IMAGE")}"; exit 0 ;;
+    "image inspect --format {{.Id}} "*) echo "id of ${!#}"; exit 0 ;;
+    "rm -f "*-image-check) exit 0 ;;
+esac
 if [ "${1-}" = volume ] && [ "${FAKE_VOLUME_FAILURE:-}" = 1 ] && [ -f "$FAKE_DB_EVENTS" ]; then
     if [ "$(wc -l < "$FAKE_DB_EVENTS")" -ge 2 ]; then
         case "${2-}" in
@@ -774,6 +784,8 @@ def _run(
         "FAKE_SIGNUP_EMAIL": str(tmp_path / "signup-email"),
         "FAKE_VERSION_READS": str(tmp_path / "version-reads"),
         "FAKE_APP_IMAGE": str(tmp_path / "app-image"),
+        "FAKE_CHECKED_IMAGE": str(tmp_path / "checked-image"),
+        "FAKE_SPENT_TOKENS": str(tmp_path / "spent-tokens"),
         "FAKE_ISSUANCE_SCRIPT": str(tmp_path / "issuance.py"),
         "FAKE_DB_EVENTS": str(tmp_path / "db-events"),
         "FAKE_ACTIVE_DB": str(tmp_path / "active-db"),
@@ -2030,6 +2042,54 @@ def test_published_base_image_is_used_without_build_for_restore_and_rollback(tmp
     assert all("compose.base-image.override.yml" in line for line in base_up)
     assert all("--build" not in line for line in base_up)
     assert any("--no-build app" in line for line in base_up)
+
+
+def test_drill_fails_when_compose_resolves_another_image_than_the_published_one(tmp_path):
+    repo, base_ref, candidate_ref = _install_repo(tmp_path, modern_auth=True)
+    result, log, _, _ = _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref,
+               "--base-image", "registry.example.test/odograph@sha256:" + "a" * 64],
+        tmp_path, fail_up=False, modern_auth=True, extra_env={"FAKE_RESOLVED_IMAGE": "id of another image"},
+    )
+    assert result.returncode != 0
+    assert "[FAIL] step 5: the app image the restore would use is not the published base release image" in result.stderr
+    # Only the check of the archive ran, not the restore.
+    assert len([line for line in log.read_text().splitlines() if line.startswith("child|restore|")]) == 1
+
+
+def _app_files_program() -> str:
+    [program] = re.findall(r"^APP_FILES_DIGEST='(.*?)'$", UPGRADE_SCRIPT.read_text(), re.M | re.S)
+    return program
+
+
+def test_app_image_digest_covers_every_file_a_restore_runs(tmp_path):
+    root = UPGRADE_SCRIPT.parents[1]
+    copied = {path for line in (root / "Dockerfile").read_text().replace("\\\n", " ").splitlines()
+              if line.startswith("COPY ") for path in line.split()[1:-1]}
+    # The trial's seed script is in the image, but no restore runs it.
+    assert {"app/", "scripts/sql/account_bootstrap.sql", "scripts/dev_seed.py"} <= copied
+    files = sorted(path for path in copied - {"scripts/dev_seed.py"} if not path.endswith("/"))
+    for path in files:
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_bytes((root / path).read_bytes())
+    for path in ("app/db.py", "app/application_roles.py", "migrations/001_init.sql", "static/app.css"):
+        (tmp_path / path).parent.mkdir(exist_ok=True)
+        (tmp_path / path).write_text((root / "app/application_roles.py").read_text())
+        files.append(path)
+
+    def digest() -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-c", _app_files_program()], cwd=tmp_path,
+                              capture_output=True, text=True, timeout=20)
+
+    whole = digest()
+    assert whole.returncode == 0 and re.fullmatch(r"odograph-app-files [0-9a-f]{64}\n", whole.stdout), whole.stderr
+    for path in files:
+        content = (tmp_path / path).read_bytes()
+        (tmp_path / path).write_bytes(content + b"# changed\n")
+        assert digest().stdout != whole.stdout, path
+        (tmp_path / path).write_bytes(content)
+    (tmp_path / "scripts/sql/oidc_methods.sql").unlink()
+    assert digest().returncode != 0
 
 
 @pytest.mark.parametrize("frontend", ["docker", "podman"])

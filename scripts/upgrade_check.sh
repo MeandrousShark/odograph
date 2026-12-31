@@ -540,6 +540,7 @@ cleanup() {
             compose_in "$BASE_DIR" down >/dev/null 2>&1 || true
         fi
     fi
+    "$runtime" rm -f "${PROJECT}-image-check" >/dev/null 2>&1 || true
     remove_stamp_volumes || true
     remove_stamp_images || true
     rm -rf -- "$SCRATCH"
@@ -575,21 +576,31 @@ run_install_script() {
     (cd "$dir" && COMPOSE_FILE="$compose_files" COMPOSE_PATH_SEPARATOR=: COMPOSE_CMD="$compose_cmd" "$@")
 }
 
-# Prints one digest over the app code, migrations and static files below the
-# current directory, which is laid out alike in a checkout and in the image.
-APP_FILES_DIGEST='import hashlib, pathlib
+# Prints one digest over the files below the current directory that the app
+# image holds and a restore may use. They are laid out alike in a checkout and
+# in the image: the code, migrations, static files and locked requirements, and
+# the SQL that role recovery reads, which the code names.
+APP_FILES_DIGEST='import hashlib, pathlib, re
+paths = [path for root in ("app", "migrations", "static") for path in sorted(pathlib.Path(root).rglob("*"))
+         if path.is_file() and "__pycache__" not in path.parts]
+paths += sorted(pathlib.Path(".").glob("requirements.*"))
+roles = pathlib.Path("app/application_roles.py")
+if roles.exists():
+    names = set(re.findall(r"\"([a-z]\w*\.sql)\"", roles.read_text()))
+    paths += [pathlib.Path("scripts/sql", name) for name in sorted(names)]
 digest = hashlib.sha256()
-for root in ("app", "migrations", "static"):
-    for path in sorted(pathlib.Path(root).rglob("*")):
-        if path.is_file() and "__pycache__" not in path.parts:
-            digest.update(f"{path}\0{hashlib.sha256(path.read_bytes()).hexdigest()}\n".encode())
+for path in paths:
+    digest.update(f"{path}\0{hashlib.sha256(path.read_bytes()).hexdigest()}\n".encode())
 print("odograph-app-files", digest.hexdigest())'
 
 # A restore runs the app image and never builds it, and source builds of base
 # and candidate share one tag. This builds the checkout's own image and fails
-# unless the image Compose would run holds that checkout's files.
+# unless the image Compose runs holds that checkout's files. A published image
+# must also be the very image that was asked for. The container is kept until
+# its image was read, since only it shows what Compose resolved.
 prepare_app_image() {
     local step="$1" dir="$2" release="$3" published="$CANDIDATE_IMAGE" expected output found
+    local container="${PROJECT}-image-check" wanted="" resolved=""
     [ "$dir" != "$BASE_DIR" ] || published="$BASE_IMAGE"
     if [ -z "$published" ]; then
         compose_dir "$dir" build app >/dev/null \
@@ -597,12 +608,25 @@ prepare_app_image() {
     fi
     expected="$(cd "$dir" && python3 -c "$APP_FILES_DIGEST")" \
         || step_fail "$step: could not read the $release app files"
-    output="$(compose_dir "$dir" run --rm --no-deps -T app python -c "$APP_FILES_DIGEST")" \
+    output="$(compose_dir "$dir" run --name "$container" --no-deps -T app python -c "$APP_FILES_DIGEST")" \
         || step_fail "$step: could not read the files of the $release app image"
+    if [ -n "$published" ]; then
+        resolved="$("$runtime" inspect --format '{{.Image}}' "$container")" \
+            || step_fail "$step: could not read which image Compose ran for the $release"
+        wanted="$("$runtime" image inspect --format '{{.Id}}' "$published")" \
+            || step_fail "$step: could not read the identity of the published $release image"
+    fi
+    # The client can return just before the runtime counts the container as over.
+    "$runtime" rm -f "$container" >/dev/null \
+        || step_fail "$step: could not remove the container that read the $release app image"
     found="$(awk '$1 == "odograph-app-files"' <<< "$output")"
     [ "$found" = "$expected" ] \
         || step_fail "$step: the app image the restore would use is not the $release's"
-    step_pass "$step: the restore uses the $release app image"
+    if [ -n "$published" ]; then
+        [ -n "$wanted" ] && [ "$resolved" = "$wanted" ] \
+            || step_fail "$step: the app image the restore would use is not the published $release image"
+    fi
+    step_pass "$step: the restore uses the $release app image${published:+, $published}"
 }
 
 db_query() {
