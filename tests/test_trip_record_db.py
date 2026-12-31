@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import struct
 import subprocess
 import sys
 from datetime import datetime, timedelta
@@ -43,8 +44,8 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
 """
 
 
-def _capture(mode, directory, name, *command):
-    env = {**os.environ, "DATABASE_URL": TEST_DB, "SESSION_SECRET": "x" * 64,
+def _capture(mode, directory, name, *command, **extra):
+    env = {**os.environ, **extra, "DATABASE_URL": TEST_DB, "SESSION_SECRET": "x" * 64,
            "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}"}
     return subprocess.run(
         [sys.executable, "scripts/trip_record.py", mode, "--dir", str(directory), "--name", name, "--", *command],
@@ -92,6 +93,13 @@ def test_captures_cover_every_account_and_reuse_the_report(tmp_path):
     psql = tmp_path / "psql.py"
     psql.write_text(_PSQL)
     records = tmp_path / "records"
+    # Python zone rules that differ from the database's: here the zone is UTC.
+    zones = tmp_path / "zones"
+    (zones / "America").mkdir(parents=True)
+    stamp = b"TZif2" + bytes(15)
+    utc = (stamp + struct.pack(">6l", 0, 0, 0, 0, 1, 4) + struct.pack(">lbb", 0, 0, 0) + b"UTC\0") * 2 + b"\nUTC0\n"
+    for key in ("UTC", TZ.key):
+        (zones / key).write_bytes(utc)
 
     async def run():
         raw = make_pool(TEST_DB)
@@ -113,13 +121,14 @@ def test_captures_cover_every_account_and_reuse_the_report(tmp_path):
                 await asyncio.to_thread(_capture, "trips", records, "hidden", sys.executable, str(psql),
                                         "odograph_runtime"),
                 await asyncio.to_thread(_capture, "figures", records, "all", "env"),
+                await asyncio.to_thread(_capture, "figures", records, "other-rules", "env", PYTHONTZPATH=str(zones)),
             ]
             return late, data, results
         finally:
             await reset_db(raw)
             await raw.close()
 
-    late, data, (trips, hidden, figures) = asyncio.run(run())
+    late, data, (trips, hidden, figures, other_rules) = asyncio.run(run())
 
     assert trips.returncode == 0, trips.stderr
     lines = (records / "all.trips").read_text().splitlines()
@@ -147,3 +156,9 @@ def test_captures_cover_every_account_and_reuse_the_report(tmp_path):
     expected = [[cell for cell in row if cell is not None] for row in book["Summary"].iter_rows(values_only=True)]
     assert years[1]["summary"] == expected
     assert ["Business miles", 10.0] in expected
+
+    # The report's own zone rules choose the years, not the database's.
+    assert other_rules.returncode == 0, other_rules.stderr
+    years = [json.loads(line) for line in (records / "other-rules.figures").read_text().splitlines()]
+    assert [row["year"] for row in years] == [2024, 2025, 2026]
+    assert ["Business miles", 10.0] in years[2]["summary"]

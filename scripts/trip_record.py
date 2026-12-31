@@ -118,6 +118,7 @@ from types import SimpleNamespace
 from openpyxl import load_workbook
 
 from app.account_context import AccountPool, AccountPrincipal, account_id, control_connection
+from app.account_settings import load_account_settings
 from app.account_work import report_account_work
 from app.application_roles import application_role_pools
 from app.capacity import AdmissionManager
@@ -174,15 +175,16 @@ async def main():
             accounts = await cur.fetchall()
         for *binding, email in accounts:
             pool = AccountPool(pools.runtime, AccountPrincipal(*binding))
+            # The report puts a trip in the year Python's zone rules give, which
+            # can differ from the database's.
             async with pool.connection() as conn:
+                timezone = (await load_account_settings(conn)).display_tz
                 cur = await conn.execute(
-                    "SELECT DISTINCT s.display_tz, extract(year FROM t.started_at AT TIME ZONE s.display_tz)::int "
-                    "FROM trips t JOIN account_settings s ON s.account_id = t.account_id "
-                    "WHERE t.account_id = %s ORDER BY 2", (account_id(conn),))
-                years = await cur.fetchall()
-            for timezone, year in years:
+                    "SELECT started_at FROM trips WHERE account_id = %s", (account_id(conn),))
+                years = {started_at.astimezone(timezone).year for started_at, in await cur.fetchall()}
+            for year in sorted(years):
                 rows = await summary(cfg, capacity, pools, pool, year)
-                print("year", json.dumps({"account_id": binding[0], "account": email, "timezone": timezone,
+                print("year", json.dumps({"account_id": binding[0], "account": email, "timezone": timezone.key,
                                           "year": year, "summary": rows}))
                 count += 1
     print("end", count)
