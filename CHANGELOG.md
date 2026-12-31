@@ -11,10 +11,10 @@ reproduced here.
 
 ### Added
 
-- `scripts/trip_record.py` compares every trip, linked expense and yearly
-  report total before and after an upgrade, on any install.
+- `scripts/trip_record.py` compares trips with their linked expenses, and the
+  yearly report totals of enabled accounts, before and after an upgrade.
   `scripts/rehearse_upgrade.sh` uses it to report how many trips an upgrade
-  would change.
+  would change; it does not compare report totals.
 
 ### Changed
 
@@ -23,8 +23,8 @@ reproduced here.
   before anything changes. Upgrade to the newest 1.x release first; see
   [Upgrading to 2.0](docs/upgrading.md#upgrading-to-20).
 - A database or backup is also refused when it has a migration this release
-  does not know, a gap in its record of migrations, or data but no such
-  record. The message says which, and what to do.
+  does not know, a damaged record of migrations, or data but no such record.
+  The message says which, and what to do.
 - **Portable JSON exports must come from 1.9.1 or later.** To use an older
   one, import it into an empty account on the newest 1.x release and export it
   again there. An export from a newer release is refused with the advice to

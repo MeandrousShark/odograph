@@ -172,6 +172,13 @@ upgrades by downloading the new release's `compose.yaml` asset instead, as
 anything older, first upgrade to the newest 1.x release, start it once and
 check that it is healthy, then take a new backup and upgrade that to 2.0.
 
+Then follow [Pin an exact release](#pin-an-exact-release) for the 2.0
+release. An install that follows `v1` stops following it first, since `v1`
+never points at 2.x: after the backup, remove the `image:` and `pull_policy:`
+lines for `app` from `compose.override.yaml`. From then on it is a pinned
+install, also where [Database image changes](#database-image-changes) asks
+which kind you have, so leave out `--track v1`.
+
 The same limit applies to what you bring to a 2.0 install:
 
 - **Database backups** must come from 1.9.1 or later. The restore script
@@ -181,14 +188,20 @@ The same limit applies to what you bring to a 2.0 install:
   [Taking data out](usage.md#taking-data-out) for converting an older one.
 
 An upgrade in place keeps you signed in. Restoring a backup signs out every
-browser and app, as [always](backups.md#restoring).
+browser and app, as [always](backups.md#restoring). That includes an upgrade
+that [restores into a fresh database](#upgrading-the-postgis-database-image).
 
 To see whether an upgrade would change any of your trips, run
 `scripts/rehearse_upgrade.sh` on a backup first. It compares every trip and
 its linked expenses before and after, and reports how many differ in each
-field. Pass `--keep` to keep the details, which are personal data.
-`scripts/trip_record.py --help` explains how to make the same comparison, and
-one of the yearly report totals, on other installs.
+field. Pass `--keep` to keep the details. It leaves the whole rehearsal behind,
+with a running copy of your database and raw logs, so remove it when you are
+done.
+
+The rehearsal does not compare yearly report totals.
+`scripts/trip_record.py --help` explains how to capture those yourself, for
+every enabled account and each year with a trip, and how to compare trips on
+an install the rehearsal cannot run on.
 
 ## What happens on its own
 
@@ -199,8 +212,8 @@ one of the yearly report totals, on other installs.
 - **Databases a release does not support are refused** before anything
   changes. Since 1.0, an image refuses to start against a database a newer
   release has migrated. 2.0 also refuses one older than 1.9.1, one with a
-  migration it does not know or a gap in its record of migrations, and one
-  that holds data but no such record. The message names what was found and
+  migration it does not know, one whose record of migrations is damaged, and
+  one that holds data but no such record. The message names what was found and
   what to do.
 - **Detector version changes**, below.
 

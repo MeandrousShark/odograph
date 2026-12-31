@@ -299,8 +299,9 @@ and at the revision and selects one of three modes:
 A probe that fails stops the drill. The comparison reads the literal image
 line, so keep the `db` image a literal reference. Besides both
 preflight modes, it runs on pull requests that change the app, migrations, the
-Compose files, the Dockerfile, the drill and the scripts it calls, the bases
-file, the backup or restore scripts, or the workflow itself.
+Compose files, the Dockerfile, the drill script, the identity probe, the seed
+and trip record scripts, `scripts/sql/`, the bases file, the backup or restore
+scripts, or the workflow itself.
 To drill any branch or tag on demand:
 
 ```sh
