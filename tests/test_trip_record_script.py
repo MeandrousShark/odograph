@@ -167,6 +167,20 @@ def test_compare_keeps_summary_rows_that_share_a_name(tmp_path):
     assert "  By vehicle: Total: 1\n  Miles: 1\n" in result.stdout
 
 
+def test_compare_tells_a_repeated_name_from_a_numbered_one(tmp_path):
+    for name, second in (("before", "Car"), ("after", "Car (2)")):
+        rows = [["Title"], [], ["Miles", 1], [], ["By vehicle", "Total"], ["Car", 1], [second, 2]]
+        _capture(tmp_path, name, years=[{**_YEAR, "summary": rows}])
+    result = _run("compare", "--dir", tmp_path / "records", "before", "after")
+    assert result.returncode == 1, result.stderr
+
+
+def test_output_after_the_last_line_is_ignored(tmp_path):
+    result = _run("trips", "--dir", tmp_path / "records", "--name", "before", "--",
+                  *_source(tmp_path, "end 0", end="\nnotice"))
+    assert result.returncode == 0, result.stderr
+
+
 def test_compare_refuses_captures_that_do_not_pair(tmp_path):
     _capture(tmp_path, "before", years=[_YEAR])
     _capture(tmp_path, "after")

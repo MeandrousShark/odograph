@@ -346,11 +346,12 @@ def run_command(records: Records, capture: str, command: list[str], text: str,
         raise RecordError(f"could not run {command[0]}: {exc.strerror}") from None
     lines = []
     try:
-        for line in result.stdout.decode().split("\n"):
+        *whole, _ = result.stdout.decode().split("\n")
+        for line in whole:
             kind, _, value = line.rstrip("\r").partition(" ")
             if kind in (*kinds, "end"):
                 lines.append((kind, value))
-        complete = result.stdout.endswith(b"\n") and bool(lines) and lines[-1] == ("end", str(len(lines) - 1))
+        complete = bool(lines) and lines[-1] == ("end", str(len(lines) - 1))
     except UnicodeDecodeError:
         complete = False
     if result.returncode != 0 or not complete:
@@ -478,8 +479,8 @@ def reshape_rows(rows: list[dict]) -> dict[str, dict]:
     return numbered
 
 
-def summary_figures(rows: list[list]) -> dict[tuple[str, str], object]:
-    """The Summary sheet as {(field, row name): value}. Blank rows separate its
+def summary_figures(rows: list[list]) -> dict[tuple[str, str, int], object]:
+    """The Summary sheet as {(field, row name, copy): value}. Blank rows separate its
     blocks: the title, the headline figures, then tables and lists of
     sentences under a heading."""
     blocks: list[list[list]] = [[]]
@@ -488,14 +489,13 @@ def summary_figures(rows: list[list]) -> dict[tuple[str, str], object]:
             blocks[-1].append(row)
         elif blocks[-1]:
             blocks.append([])
-    figures: dict[tuple[str, str], object] = {}
+    figures: dict[tuple[str, str, int], object] = {}
 
     def add(field: str, name: str, value: object) -> None:
-        key, copy = (field, name), 1
-        while key in figures:
+        copy = 1
+        while (field, name, copy) in figures:
             copy += 1
-            key = (field, f"{name} ({copy})")
-        figures[key] = value
+        figures[field, name, copy] = value
 
     for label, *values in blocks[1] if len(blocks) > 1 else []:
         add(label, "", values)
@@ -510,7 +510,7 @@ def summary_figures(rows: list[list]) -> dict[tuple[str, str], object]:
             elif heading is None:
                 heading = row[0]
             else:
-                figures.setdefault((heading, ""), []).append(row[0])
+                figures.setdefault((heading, "", 1), []).append(row[0])
     return figures
 
 
@@ -524,7 +524,7 @@ def comparable(kind: str, rows: dict[str, list[dict]]) -> dict[str, dict[str, di
         }
     return {"account years": {
         f"account {row['account_id']} year {row['year']}": {
-            ("Time zone", ""): row["timezone"], **summary_figures(row["summary"])}
+            ("Time zone", "", 1): row["timezone"], **summary_figures(row["summary"])}
         for row in rows[YEAR_SECTION]}}
 
 
@@ -543,7 +543,8 @@ def compare_rows(title: str, before: dict, after: dict, details: list[str]) -> b
                       for side in (old, new)]
             if values[0] == values[1]:
                 continue
-            label, row = field if isinstance(field, tuple) else (field, "")
+            label, row, copy = (*field, 1)[:3] if isinstance(field, tuple) else (field, "", 1)
+            row += f" copy {copy}" if copy > 1 else ""
             fields[label] += 1
             details.append(f"{title}: {key}: {label}{f' [{row}]' if row else ''}: {values[0]} -> {values[1]}")
     print(f"{title}: {len(before)} before, {len(after)} after, {len(lost)} only before, "
