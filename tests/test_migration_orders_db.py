@@ -4,6 +4,8 @@
 apply a 1.x migration first, as a 1.x release did, or last, when 2.0 learns it
 after its own. A change that brings a 1.x migration to this line adds a row to
 ORDERS with its number and None: the shipped files then run in both orders.
+Data is compared only where rows exist, so that change also seeds in SEED every
+table and kind of row its migration touches.
 
 Set TEST_DATABASE_URL only to a throwaway Postgres/PostGIS instance -- the
 target database's public schema is dropped and recreated.
@@ -41,6 +43,7 @@ CREATE TABLE public.synthetic_reference (id int PRIMARY KEY, label text NOT NULL
 ALTER TABLE public.synthetic_reference OWNER TO odograph_migrate;
 GRANT SELECT ON public.synthetic_reference TO odograph_runtime;
 INSERT INTO public.synthetic_reference VALUES (1, 'late');
+INSERT INTO public.places (account_id, name, kind, geom) SELECT account_id, 'Late', 'other', geom FROM public.places;
 """,
     "100_synthetic.sql": """-- migration-class: rewrite
 ALTER TABLE public.trips ADD COLUMN synthetic_basis text NOT NULL DEFAULT 'detected';
@@ -49,10 +52,41 @@ ALTER TABLE public.trips ADD CONSTRAINT trips_synthetic_basis_known
     CHECK (synthetic_basis IN ('detected', 'manual'));
 """,
 }
+# Each file sets its own value, so the one applied last wins: a statement, then
+# what 053 and 100 put in it.
+CONFLICTS = (
+    ("ALTER TABLE public.trips SET (fillfactor = {})", 70, 90),
+    ("COMMENT ON TABLE public.trips IS '{}'", "late", "main"),
+    ('ALTER TABLE public.places ALTER COLUMN name TYPE text COLLATE "{}"', "C", "POSIX"),
+    ("ALTER DEFAULT PRIVILEGES IN SCHEMA public {} pg_monitor",
+     "GRANT SELECT ON TABLES TO", "REVOKE SELECT ON TABLES FROM"),
+    ("{} pg_monitor", "GRANT USAGE ON SCHEMA odograph_service TO", "REVOKE USAGE ON SCHEMA odograph_service FROM"),
+    ("ALTER SEQUENCE public.places_id_seq INCREMENT BY {}", 2, 3),
+    ("ALTER SEQUENCE public.trips_id_seq RESTART WITH {}", 500, 900),
+    ("UPDATE public.trips SET purpose = '{}' WHERE source = 'detected'", "late", "main"),
+    ("UPDATE public.places SET name = '{}'", "late", "main"),
+    ("UPDATE public.vehicles SET name = '{}'", "late", "main"),
+    ("UPDATE public.tracking_devices SET label = '{}'", "late", "main"),
+    ("UPDATE public.points SET trigger = '{}'", "late", "main"),
+    ("UPDATE public.stays SET point_count = {}", 2, 3),
+    ("UPDATE public.raw_messages SET payload = to_jsonb({})", 2, 3),
+    ("UPDATE public.detector_state SET detector_version = {}", 2, 3),
+    ("UPDATE public.trip_boundary_overrides SET range_end = '2026-06-03T{}Z'", "12:00", "13:00"),
+    ("UPDATE public.trip_warning_acks SET acknowledged_at = '2026-06-0{}T00:00Z'", 5, 6),
+    ("UPDATE public.expenses SET notes = '{}'", "late", "main"),
+    ("UPDATE public.odometer_readings SET note = '{}'", "late", "main"),
+    ("UPDATE public.geocode_cache SET address = '{}'", "late", "main"),
+)
 CONFLICTING = {
-    "053_synthetic.sql": "-- migration-class: rewrite\nUPDATE public.trips SET notes = notes || ' late';\n",
-    "100_synthetic.sql": SYNTHETIC["100_synthetic.sql"],
+    "053_synthetic.sql": "-- migration-class: rewrite\n" + "".join(
+        statement.format(value) + ";\n" for statement, value, _ in CONFLICTS),
+    "100_synthetic.sql": SYNTHETIC["100_synthetic.sql"] + "".join(
+        statement.format(value) + ";\n" for statement, _, value in CONFLICTS),
 }
+SEEN = {"relations", "columns", "comments", "default privileges", "schemas", "sequences"} | {
+    f"rows of {table}" for table in (
+        "trips", "places", "vehicles", "tracking_devices", "points", "stays", "raw_messages", "detector_state",
+        "trip_boundary_overrides", "trip_warning_acks", "expenses", "odometer_readings", "geocode_cache")}
 # The 1.x migration that joins late, and synthetic files to use in place of the
 # shipped ones after the floor.
 ORDERS = {"synthetic": (53, SYNTHETIC)}
@@ -60,11 +94,37 @@ ORDERS = {"synthetic": (53, SYNTHETIC)}
 # own in app/application_roles.py.
 SYNTHETIC_REFERENCE_TABLES = ("synthetic_reference",)
 
-SEED = (
-    "INSERT INTO trips (account_id, device, source, started_at, ended_at, distance_m, purpose, notes) VALUES "
-    "(41, 'manual', 'manual', '2026-06-01T10:00Z', '2026-06-01T11:00Z', 1000, ' Client ', 'first'), "
-    "(41, 'manual', 'manual', '2026-06-02T10:00Z', '2026-06-02T11:00Z', 2000, NULL, NULL)"
-)
+SEED = """
+INSERT INTO tracking_devices (account_id, label) VALUES (41, 'phone');
+INSERT INTO places (account_id, name, kind, geom) VALUES (41, 'Home', 'home', 'SRID=4326;POINT(-122 47)');
+INSERT INTO trips (account_id, device, source, started_at, ended_at, distance_m, purpose, notes) VALUES
+    (41, 'manual', 'manual', '2026-06-01T10:00Z', '2026-06-01T11:00Z', 1000, ' Client ', 'first'),
+    (41, 'manual', 'manual', '2026-06-02T10:00Z', '2026-06-02T11:00Z', 2000, NULL, NULL);
+INSERT INTO trips (account_id, device, tracking_device_id, source, started_at, ended_at, distance_m,
+                   start_geom, start_place_id, vehicle_id)
+    SELECT 41, 'phone', d.id, 'detected', '2026-06-03T10:00Z', '2026-06-03T11:00Z', 3000, p.geom, p.id, 1
+    FROM tracking_devices d, places p;
+INSERT INTO points (account_id, device, tracking_device_id, trip_id, recorded_at, geom)
+    SELECT account_id, device, tracking_device_id, id, unnest(ARRAY[started_at, ended_at]), start_geom
+    FROM trips WHERE source = 'detected';
+INSERT INTO stays (account_id, device, tracking_device_id, started_at, ended_at, centroid, point_count)
+    SELECT account_id, device, tracking_device_id, ended_at, ended_at, start_geom, 1
+    FROM trips WHERE source = 'detected';
+INSERT INTO raw_messages (account_id, tracking_device_id, payload) SELECT 41, id, '1' FROM tracking_devices;
+INSERT INTO detector_state (account_id, tracking_device_id) SELECT 41, id FROM tracking_devices
+    ON CONFLICT DO NOTHING;
+INSERT INTO trip_boundary_overrides (account_id, device, tracking_device_id, kind, range_start, range_end)
+    SELECT account_id, device, tracking_device_id, 'suppress', started_at, ended_at
+    FROM trips WHERE source = 'detected';
+INSERT INTO trip_warning_acks (account_id, trip_id, kind, trip_started_at, trip_ended_at)
+    SELECT account_id, id, 'recording_gap', started_at, ended_at FROM trips WHERE source = 'detected';
+INSERT INTO expenses (account_id, vehicle_id, trip_id, incurred_on, category, amount, treatment)
+    SELECT account_id, vehicle_id, id, '2026-06-03', 'fuel', 5, 'fully_business'
+    FROM trips WHERE source = 'detected';
+INSERT INTO odometer_readings (account_id, vehicle_id, recorded_at, odometer_m)
+    VALUES (41, 1, '2026-06-01T09:00Z', 5000);
+INSERT INTO geocode_cache (account_id, lat, lon, address) VALUES (41, 47, -122, 'Home');
+"""
 
 NOT_AN_EXTENSIONS = (
     "NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = {catalog}::regclass "
@@ -81,12 +141,23 @@ def _acl(column):
 # Columns have no position here: it follows the order of the migrations, and
 # nothing may depend on it.
 CATALOGS = {
+    "schemas": f"SELECT nspname, pg_get_userbyid(nspowner), {_acl('nspacl')} FROM pg_namespace "
+               "WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'",
+    "default privileges": "SELECT pg_get_userbyid(defaclrole), defaclnamespace::regnamespace::text, defaclobjtype, "
+                          f"{_acl('defaclacl')} FROM pg_default_acl",
+    # Objects made after the server's own.
+    "comments": "SELECT pg_describe_object(classoid, objoid, objsubid), description FROM pg_description "
+                "WHERE objoid >= 16384",
+    "sequences": "SELECT c.oid::regclass::text, s.seqtypid::regtype::text, s.seqstart, s.seqincrement, s.seqmin, "
+                 "s.seqmax, s.seqcache, s.seqcycle FROM pg_sequence s JOIN pg_class c ON c.oid = s.seqrelid "
+                 "WHERE c.relnamespace::regnamespace::text IN " + OURS,
     "relations": "SELECT c.oid::regclass::text, c.relkind, pg_get_userbyid(c.relowner), c.relrowsecurity, "
-                 f"c.relforcerowsecurity, {_acl('c.relacl')}, "
+                 f"c.relforcerowsecurity, c.reloptions, {_acl('c.relacl')}, "
                  "CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid) END "
                  "FROM pg_class c WHERE c.relnamespace::regnamespace::text IN " + OURS,
     "columns": "SELECT c.oid::regclass::text, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, "
-               f"a.attidentity, a.attgenerated, pg_get_expr(ad.adbin, ad.adrelid), {_acl('a.attacl')} "
+               "a.attidentity, a.attgenerated, a.attcollation::regcollation::text, pg_get_expr(ad.adbin, ad.adrelid), "
+               f"{_acl('a.attacl')} "
                "FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid "
                "LEFT JOIN pg_attrdef ad ON ad.adrelid = c.oid AND ad.adnum = a.attnum "
                "WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind <> 'i' "
@@ -105,11 +176,16 @@ CATALOGS = {
 }
 
 
+async def _sequence_position(conn, name):
+    return await (await conn.execute(f"SELECT last_value, is_called FROM {name}")).fetchone()
+
+
 async def _state(conn):
     """Every catalog entry and row, with this transaction's own time and id masked."""
     state = {}
     for name, query in CATALOGS.items():
         state[name] = sorted(await (await conn.execute(query)).fetchall(), key=repr)
+    state["sequences"] = [(*row, *await _sequence_position(conn, row[0])) for row in state["sequences"]]
     now, xid = await (await conn.execute(
         "SELECT to_jsonb(now())::text, '\"transaction_id\": \"' || pg_current_xact_id() || '\"'")).fetchone()
     tables = await (await conn.execute(
@@ -125,6 +201,12 @@ async def _end_state(pool, stages):
     """Start a release with each stage's files in turn, then undo it all."""
     async with migration_connection(pool) as conn:
         async with conn.transaction(force_rollback=True):
+            # A draw from a sequence outlives a rollback, unless the transaction
+            # first gives the sequence new storage of its own.
+            for (name,) in await (await conn.execute("SELECT seqrelid::regclass::text FROM pg_sequence")).fetchall():
+                position = await _sequence_position(conn, name)
+                await conn.execute(f"ALTER SEQUENCE {name} RESTART")
+                await conn.execute("SELECT setval(%s, %s, %s)", (name, *position))
             for paths in stages:
                 known = {db_module._migration_version(path) for path in paths}
                 check_ledger(await read_ledger(conn), known)
@@ -186,7 +268,9 @@ def test_a_1x_migration_ends_the_same_before_and_after_the_2_0_ones(monkeypatch,
 
             # The comparison sees an order that matters.
             first, last = await _both_orders(pool, tmp_path, 53, CONFLICTING)
-            assert [part for part in first if first[part] != last[part]] == ["rows of trips"]
+            assert {part for part in first if first[part] != last[part]} == SEEN
+            assert {row[0] for row in set(first["sequences"]) ^ set(last["sequences"])} == {
+                "places_id_seq", "trips_id_seq"}
 
             async with pool.connection() as conn:
                 await conn.execute("INSERT INTO schema_migrations (version) VALUES (%s)", (late,))
