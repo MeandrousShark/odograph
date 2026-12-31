@@ -427,6 +427,7 @@ HANDLED_BEFORE=""
 UNKNOWN_AFTER="not checked"
 RAW_LOGS_SAVED=0
 TRIP_RECORD_RESULT="not compared"
+TRIP_RECORD_CAPTURED=0
 
 add_finding() { FINDINGS+=("$1"); }
 step_pass() { echo "[PASS] $1"; }
@@ -756,19 +757,13 @@ capture_trip_record() {
 
 # The detector starts with the candidate and may rightly change trips, so a
 # difference is a note and not a failure. Only counts by field are kept for the
-# summary.
+# summary. An archive with a first capture must give a second one.
 compare_trip_record() {
     local status=0
-    [ -f "$SCRATCH/trip-records/before.trips" ] || return 0
-    capture_trip_record after "$1" || status=$?
-    case "$status" in
-        0) ;;
-        3) return 0 ;;
-        *) return 1 ;;
-    esac
+    [ "$TRIP_RECORD_CAPTURED" -eq 1 ] || return 0
+    capture_trip_record after "$1" || return 1
     python3 "$REPO_ROOT/scripts/trip_record.py" compare --dir "$SCRATCH/trip-records" before after \
         > "$STATE_DIR/trip-record-output.txt" || status=$?
-    sed '/^details: /d' "$STATE_DIR/trip-record-output.txt" > "$STATE_DIR/trip-record.txt"
     case "$status" in
         0) TRIP_RECORD_RESULT="no difference" ;;
         1)
@@ -777,6 +772,7 @@ compare_trip_record() {
             ;;
         *) return 1 ;;
     esac
+    sed '/^details: /d' "$STATE_DIR/trip-record-output.txt" > "$STATE_DIR/trip-record.txt"
 }
 
 container_id_for() {
@@ -1109,9 +1105,9 @@ step_before() {
         || step_fail "step 5: could not count restored rows"
     capture_trip_record before "$LEDGER_BEFORE" || status=$?
     case "$status" in
-        0) ;;
+        0) TRIP_RECORD_CAPTURED=1 ;;
         3) TRIP_RECORD_RESULT="not compared (the archive is older than the trip record reads)" ;;
-        *) step_fail "step 5: could not capture the restored trip record" ;;
+        *) step_fail "step 5: could not capture the restored trip record (--keep leaves what the command printed in the scratch directory)" ;;
     esac
     read_candidate_contract || step_fail "step 5: could not read the candidate contract table list"
 
@@ -1273,7 +1269,7 @@ step_after() {
         || step_fail "step 7: could not list public relations after startup"
     capture_counts "$STATE_DIR/counts-after.tsv" \
         || step_fail "step 7: could not count rows after startup"
-    compare_trip_record "$ledger" || step_fail "step 7: could not compare the trip record"
+    compare_trip_record "$ledger" || step_fail "step 7: could not capture and compare the trip record (--keep leaves the files in the scratch directory)"
     outside="$(relations_outside_contract "$STATE_DIR/relations-after.txt" | join_lines)"
     UNKNOWN_AFTER="$outside"
     if [ "$STARTUP_RESULT" = "healthy" ]; then

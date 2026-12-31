@@ -46,7 +46,8 @@ fi
 
 
 # Stands in for scripts/trip_record.py, which has tests of its own. A capture
-# exits with FAKE_RECORD_EXIT, and the comparison finds FAKE_RECORD_CHANGES.
+# exits with FAKE_RECORD_EXIT, the one after startup with FAKE_AFTER_EXIT, and
+# the comparison finds FAKE_RECORD_CHANGES or exits with FAKE_COMPARE_EXIT.
 _FAKE_TRIP_RECORD = r"""
 import os, pathlib, sys
 args = sys.argv[1:]
@@ -57,9 +58,10 @@ changed = os.environ.get("FAKE_RECORD_CHANGES")
 if args[0] == "compare":
     print("trips: 40 before, 40 after, 0 only before, 0 only after,", "2 changed\n  notes: 2" if changed else "0 changed")
     print("details:", directory / "before-to-after.differences")
-    sys.exit(1 if changed else 0)
-if os.environ.get("FAKE_RECORD_EXIT"):
-    sys.exit(int(os.environ["FAKE_RECORD_EXIT"]))
+    sys.exit(int(os.environ.get("FAKE_COMPARE_EXIT") or (1 if changed else 0)))
+status = os.environ.get("FAKE_AFTER_EXIT" if args[4] == "after" else "FAKE_RECORD_EXIT")
+if status:
+    sys.exit(int(status))
 directory.mkdir(exist_ok=True)
 (directory / (args[4] + ".trips")).write_text(os.environ["FAKE_SENTINEL"])
 """
@@ -897,7 +899,10 @@ def test_an_unreadable_migration_set_stops_the_rehearsal(tmp_path, fake, message
     ({"FAKE_RECORD_CHANGES": "1"}, 0, "trip record before and after startup: different\n  trips: 40 before"),
     ({"FAKE_RECORD_EXIT": "3"}, 0, "trip record before and after startup: not compared (the archive is older"),
     ({"FAKE_RECORD_EXIT": "2"}, 1, "stopped at: step 5: could not capture the restored trip record"),
-], ids=["same", "changed", "old-archive", "failed"])
+    ({"FAKE_AFTER_EXIT": "2"}, 1, "stopped at: step 7: could not capture and compare the trip record"),
+    ({"FAKE_AFTER_EXIT": "3"}, 1, "stopped at: step 7: could not capture and compare the trip record"),
+    ({"FAKE_COMPARE_EXIT": "2"}, 1, "stopped at: step 7: could not capture and compare the trip record"),
+], ids=["same", "changed", "old-archive", "failed", "after-failed", "after-too-old", "not-comparable"])
 def test_the_summary_counts_trip_record_differences_by_field(tmp_path, fake, code, shown):
     run = _run(tmp_path, **fake)
 
