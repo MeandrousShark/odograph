@@ -16,6 +16,7 @@ import shutil
 
 import pytest
 
+import app.application_roles as roles_module
 import app.db as db_module
 from app.application_roles import apply_application_roles, prepare_application_roles
 from app.db import (
@@ -36,6 +37,10 @@ SYNTHETIC = {
 ALTER TABLE public.trips ADD COLUMN synthetic_late text;
 UPDATE public.trips SET synthetic_late = 'late ' || id, purpose = btrim(purpose);
 CREATE INDEX trips_synthetic_late_idx ON public.trips (account_id, synthetic_late);
+CREATE TABLE public.synthetic_reference (id int PRIMARY KEY, label text NOT NULL);
+ALTER TABLE public.synthetic_reference OWNER TO odograph_migrate;
+GRANT SELECT ON public.synthetic_reference TO odograph_runtime;
+INSERT INTO public.synthetic_reference VALUES (1, 'late');
 """,
     "100_synthetic.sql": """-- migration-class: rewrite
 ALTER TABLE public.trips ADD COLUMN synthetic_basis text NOT NULL DEFAULT 'detected';
@@ -51,6 +56,9 @@ CONFLICTING = {
 # The 1.x migration that joins late, and synthetic files to use in place of the
 # shipped ones after the floor.
 ORDERS = {"synthetic": (53, SYNTHETIC)}
+# The synthetic 053's entry in the role contract. A shipped migration brings its
+# own in app/application_roles.py.
+SYNTHETIC_REFERENCE_TABLES = ("synthetic_reference",)
 
 SEED = (
     "INSERT INTO trips (account_id, device, source, started_at, ended_at, distance_m, purpose, notes) VALUES "
@@ -121,10 +129,11 @@ async def _end_state(pool, stages):
                 known = {db_module._migration_version(path) for path in paths}
                 check_ledger(await read_ledger(conn), known)
                 await apply_migrations(conn, paths)
-                await apply_application_roles(conn)
                 assert await read_ledger(conn) == known
                 # What the commit between two real starts settles.
                 await conn.execute("SET CONSTRAINTS ALL IMMEDIATE; SET CONSTRAINTS ALL DEFERRED")
+            # Today's contract holds only once every known migration is applied.
+            await apply_application_roles(conn)
             return await _state(conn)
 
 
@@ -166,7 +175,11 @@ def test_a_1x_migration_ends_the_same_before_and_after_the_2_0_ones(monkeypatch,
             async with pool.connection() as conn:
                 await conn.execute(SEED)
 
-            first, last = await _both_orders(pool, tmp_path, late, synthetic)
+            with monkeypatch.context() as patch:
+                if synthetic is not None:
+                    for name in ("TABLES", "REFERENCE_TABLES"):
+                        patch.setattr(roles_module, name, getattr(roles_module, name) + SYNTHETIC_REFERENCE_TABLES)
+                first, last = await _both_orders(pool, tmp_path, late, synthetic)
             for part in first:
                 assert first[part] == last[part], part
             assert first.keys() == last.keys()
