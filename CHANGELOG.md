@@ -9,6 +9,13 @@ reproduced here.
 
 ## [Unreleased]
 
+### Changed
+
+- The trip archive's filters take two rows on a desktop instead of three and
+  fill the width on a phone. Dropdowns show their label inside and are
+  highlighted while they filter. Progress and success messages are announced
+  to screen readers without being shown; errors stay visible.
+
 ## [1.10.0] - 2026-12-27
 
 This release adds no migration and keeps 1.9.1's database image, so from

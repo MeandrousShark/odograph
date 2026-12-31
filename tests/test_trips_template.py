@@ -768,8 +768,7 @@ def test_trip_filters_are_a_compact_surface_not_a_disclosure():
     assert 'value="last_month"' in collapsed
     assert 'value="this_year"' in collapsed
     assert 'value="custom"' in collapsed
-    assert 'filter-date-row' in collapsed
-    assert 'filter-apply-row' in collapsed
+    assert 'data-custom-date-range hidden' in collapsed
     assert '>Filter</button>' not in collapsed
     assert 'class="filter-link-groups"' not in collapsed
     assert 'class="control control-secondary filter-clear"' not in collapsed
@@ -786,24 +785,46 @@ def test_trip_filters_are_a_compact_surface_not_a_disclosure():
 
 def test_trip_filter_form_has_a_search_box_that_carries_the_term():
     collapsed = _render_index()
-    assert 'class="filter-search-row"' in collapsed
+    assert '<label class="trip-filter-search">' in collapsed
+    assert '<span class="visually-hidden">Search</span>' in collapsed
     assert 'type="search" name="q" value=""' in collapsed
 
     active = _render_index(q="zephyr")
     assert 'type="search" name="q" value="zephyr"' in active
 
 
-def test_only_the_search_field_flexes_in_the_filter_form():
-    """Adding search as a fourth competitor for a fixed form width shrank the
-    submit button until its label broke one letter per line. Pinning the date
-    and submit groups makes them unshrinkable, so the bar wraps instead, and
-    letting the form itself grow keeps it to a single line so it does not cost
-    the bar an extra row.
-    """
+def test_archive_filters_stay_native_controls_with_visible_labels():
+    body = _render_index()
+    controls = body.split('id="trip-filter-controls"', 1)[1].split('class="trip-archive-status"', 1)[0]
+
+    for name, label in (("date_preset", "Date"), ("vehicle", "Vehicle"), ("exclusion", "Exclusion")):
+        field = controls.split(f'<select name="{name}"', 1)[0].rsplit("<label", 1)[1]
+        assert f"<span>{label}</span>" in field
+        assert "</label>" not in field
+    # A one-sided range leaves two date fields that look alike without these.
+    for name, label in (("from", "From"), ("to", "To")):
+        assert f'<span>{label}</span><input type="date" name="{name}"' in controls
+    assert '<legend class="visually-hidden">Category</legend>' in controls
+    # Stays reachable while a phone collapses the filters.
+    assert 'id="selection-select-all"' not in controls
+
+
+def test_archive_status_shows_errors_and_only_announces_routine_messages():
+    body = _render_index()
+    css = (ROOT / "static/style.css").read_text()
+
+    assert "region.classList.toggle('visually-hidden', quiet);" in body
+    for message in ("'Updating trips'", "'Restoring trips'"):
+        assert f"announce({message}, {{ quiet: true }});" in body
+    for message in ("The update could not be saved.", "The trip list could not be restored."):
+        assert f"announce('{message}');" in body
+    assert css.count(".trip-archive-status-message:not(:empty, .visually-hidden)") == 3
+
+
+def test_stats_filter_form_groups_do_not_shrink():
     css = (ROOT / "static/style.css").read_text()
     assert ".filter-bar .trip-filter-form { flex: 1 1 34rem; flex-wrap: nowrap; }" in css
     assert ".filter-date-row, .filter-apply-row { flex: 0 0 auto; }" in css
-    assert ".filter-search-row { flex: 1 1 10rem; min-width: 0; }" in css
 
     # Equal specificity with `.filter-bar .date-range { display: flex; }`, so
     # source order is what makes the form rule win; and the narrow-viewport
@@ -852,7 +873,7 @@ def test_trip_archive_header_and_filter_surface_reuse_shared_tokens():
         "  .trip-filter-surface ~ :is(a, button, input, select, textarea, summary) {"
         in stylesheet
     )
-    assert "scroll-margin-top: 8rem;" in stylesheet
+    assert "scroll-margin-top: 15rem;" in stylesheet
 
 
 def test_archive_header_shows_ytd_deduction_when_a_rate_is_on_file():
@@ -1255,7 +1276,7 @@ def test_batch_refresh_keeps_the_selection_and_reports_a_failed_read_as_read_onl
 
     # A filter navigation clears the selection; a post-write refresh must not.
     assert "if (!afterWrite) clearArchiveSelection();" in settled
-    assert "announce(afterWrite ? 'Trips updated' : 'Trip list updated');" in settled
+    assert "announce(afterWrite ? 'Trips updated' : 'Trip list updated', { quiet: true });" in settled
     # The write already happened, so the failure message must not invite
     # repeating it, and Retry reissues the read alone.
     assert "'The update was saved, but the trip list could not be refreshed.'" in settled
