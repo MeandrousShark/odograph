@@ -12,6 +12,9 @@ from pathlib import Path
 
 import pytest
 
+from app.db import SCHEMA_FLOOR, SchemaRefusedError, check_ledger
+from tests.ledger_cases import LEDGER_CASES, TO_52
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BACKUP_SCRIPT = REPO_ROOT / "scripts" / "backup_database.sh"
@@ -2278,25 +2281,25 @@ def test_restore_into_a_v1_image_accepts_an_equal_or_older_archive(tmp_path, ver
     assert result.returncode == 0, result.stderr
 
 
-TO_52 = tuple(range(1, 53))
+def _refused(case: str, message: str, toc: str = OWNED_TOC):
+    return pytest.param(case, message, toc, id=f"{case}-{'owned' if toc == OWNED_TOC else 'no-service-schema'}")
 
 
-@pytest.mark.parametrize("toc", [OWNED_TOC, LEDGER_TOC], ids=["owned", "no-service-schema"])
 @pytest.mark.parametrize(
-    ("archive", "known", "message"),
+    ("case", "message", "toc"),
     [
-        ((*TO_52, 53), TO_52, "schema version 53, but the installed release only knows versions up to 52"),
-        ((*TO_52, 53, 100), (*TO_52, 100), "migration 53, which the installed release does not know"),
-        (range(1, 52), TO_52, "schema version 51, but the oldest the installed release can upgrade is 52"),
-        ((1,), TO_52, "schema version 1, but the oldest"),
-        ((*range(1, 52), 100), (*TO_52, 100), "damaged: migration 52 is missing"),
-        (range(2, 53), TO_52, "damaged: migration 1 is missing"),
+        _refused("newer", "schema version 53, but the installed release only knows versions up to 52"),
+        _refused("newer", "schema version 53, but the installed release only knows versions up to 52", LEDGER_TOC),
+        _refused("unknown-below-known", "migration 53, which the installed release does not know"),
+        _refused("one-below-floor", "schema version 51, but the oldest the installed release can upgrade is 52"),
+        _refused("gap-at-floor", "damaged: migration 52 is missing"),
     ],
-    ids=["newer", "unknown-below-known", "one-below-floor", "oldest", "gap-at-floor", "gap-at-start"],
 )
-def test_restore_refuses_an_archive_the_image_does_not_support(tmp_path, toc, archive, known, message):
+def test_restore_refuses_an_archive_the_image_does_not_support(tmp_path, case, message, toc):
+    archive, known, _, _ = LEDGER_CASES[case]
     result, log = _restore_case(
-        tmp_path, FAKE_TOC_CONTENT=toc, FAKE_ARCHIVE_VERSIONS=" ".join(map(str, archive)), **_policy(*known)
+        tmp_path, FAKE_TOC_CONTENT=toc, FAKE_ARCHIVE_VERSIONS=" ".join(map(str, sorted(archive))),
+        **_policy(*sorted(known)),
     )
 
     assert result.returncode == 1
@@ -2307,19 +2310,39 @@ def test_restore_refuses_an_archive_the_image_does_not_support(tmp_path, toc, ar
     _assert_nothing_touched(log)
 
 
-@pytest.mark.parametrize(
-    ("archive", "known"),
-    [(TO_52, TO_52), (TO_52, (*TO_52, 53, 100)), ((*TO_52, 100), (*TO_52, 53, 100)), ((100, *TO_52), (*TO_52, 100))],
-    ids=["equal", "older", "missing-known-later", "any-order"],
-)
-def test_restore_accepts_an_archive_the_image_supports(tmp_path, archive, known):
+def test_restore_accepts_a_supported_archive_with_its_ledger_in_any_order(tmp_path):
     result, log = _restore_case(
-        tmp_path, FAKE_ARCHIVE_VERSIONS=" ".join(map(str, archive)), **_policy(*known)
+        tmp_path, FAKE_ARCHIVE_VERSIONS=" ".join(map(str, (100, *sorted(TO_52)))), **_policy(*sorted(TO_52), 53, 100)
     )
 
     assert result.returncode == 0, result.stderr
-    assert f"Archive schema version {max(archive)} is supported by the app image (newest {known[-1]})" in result.stdout
+    assert "Archive schema version 100 is supported by the app image (newest 100)" in result.stdout
     assert not any("odograph-newest-migration" in line for line in log)
+
+
+def test_restore_and_the_app_classify_every_ledger_alike(tmp_path):
+    source = (REPO_ROOT / "scripts" / "restore_database.sh").read_text()
+    function = re.search(r"^classify_archive\(\) \{\n.*?^\}$", source, re.M | re.S).group(0)
+    words = {"unknown_migration": "unknown", "too_old": "old"}
+    calls, expected = [], []
+    for name, (applied, known, status, number) in LEDGER_CASES.items():
+        ledger = " ".join(map(str, sorted(applied)))
+        policy = " ".join(map(str, (SCHEMA_FLOOR, *sorted(known))))
+        calls.append(f"archive_versions=' {ledger}'\nprintf '%s: %s\\n' {name} \"$(classify_archive '{policy}')\"")
+        expected.append(f"{name}: {words.get(status, status)}" + ("" if number is None else f" {number}"))
+        try:
+            check_ledger(applied, known)
+        except SchemaRefusedError as refusal:
+            assert refusal.status == status, name
+        else:
+            assert status == "supported", name
+    script = tmp_path / "classify.sh"
+    script.write_text("set -euo pipefail\n" + function + "\n" + "\n".join(calls) + "\n")
+
+    result = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=10)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == expected
 
 
 @pytest.mark.parametrize(
@@ -2334,10 +2357,10 @@ def test_restore_accepts_an_archive_the_image_supports(tmp_path, archive, known)
         {"FAKE_POLICY_ANSWER": "odograph-schema-policy nothing end"},
         {"FAKE_POLICY_ANSWER": "odograph-schema-policy 52 end"},
         {"FAKE_POLICY_ANSWER": "odograph-schema-policy none end\nodograph-schema-policy none end"},
-        {"FAKE_POLICY_ANSWER": "odograph-schema-policy 52 " + " ".join(map(str, TO_52))},
+        {"FAKE_POLICY_ANSWER": "odograph-schema-policy 52 " + " ".join(map(str, sorted(TO_52)))},
         _policy(*range(1, 52)),
-        _policy(*TO_52, 100, 53),
-        _policy(*TO_52, floor=0),
+        _policy(*sorted(TO_52), 100, 53),
+        _policy(*sorted(TO_52), floor=0),
         _policy(1, 2, 3, floor="3x"),
     ],
     ids=["failed", "failed-after-none", "silent", "empty", "no-policy-words", "none-cut-off", "other-word",

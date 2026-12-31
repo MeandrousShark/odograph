@@ -13,6 +13,7 @@ import app.manage_account as manage_account
 import app.reprocess_detector as reprocess_detector
 import app.resnap as resnap
 from app.db import (
+    EMPTY_DATABASE_SQL,
     SchemaDamagedError, SchemaTooNewError, SchemaTooOldError, SchemaUnversionedError,
 )
 from app.role_setup import RoleSetupError
@@ -70,9 +71,10 @@ def test_prepare_application_roles_passes_the_refusal_through_unwrapped(monkeypa
     assert not isinstance(failure.value, RoleSetupError)
     # Only the lock and the ledger read ran: no contract check and no write.
     assert "pg_advisory_xact_lock" in conn.statements[0]
-    assert len(conn.statements) == 3
+    assert conn.statements[1] == EMPTY_DATABASE_SQL
+    assert len(conn.statements) == 4
     assert all(statement.startswith("SELECT") and "schema_migrations" in statement
-               for statement in conn.statements[1:])
+               for statement in conn.statements[2:])
 
 
 @pytest.mark.parametrize("command,target", [

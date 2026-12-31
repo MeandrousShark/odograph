@@ -32,6 +32,7 @@ from app.db import (
     newest_migration_version,
     run_migrations,
 )
+from tests.ledger_cases import LEDGER_CASES, TO_52
 
 
 class FakePool:
@@ -99,43 +100,23 @@ def test_schema_too_new_message_names_both_versions_and_the_recovery():
     )
 
 
-TO_52 = set(range(1, 53))
-
-
 def test_the_policy_starts_at_52_and_knows_the_shipped_migrations():
     assert SCHEMA_FLOOR == 52
     assert known_migrations() == {int(p.name.split("_", 1)[0]) for p in MIGRATIONS_DIR.glob("*.sql")}
     assert TO_52 <= known_migrations()
 
 
-@pytest.mark.parametrize("applied,known", [
-    (TO_52, TO_52),
-    (TO_52, TO_52 | {53, 100}),
-    (TO_52 | {100}, TO_52 | {53, 100}),
-    (TO_52 | {53, 100}, TO_52 | {53, 100}),
-], ids=["floor", "pending", "later-known-first", "all"])
-def test_a_ledger_with_the_whole_floor_and_known_migrations_is_supported(applied, known):
-    check_ledger(applied, known)
-
-
-@pytest.mark.parametrize("applied,known,error,attributes", [
-    (set(), TO_52, SchemaUnversionedError, {}),
-    (TO_52 | {53}, TO_52, SchemaTooNewError, {"stored": 53, "newest": 52}),
-    (TO_52 | {53, 100}, TO_52 | {100}, SchemaTooNewError, {"stored": 53, "newest": 100}),
-    ({1, 2, 60}, TO_52, SchemaTooNewError, {"stored": 60, "newest": 52}),
-    (TO_52 | {0}, TO_52, SchemaTooNewError, {"stored": 0, "newest": 52}),
-    ({1}, TO_52, SchemaTooOldError, {"stored": 1}),
-    (set(range(1, 52)), TO_52 | {100}, SchemaTooOldError, {"stored": 51}),
-    (set(range(1, 52)) | {100}, TO_52 | {100}, SchemaDamagedError, {"missing": 52}),
-    (TO_52 - {1}, TO_52, SchemaDamagedError, {"missing": 1}),
-    (set(range(1, 41)) - {30}, TO_52, SchemaDamagedError, {"missing": 30}),
-], ids=["empty-ledger", "newer", "unknown-below-known", "unknown-and-gaps", "zero", "oldest",
-        "one-below-floor", "gap-at-floor", "gap-at-start", "gap-below-floor"])
-def test_every_other_ledger_is_refused_for_its_own_reason(applied, known, error, attributes):
+@pytest.mark.parametrize("applied,known,status,number", LEDGER_CASES.values(), ids=LEDGER_CASES)
+def test_every_ledger_is_supported_or_refused_for_its_own_reason(applied, known, status, number):
+    if status == "supported":
+        check_ledger(applied, known)
+        return
     with pytest.raises(SchemaRefusedError) as failure:
         check_ledger(applied, known)
-    assert type(failure.value) is error
-    assert {name: getattr(failure.value, name) for name in attributes} == attributes
+    error = failure.value
+    assert (error.status, getattr(error, "stored", getattr(error, "missing", None))) == (status, number)
+    if status == "unknown_migration":
+        assert error.newest == max(known)
 
 
 def test_each_refusal_has_its_own_status_and_advice():

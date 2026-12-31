@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from app.config import Config
-from app.db import SchemaUnversionedError, known_migrations, make_pool, run_migrations
+from app.db import SchemaUnversionedError, known_migrations, make_pool, read_ledger, run_migrations
 from app.main import create_app
 from conftest import drop_and_recreate_schema
 
@@ -88,6 +88,41 @@ def test_a_database_with_something_else_in_it_is_refused_unchanged(setup):
         assert await _relations(pool) == before
 
     _with_database(setup, action)
+
+
+class _CommitAfter:
+    """A connection on which another session commits after the nth statement."""
+
+    def __init__(self, conn, statements, commit):
+        self.conn, self.left, self.commit = conn, statements, commit
+
+    async def execute(self, *args):
+        result = await self.conn.execute(*args)
+        self.left -= 1
+        if self.left == 0:
+            await self.commit()
+        return result
+
+
+def test_a_first_start_that_commits_between_the_reads_is_never_unversioned():
+    async def action(pool):
+        async def commit():
+            # A first start and a restore each commit everything at once.
+            async with pool.connection() as conn:
+                await conn.execute(
+                    "CREATE TABLE trips (id int);"
+                    "CREATE TABLE schema_migrations (version int PRIMARY KEY, applied_at timestamptz);"
+                    "INSERT INTO schema_migrations (version) SELECT generate_series(1, 52)")
+
+        seen = []
+        for statements in (1, 2):
+            async with pool.connection() as reader:
+                seen.append(await read_ledger(_CommitAfter(reader, statements, commit)))
+            async with pool.connection() as conn:
+                await conn.execute("DROP TABLE trips, schema_migrations")
+        assert seen == [set(range(1, 53)), None]
+
+    _with_database("SELECT 1", action)
 
 
 @pytest.mark.parametrize("command,code,stdout,stderr", [

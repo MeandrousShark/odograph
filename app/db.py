@@ -245,13 +245,25 @@ async def _fetch_schema_version(conn) -> int:
 
 
 async def read_ledger(conn) -> set[int] | None:
-    """The applied migrations, or None when the database is empty."""
-    cur = await conn.execute("SELECT to_regclass('public.schema_migrations') IS NOT NULL")
-    if (await cur.fetchone())[0]:
-        cur = await conn.execute("SELECT version FROM public.schema_migrations")
-        return {row[0] for row in await cur.fetchall()}
+    """The applied migrations, or None when the database is empty.
+
+    A schema_migrations table that is not Odograph's, such as one with text
+    versions, counts as no record at all.
+    """
+    # Emptiness first: a first start or a restore commits its tables and its
+    # ledger together, so a database seen as not empty already has its ledger.
+    # The other order can miss the ledger and then find the tables.
     cur = await conn.execute(EMPTY_DATABASE_SQL)
-    return None if (await cur.fetchone())[0] else set()
+    empty = (await cur.fetchone())[0]
+    cur = await conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attname = 'version' AND NOT attisdropped "
+        "AND attrelid = to_regclass('public.schema_migrations'))"
+    )
+    if not (await cur.fetchone())[0]:
+        return None if empty else set()
+    cur = await conn.execute("SELECT version FROM public.schema_migrations")
+    versions = {row[0] for row in await cur.fetchall()}
+    return versions if all(type(version) is int for version in versions) else set()
 
 
 async def check_database_schema(conn) -> None:

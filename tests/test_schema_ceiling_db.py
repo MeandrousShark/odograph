@@ -46,6 +46,11 @@ REFUSED = {
     "empty-ledger": ("DELETE FROM schema_migrations", SchemaUnversionedError(), []),
     "no-ledger": ("ALTER TABLE schema_migrations RENAME TO schema_migrations_hidden",
                   SchemaUnversionedError(), []),
+    # As another framework keeps it.
+    "text-ledger": ("ALTER TABLE schema_migrations RENAME TO schema_migrations_hidden;"
+                    "CREATE TABLE schema_migrations (version varchar PRIMARY KEY);"
+                    "INSERT INTO schema_migrations VALUES ('1'), ('20260101000000')",
+                    SchemaUnversionedError(), []),
 }
 
 
@@ -57,7 +62,10 @@ async def _state(conn):
 
 
 async def _cleanup(conn):
-    await conn.execute("ALTER TABLE IF EXISTS schema_migrations_hidden RENAME TO schema_migrations")
+    cur = await conn.execute("SELECT to_regclass('public.schema_migrations_hidden') IS NOT NULL")
+    if (await cur.fetchone())[0]:
+        await conn.execute("DROP TABLE IF EXISTS schema_migrations")
+        await conn.execute("ALTER TABLE schema_migrations_hidden RENAME TO schema_migrations")
     await conn.execute("DELETE FROM schema_migrations WHERE version <> ALL(%s)", (list(known_migrations()),))
     await conn.execute(
         "INSERT INTO schema_migrations (version) SELECT unnest(%s::int[]) ON CONFLICT DO NOTHING",
