@@ -39,7 +39,7 @@ def _run(*args):
                           timeout=20, preexec_fn=lambda: os.umask(0o022))
 
 
-def _source(tmp_path, *lines, ledger=(51, 52), status=0, first=""):
+def _source(tmp_path, *lines, ledger=(51, 52), status=0, first="", end="\n"):
     """A command that answers the ledger query, then the given lines. It runs
     `first`, and its errors quote a trip."""
     command = tmp_path / "source.py"
@@ -47,7 +47,7 @@ def _source(tmp_path, *lines, ledger=(51, 52), status=0, first=""):
         f"import os, sys\nsql = sys.stdin.read()\nprint('compose frontend noise')\n{first}\n"
         f"print({_TRIP!r}, file=sys.stderr)\n"
         f"rows = {[f'migration {v}' for v in ledger] + [f'end {len(ledger)}']!r} if 'schema_migrations' in sql else {list(lines)!r}\n"
-        f"print('\\n'.join(rows))\nsys.exit({status})\n")
+        f"print('\\n'.join(rows), end='\\n' if 'schema_migrations' in sql else {end!r})\nsys.exit({status})\n")
     return [sys.executable, command]
 
 
@@ -99,10 +99,13 @@ def test_captures_are_private_and_never_overwritten(tmp_path):
 @pytest.mark.parametrize("lines,options,code,message", [
     ([f"trip {json.dumps(_TRIP)}"], {}, 2, "output is incomplete"),
     ([f"trip {json.dumps(_TRIP)}", "end 2"], {}, 2, "output is incomplete"),
+    (["end 0"], {"end": ""}, 2, "output is incomplete"),
     (["end 0"], {"status": 5}, 2, "the command failed (exit 5)"),
     (["end 0"], {"ledger": (50, 51)}, 3, "older than schema 52"),
     (['trip {"trip_id": 1}', "end 1"], {}, 2, "line 2 is not a row it can hold"),
-], ids=["no-end", "lost-row", "failed", "old-schema", "wrong-fields"])
+    ([f"trip {json.dumps({**_TRIP, 'expenses': [{**_EXPENSE, 'notes': 'x'}, _EXPENSE]})}", "end 1"], {}, 2,
+     "line 2 is not a row it can hold"),
+], ids=["no-end", "lost-row", "cut-end", "failed", "old-schema", "wrong-fields", "expense-twice"])
 def test_a_capture_that_may_miss_trips_is_refused(tmp_path, lines, options, code, message):
     result = _run("trips", "--dir", tmp_path / "records", "--name", "before", "--",
                   *_source(tmp_path, *lines, **options))
@@ -150,6 +153,18 @@ def test_compare_prints_counts_and_keeps_the_details_in_the_directory(tmp_path):
     assert 'trips: account 1 trip 987654321: notes: "private\u2028note" -> null' in text
     assert 'trips: account 1 trip 987654321: expense notes [7]: null -> "x"' in text
     assert "account years: account 1 year 2026: Business mileage by month: Miles [January]: 10.0 -> 11.0" in text
+
+
+def test_compare_keeps_summary_rows_that_share_a_name(tmp_path):
+    def year(first_miles, first_car):
+        return {**_YEAR, "summary": [["Title"], [], ["Miles", first_miles], ["Miles", 2], [],
+                                     ["By vehicle", "Business", "Total"], ["Car", None, first_car], ["Car", None, 2]]}
+
+    _capture(tmp_path, "before", years=[year(1, 1)])
+    _capture(tmp_path, "after", years=[year(3, 3)])
+    result = _run("compare", "--dir", tmp_path / "records", "before", "after")
+    assert result.returncode == 1, result.stderr
+    assert "  By vehicle: Total: 1\n  Miles: 1\n" in result.stdout
 
 
 def test_compare_refuses_captures_that_do_not_pair(tmp_path):
@@ -203,6 +218,9 @@ def test_compare_refuses_a_damaged_or_exposed_capture(tmp_path):
         (trips.replace(b'"treatment"', b'"other"'), "line 2 is not a row"),
         (trips.replace(trip, trip + b"\n" + trip).replace(b"complete 1", b"complete 2"), "holds a row twice"),
         (trips.replace(b"Car", b"C\xff"), "not UTF-8"),
+        (trips.replace(b'"expenses": [', f'"expenses": [{_json({**_EXPENSE, "notes": "x"})}, '.encode()),
+         "line 2 is not a row"),
+        (trips.replace(b'"purpose": null', b'"purpose": "x", "purpose": null'), "line 2 is not a row"),
     ):
         write("after.trips", content)
         refused(message)

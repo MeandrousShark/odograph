@@ -45,9 +45,10 @@ set the category, and dismissed warnings. Expenses on no trip appear only in
 the figures.
 
 The files hold personal data. DIR and the files must belong to the user running
-this and be closed to everyone else, links are not followed, and no file is
-ever overwritten or deleted. Trip ids are written nowhere else. When COMMAND
-fails, what it printed as errors goes to a file in DIR too.
+this and be closed to everyone else, and none may be a link. Links in the path
+above DIR are followed. No file is ever overwritten or deleted. Trip ids are
+written nowhere else. When COMMAND fails, what it printed as errors goes to a
+file in DIR too.
 
 Exit status: 0 done, or nothing differs; 1 differences found; 2 failed; 3 the
 database is older than any this script reads.
@@ -62,6 +63,7 @@ import stat
 import subprocess
 import sys
 from collections import Counter
+from itertools import zip_longest
 from pathlib import Path
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -336,8 +338,8 @@ class Records:
 def run_command(records: Records, capture: str, command: list[str], text: str,
                 kinds: tuple[str, ...]) -> list[tuple[str, str]]:
     """Give the command `text` on stdin and return its marked lines. Lines a
-    Compose frontend adds are skipped. A last line that is missing or has
-    another count means that rows were lost."""
+    Compose frontend adds are skipped. A last line that is missing, cut
+    off or has another count means that rows were lost."""
     try:
         result = subprocess.run(command, input=text.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError as exc:
@@ -348,7 +350,7 @@ def run_command(records: Records, capture: str, command: list[str], text: str,
             kind, _, value = line.rstrip("\r").partition(" ")
             if kind in (*kinds, "end"):
                 lines.append((kind, value))
-        complete = bool(lines) and lines[-1] == ("end", str(len(lines) - 1))
+        complete = result.stdout.endswith(b"\n") and bool(lines) and lines[-1] == ("end", str(len(lines) - 1))
     except UnicodeDecodeError:
         complete = False
     if result.returncode != 0 or not complete:
@@ -388,7 +390,7 @@ def parse_capture(path: str, kind: str, text: str) -> dict[str, list[dict]]:
             rows[section] = []
             continue
         try:
-            row = json.loads(line)
+            row = json.loads(line, object_pairs_hook=unique_fields)
         except (ValueError, RecursionError):
             row = None
         if section is None or not valid_row(row, expected[section]):
@@ -404,6 +406,13 @@ def parse_capture(path: str, kind: str, text: str) -> dict[str, list[dict]]:
     return rows
 
 
+def unique_fields(pairs: list[tuple[str, object]]) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError
+    return fields
+
+
 def valid_row(row: object, fields: set[str]) -> bool:
     if not isinstance(row, dict) or set(row) != fields:
         return False
@@ -412,7 +421,9 @@ def valid_row(row: object, fields: set[str]) -> bool:
     expenses = row.get("expenses", [])
     summary = row.get("summary", [])
     return (isinstance(expenses, list) and isinstance(summary, list)
-            and all(isinstance(expense, dict) and set(expense) == EXPENSE_FIELDS for expense in expenses)
+            and all(isinstance(expense, dict) and set(expense) == EXPENSE_FIELDS
+                    and type(expense["expense_id"]) is int for expense in expenses)
+            and len({expense["expense_id"] for expense in expenses}) == len(expenses)
             and all(isinstance(cells, list) for cells in summary))
 
 
@@ -478,18 +489,22 @@ def summary_figures(rows: list[list]) -> dict[tuple[str, str], object]:
         elif blocks[-1]:
             blocks.append([])
     figures: dict[tuple[str, str], object] = {}
+
+    def add(field: str, name: str, value: object) -> None:
+        key, copy = (field, name), 1
+        while key in figures:
+            copy += 1
+            key = (field, f"{name} ({copy})")
+        figures[key] = value
+
     for label, *values in blocks[1] if len(blocks) > 1 else []:
-        figures[label, ""] = values
+        add(label, "", values)
     for block in blocks[2:]:
         heading, columns = None, None
         for row in block:
             if columns is not None:
-                name, copy = str(row[0]), 1
-                while (f"{heading}: {columns[1]}", name) in figures:
-                    copy += 1
-                    name = f"{row[0]} ({copy})"
-                for column, value in zip(columns[1:], row[1:]):
-                    figures[f"{heading}: {column}", name] = value
+                for column, value in zip_longest(columns[1:], row[1:]):
+                    add(f"{heading}: {column}", str(row[0]), value)
             elif len(row) > 1:
                 heading, columns = heading or row[0], row
             elif heading is None:
