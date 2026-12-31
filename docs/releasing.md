@@ -9,13 +9,24 @@ Releases are built by CI from an immutable
 annotated tag. Never publish from a workstation when CI is available, never
 publish `latest`, and never move or reuse a release tag.
 
+## Release lines
+
+`main` is the 2.0 line, and `release/1.x` is the maintenance branch for 1.x. A
+1.x release is prepared, merged and tagged on `release/1.x`; later releases
+use `main`. `release/1.x` takes fixes only, and is never merged into `main`: a
+fix both lines need lands on `main` first and is cherry-picked. A 1.x patch may
+carry a migration when a fix needs one. Its migrations use numbers 053 to 099,
+2.0 starts at 100, and a migration keeps its number and content on both lines.
+Once 2.0.0 is out, publish and verify a 2.x release that contains the migration
+before the 1.x patch.
+
 ## Preconditions
 
 Before preparing a release:
 
 - Confirm the target version follows semantic versioning and has not been used
   as a git tag, GitHub release, or container tag.
-- Confirm `main` is the intended release tree and its required checks are green.
+- Confirm the release line's branch is the intended release tree and its required checks are green.
 - Run the dependency scan yourself against the exact tree you intend to tag,
   and resolve it to a clean result before going further:
 
@@ -69,6 +80,8 @@ Set the release values without a `latest` alias:
 ```sh
 VERSION=vX.Y.Z
 IMAGE=ghcr.io/meandrousshark/odograph
+# The release line: release/1.x for a 1.x release, main for a later one.
+BASE=release/1.x
 ```
 
 Prerelease versions use a semantic prerelease suffix, such as
@@ -76,14 +89,14 @@ Prerelease versions use a semantic prerelease suffix, such as
 
 ## Prepare the release commit
 
-Start from a clean, current `main`, then create a release branch:
+Start from a clean, current `$BASE`, then create a release branch:
 
 ```sh
 git fetch origin --tags
-git switch main
-git pull --ff-only origin main
+git switch "$BASE"
+git pull --ff-only origin "$BASE"
 git status --short
-test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
+test "$(git rev-parse HEAD)" = "$(git rev-parse "origin/$BASE")"
 git switch -c release/$VERSION
 ```
 
@@ -93,8 +106,11 @@ Update `compose.yaml` so `services.app.image` is exactly `$IMAGE:$VERSION`.
 The release workflow renders the attached install `compose.yaml` from it.
 `compose.try.yaml` carries no release tag, so it does not change here. A database
 image change updates `services.db.image` in `compose.yaml` and
-`services.try-db.image` in `compose.try.yaml`. Move the release's entries out of `Unreleased` into one
-exact, nonempty changelog section:
+`services.try-db.image` in `compose.try.yaml`. Update
+`scripts/upgrade_drill_bases.json` and its exact-list test in
+`tests/test_release_preflight.py` to the release's
+[drill bases](#run-the-artifact-upgrade-and-rollback-drill). Move the release's
+entries out of `Unreleased` into one exact, nonempty changelog section:
 
 ```text
 ## [X.Y.Z] - YYYY-MM-DD
@@ -156,7 +172,8 @@ the tags; it fails when the image changed without either phrase.
 Validate that the Compose images, changelog section, documented exact-tag
 install path, and runtime-reported version contract all agree. Then confirm
 the release-note extractor selects the intended section and review and commit
-the Compose pin and changelog together:
+the release files together. `git add -u` stages every edited tracked file, such
+as a database image change in `compose.try.yaml` or the drill bases:
 
 ```sh
 RELEASE_TMP=$(mktemp -d)
@@ -168,20 +185,20 @@ python3 scripts/release_notes.py --tag "$VERSION" \
   --trivy-arm64-output "$RELEASE_TMP/trivy-arm64.ignore"
 sed -n '1,240p' "$RELEASE_TMP/release-notes.md"
 git diff --check
-git diff -- compose.yaml CHANGELOG.md
-git add compose.yaml CHANGELOG.md
+git diff
+git add -u
 git diff --cached --check
 git diff --cached
 git commit -m "Prepare $VERSION release"
 GIT_REVISION=$(git rev-parse HEAD)
 ```
 
-Push the release branch and open a pull request. The resulting merge commit on
-`main` is the only commit that may receive this release tag. Wait for all
-required checks and review to pass, merge the pull request, then fetch the
-exact reviewed `main` commit and run the full suite against it. The exact
-merge commit's release preflight and all other vulnerability and CI checks
-must pass before creating the immutable tag:
+Push the release branch and open a pull request against `$BASE`. The resulting
+merge commit there is the only commit that may receive this release tag. Wait
+for all required checks and review to pass, merge the pull request, then fetch
+the exact reviewed commit and run the full suite against it. The exact merge
+commit's release preflight and all other vulnerability and CI checks must pass
+before creating the immutable tag:
 
 ```sh
 set -e
@@ -191,11 +208,11 @@ git push --set-upstream origin release/$VERSION
 RELEASE_PR=123
 MERGE_SHA=$(gh pr view "$RELEASE_PR" --json mergeCommit --jq '.mergeCommit.oid')
 test -n "$MERGE_SHA" -a "$MERGE_SHA" != "null"
-git fetch origin main --tags
-git switch main
-git pull --ff-only origin main
+git fetch origin "$BASE" --tags
+git switch "$BASE"
+git pull --ff-only origin "$BASE"
 test "$(git rev-parse HEAD)" = "$MERGE_SHA"
-test "$(git rev-parse origin/main)" = "$MERGE_SHA"
+test "$(git rev-parse "origin/$BASE")" = "$MERGE_SHA"
 GIT_REVISION="$MERGE_SHA"
 TASK_ID="release-${VERSION#v}"
 DB_EXPORT=$(scripts/test_db.sh start "$TASK_ID")
@@ -217,11 +234,13 @@ reuse an existing release tag.
 The `Release preflight` workflow checks release inputs and the exact checked-out
 tree before publication. It runs automatically for every pull request and for
 pushes to `release/**` and `main`; its automatic triggers have no path filter.
-Release branch pushes always run the preflight. Ordinary pull requests compare
-the Compose app image version with their base, and a `main` push compares it
-with the previous revision; an unchanged version is recorded as skipped. For a
+Pushes to a release preparation branch such as `release/v1.10.1` always run the
+preflight. Ordinary pull requests compare the Compose app image version with
+their base, and a push to `main` or a maintenance branch compares it with the
+previous revision; an unchanged version, or a new maintenance branch, is
+recorded as skipped. For a
 release, wait for the pull request run, the release branch run, and the run on
-the exact merge commit on `main`; the last one must pass before tagging. The
+the exact merge commit on `$BASE`; the last one must pass before tagging. The
 release workflow refuses a tag unless a push or dispatched run on that exact
 commit passed `prepare`, `quality`, both `native-images` jobs and every source
 upgrade drill job. A run skipped for an unchanged version and a pull request
@@ -295,9 +314,10 @@ gh workflow run upgrade-drill.yml --ref "$REF"
 When the supported base releases change, update the bases file.
 
 The bases file lists v1.0.0. From the first release after v1.0.0, the bases
-are v1.0.0 and the previous release. At each release prep, update
-`scripts/upgrade_drill_bases.json` and its exact-list test in
-`tests/test_release_preflight.py` to match.
+are v1.0.0 and the previous release on the same line: a 1.x patch published
+after 2.0.0 is drilled from the 1.x release before it, never from 2.x. The first
+2.0 release and its candidates have none, so they use the newest 1.x release.
+The bases are updated in the release commit.
 
 After an immutable release has been published, dispatch the verification mode
 from a ref that resolves to the published tag's exact commit. The tag ref is
@@ -495,9 +515,22 @@ it runs. Confirm, in order, that CI:
    image variable, or the install file changes more than its app image, pull
    policy and comment;
 8. creates the GitHub release from the exact changelog section, with both
-   files attached; and
+   files attached, and marks it Latest only when it is stable and no higher
+   stable release is published; and
 9. downloads the attached files and fails unless each matches a fresh render
    byte for byte. A transient download failure here also consumes the version.
+
+Then check that GitHub's Latest label is on the highest stable release:
+
+```sh
+gh release list --exclude-drafts --exclude-pre-releases --limit 1000
+```
+
+It can be wrong when releases on both lines publish within seconds of each
+other, or missing when the workflow warns that it could not list the releases.
+Correct it with `gh release edit vX.Y.Z --latest`, naming the highest stable
+release, which may not be the one just published. Do this even when a later
+job failed: the label is not part of the published release.
 
 Record all three reported digests in the release record. If any job fails,
 leave any published object untouched, investigate the failure, and prepare a
@@ -550,7 +583,8 @@ runs this drill with Docker Compose for every base, through
 `.github/workflows/upgrade-drill.yml`: against the candidate source in
 `preflight` mode and against the published image in `verify-published` mode.
 The bases are v1.0.0 and, from the first release after it, the previous
-release. In addition, run the drill manually with Podman Compose from the
+release on the same line, or the newest 1.x release for the first 2.0 release
+and its candidates. In addition, run the drill manually with Podman Compose from the
 newest base. When the candidate's `db` image differs from the base's, add the
 [database image swap drill](#database-image-swap-drill) option if both images
 report the same identity, or the [database image migration
@@ -684,8 +718,8 @@ deployment.
 Alongside every exact `vX.Y.Z` tag, the registry carries a floating `vX.Y`
 tag that points at the newest patch within that minor version. Operators who
 would otherwise reach for `latest` pin `vX.Y` instead: they pick up patch fixes
-without silently crossing a minor boundary, which is where migrations and, before
-1.0, breaking changes are allowed to land. There is deliberately no `latest` tag.
+without silently crossing a minor boundary. A patch carries a migration only
+when a fix needs one. There is deliberately no `latest` tag.
 From 1.0 a floating major tag, `v1`, is also published; see
 [Move the floating major tag](#move-the-floating-major-tag). The first 1.x
 release creates both the `v1.0` and `v1` floating tags.

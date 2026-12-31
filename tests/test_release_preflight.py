@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -189,6 +191,87 @@ def test_workflow_is_read_only_and_skips_unchanged_compose_versions():
     assert "push: true" not in source
     assert "cosign sign " not in source
     assert "gh release create" not in source
+
+
+@pytest.fixture(scope="module")
+def compose_history(tmp_path_factory):
+    """A repository whose second commit keeps the app version and third changes it."""
+    root = tmp_path_factory.mktemp("compose-history")
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+            cwd=root, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    git("init", "-q")
+    (root / "scripts").symlink_to(ROOT / "scripts")
+    commits = []
+    for version, note in (("v1.10.0", "a"), ("v1.10.0", "b"), ("v1.10.1", "c")):
+        (root / "compose.yaml").write_text(
+            f"services:\n  app:\n    image: ghcr.io/example/odograph:{version}\n"
+        )
+        (root / "note").write_text(note)
+        git("add", ".")
+        git("commit", "-qm", note)
+        commits.append(git("rev-parse", "HEAD"))
+    return root, commits
+
+
+@pytest.mark.parametrize(
+    ("event", "ref", "head", "base", "full"),
+    [
+        ("push", "refs/heads/main", 1, 0, False),
+        ("push", "refs/heads/main", 2, 1, True),
+        ("push", "refs/heads/main", 1, None, True),
+        ("push", "refs/heads/release/1.x", 1, 0, False),
+        ("push", "refs/heads/release/1.x", 2, 1, True),
+        ("push", "refs/heads/release/1.x", 1, None, False),
+        ("push", "refs/heads/release/v1.10.0", 1, 0, True),
+        ("push", "refs/heads/release/v1.10.0", 1, None, True),
+        ("pull_request", "refs/pull/1/merge", 1, 0, False),
+        ("pull_request", "refs/pull/1/merge", 2, 1, True),
+        ("workflow_dispatch", "refs/heads/release/1.x", 1, None, True),
+    ],
+)
+def test_gate_runs_in_full_only_for_a_new_version_or_a_release_branch(
+    compose_history, tmp_path, event, ref, head, base, full
+):
+    root, commits = compose_history
+    subprocess.run(["git", "checkout", "-q", commits[head]], cwd=root, check=True)
+    step = steps_by_name(load_workflow()["jobs"]["prepare"])[
+        "Select and validate the exact release tree"
+    ]
+    # `version` is the real script; `validate` would ask GitHub, so it is only noted.
+    shim = tmp_path / "python"
+    shim.write_text(
+        f'#!/bin/sh\n[ "$2" = version ] && exec "{sys.executable}" "$@"\necho "$2" >> "$CALLS"\n'
+    )
+    shim.chmod(0o755)
+    output, calls = tmp_path / "output", tmp_path / "calls"
+    result = subprocess.run(
+        ["bash", "-c", step["run"]],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "CALLS": str(calls),
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_OUTPUT": str(output),
+            "EVENT_NAME": event,
+            "REF_NAME": ref,
+            "BASE_SHA": "0" * 40 if base is None else commits[base],
+            "INPUT_MODE": "",
+            "INPUT_VERSION": "",
+            "REPOSITORY": "Example/Odograph",
+            "REVISION": commits[head],
+        },
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert f"run-preflight={str(full).lower()}" in output.read_text().splitlines()
+    assert calls.exists() is full
 
 
 def test_only_pull_request_runs_share_a_group_and_cancel():

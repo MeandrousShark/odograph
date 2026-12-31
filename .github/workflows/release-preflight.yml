@@ -75,10 +75,20 @@ jobs:
           mode="${INPUT_MODE:-preflight}"
           run_preflight=true
 
+          # A maintenance branch (release/ and a digit, such as release/1.x)
+          # is compared like main. Creating one changes no version.
+          maintenance=false
+          if [[ "$REF_NAME" == refs/heads/release/[0-9]* ]]; then
+            maintenance=true
+          fi
           if [ "$EVENT_NAME" != "workflow_dispatch" ] && \
-             [[ "$REF_NAME" != refs/heads/release/* ]]; then
+             { [ "$maintenance" = true ] || [[ "$REF_NAME" != refs/heads/release/* ]]; }; then
             if [ -z "$BASE_SHA" ] || [[ "$BASE_SHA" =~ ^0+$ ]]; then
-              echo "No prior revision is available; running the preflight."
+              if [ "$maintenance" = true ]; then
+                run_preflight=false
+              else
+                echo "No prior revision is available; running the preflight."
+              fi
             else
               git show "${BASE_SHA}:compose.yaml" > "$RUNNER_TEMP/base-compose.yaml"
               previous_version="$(python scripts/check_release_preflight.py version \

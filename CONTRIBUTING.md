@@ -62,10 +62,12 @@ then run `python scripts/check_public_tree.py` before opening a pull request.
 
 Create a short-lived branch from current `main`, run the relevant tests during
 development, and run the full suite before opening or merging a pull request.
-Work for the 2.0 release branches from `next` instead, and its pull request
-targets `next`; `main` stays the 1.x line until 2.0 is ready. Do not
-force-push `main`, `next` or release tags. Maintainers merge approved pull
-requests to `main`; releases are cut only from the exact reviewed merge commit.
+`main` is the 2.0 line. `release/1.x` takes 1.x fixes only: security, wrong
+figures, data loss and broken installs. A fix both lines need lands on `main`
+first, then is cherry-picked to `release/1.x` in its own pull request; a fix
+for code `main` no longer has targets `release/1.x` alone. Do not force-push
+`main`, `release/1.x` or release tags. Maintainers merge approved pull
+requests; releases are cut only from the exact reviewed merge commit.
 See [the release procedure](docs/releasing.md) for release-specific checks.
 
 AI-assisted contributions are held to the same standard as any other; see

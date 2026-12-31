@@ -7,18 +7,23 @@ procedures are outside this checkout.
 
 ## Development workflow
 
-- Create a short-lived branch from current `main`. Work for the 2.0 release
-  branches from `next` instead, and its pull request targets `next`.
+- Create a short-lived branch from current `main`, the 2.0 line. `release/1.x`
+  is the 1.x line and takes fixes only: security, wrong figures, data loss and
+  broken installs. A fix both lines need lands on `main` first, then is
+  cherry-picked to `release/1.x` in its own pull request. A fix for code `main`
+  no longer has branches from `release/1.x` and targets it. Never merge
+  `release/1.x` into `main`.
 - Keep changes focused and include regression tests for behavior changes.
 - Commit each logical change separately rather than batching unrelated work.
 - Do not co-author commits or add generated-by attribution to a commit message
   or a pull request description. Keep both concise and limited to what changed
   and why.
-- Open a pull request for review. Do not force-push `main`, `next` or release
-  tags.
+- Open a pull request for review. Do not force-push `main`, `release/1.x` or
+  release tags.
 - Run the full suite before merge. Maintainers review the complete PR diff and
-  merge the approved result to `main`.
-- Releases are cut only from the exact reviewed merge commit on `main`.
+  merge the approved result to the branch it targets.
+- Releases are cut only from the exact reviewed merge commit: 1.x releases on
+  `release/1.x`, later ones on `main`.
 
 ## Test setup
 
