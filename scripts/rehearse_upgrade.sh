@@ -12,7 +12,8 @@
 # discovered with that prefix. The project network is internal (no egress),
 # the generated environment holds no outbound credentials, and the summary
 # holds only schema versions, timings, counts, relation and migration names,
-# image identities, the port, the environment source and pass/fail findings.
+# image identities, the port, the environment source, the number of trip record
+# differences per field and pass/fail findings.
 # It never holds row values or log lines.
 #
 # Usage:
@@ -425,6 +426,7 @@ UNKNOWN_BEFORE=""
 HANDLED_BEFORE=""
 UNKNOWN_AFTER="not checked"
 RAW_LOGS_SAVED=0
+TRIP_RECORD_RESULT="not compared"
 
 add_finding() { FINDINGS+=("$1"); }
 step_pass() { echo "[PASS] $1"; }
@@ -514,6 +516,11 @@ write_summary() {
         echo "row counts per public table:"
         printf '  %-36s %12s %12s %12s\n' table before after delta
         write_counts_table
+        echo
+        echo "trip record before and after startup: $TRIP_RECORD_RESULT"
+        if [ -s "$STATE_DIR/trip-record.txt" ]; then
+            sed 's/^/  /' "$STATE_DIR/trip-record.txt"
+        fi
         echo
         echo "findings:"
         if [ "${#FINDINGS[@]}" -eq 0 ]; then
@@ -634,7 +641,7 @@ cleanup() {
         echo
         echo "--keep given: leaving the project, volume and scratch in place."
         echo "  project:  $PROJECT"
-        echo "  scratch:  $SCRATCH (holds a restored copy's environment; may hold raw logs)"
+        echo "  scratch:  $SCRATCH (holds a restored copy's environment and trip records; may hold raw logs)"
         echo "  manual teardown: (cd '$CAND_DIR' && COMPOSE_PROJECT_NAME='$PROJECT' COMPOSE_FILE='$(compose_files)' COMPOSE_PATH_SEPARATOR=: $compose_cmd down),"
         echo "  then remove volumes and networks beginning with '${PROJECT}_', any '${PROJECT}' app image,"
         echo "  and: rm -rf '$SCRATCH'"
@@ -736,6 +743,40 @@ capture_counts() {
         END { exit (bad || rows != expected) }
     ' || return 1
     printf '%s\n' "$raw" > "$outfile"
+}
+
+# Captures what scripts/trip_record.py compares. Returns 3 for a database older
+# than that script reads.
+capture_trip_record() {
+    [ -n "$2" ] || return 3
+    # shellcheck disable=SC2086 # "docker compose" is two words
+    run_install_script python3 "$REPO_ROOT/scripts/trip_record.py" trips --dir "$SCRATCH/trip-records" --name "$1" -- \
+        $compose_cmd exec -T db psql -U mileage -d mileage
+}
+
+# The detector starts with the candidate and may rightly change trips, so a
+# difference is a note and not a failure. Only counts by field are kept for the
+# summary.
+compare_trip_record() {
+    local status=0
+    [ -f "$SCRATCH/trip-records/before.trips" ] || return 0
+    capture_trip_record after "$1" || status=$?
+    case "$status" in
+        0) ;;
+        3) return 0 ;;
+        *) return 1 ;;
+    esac
+    python3 "$REPO_ROOT/scripts/trip_record.py" compare --dir "$SCRATCH/trip-records" before after \
+        > "$STATE_DIR/trip-record-output.txt" || status=$?
+    sed '/^details: /d' "$STATE_DIR/trip-record-output.txt" > "$STATE_DIR/trip-record.txt"
+    case "$status" in
+        0) TRIP_RECORD_RESULT="no difference" ;;
+        1)
+            TRIP_RECORD_RESULT="different"
+            add_finding "NOTE: the trip record changed during startup; --keep leaves the details in the scratch directory"
+            ;;
+        *) return 1 ;;
+    esac
 }
 
 container_id_for() {
@@ -1059,13 +1100,19 @@ join_lines() {
 }
 
 step_before() {
-    local outside name version
+    local outside name version status=0
     LEDGER_BEFORE="$(capture_ledger)" || step_fail "step 5: could not read the restored migrations"
     SCHEMA_BEFORE="$(newest_in "$LEDGER_BEFORE")"
     capture_relations "$STATE_DIR/relations-before.txt" \
         || step_fail "step 5: could not list restored public relations"
     capture_counts "$STATE_DIR/counts-before.tsv" \
         || step_fail "step 5: could not count restored rows"
+    capture_trip_record before "$LEDGER_BEFORE" || status=$?
+    case "$status" in
+        0) ;;
+        3) TRIP_RECORD_RESULT="not compared (the archive is older than the trip record reads)" ;;
+        *) step_fail "step 5: could not capture the restored trip record" ;;
+    esac
     read_candidate_contract || step_fail "step 5: could not read the candidate contract table list"
 
     outside="$(relations_outside_contract "$STATE_DIR/relations-before.txt")"
@@ -1226,6 +1273,7 @@ step_after() {
         || step_fail "step 7: could not list public relations after startup"
     capture_counts "$STATE_DIR/counts-after.tsv" \
         || step_fail "step 7: could not count rows after startup"
+    compare_trip_record "$ledger" || step_fail "step 7: could not compare the trip record"
     outside="$(relations_outside_contract "$STATE_DIR/relations-after.txt" | join_lines)"
     UNKNOWN_AFTER="$outside"
     if [ "$STARTUP_RESULT" = "healthy" ]; then

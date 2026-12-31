@@ -45,6 +45,26 @@ fi
 """
 
 
+# Stands in for scripts/trip_record.py, which has tests of its own. A capture
+# exits with FAKE_RECORD_EXIT, and the comparison finds FAKE_RECORD_CHANGES.
+_FAKE_TRIP_RECORD = r"""
+import os, pathlib, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_LOG"], "a") as log:
+    print("record", *args, os.environ.get("COMPOSE_FILE", ""), sep="|", file=log)
+directory = pathlib.Path(args[2])
+changed = os.environ.get("FAKE_RECORD_CHANGES")
+if args[0] == "compare":
+    print("trips: 40 before, 40 after, 0 only before, 0 only after,", "2 changed\n  notes: 2" if changed else "0 changed")
+    print("details:", directory / "before-to-after.differences")
+    sys.exit(1 if changed else 0)
+if os.environ.get("FAKE_RECORD_EXIT"):
+    sys.exit(int(os.environ["FAKE_RECORD_EXIT"]))
+directory.mkdir(exist_ok=True)
+(directory / (args[4] + ".trips")).write_text(os.environ["FAKE_SENTINEL"])
+"""
+
+
 def _install_repo(tmp_path: Path, *, build_override: bool = True) -> tuple[Path, str]:
     repo = tmp_path / "repo"
     scripts_dir = repo / "scripts"
@@ -53,6 +73,7 @@ def _install_repo(tmp_path: Path, *, build_override: bool = True) -> tuple[Path,
     _write_executable(scripts_dir / "generate_env.sh", (REPO_ROOT / "scripts" / "generate_env.sh").read_text())
     shutil.copy(REPO_ROOT / ".env.example", repo / ".env.example")
     _write_executable(scripts_dir / "restore_database.sh", _FAKE_RESTORE)
+    (scripts_dir / "trip_record.py").write_text(_FAKE_TRIP_RECORD)
     (repo / "compose.yaml").write_text("services:\n  db:\n    image: db:candidate\n  app:\n    image: app:pinned\n")
     if build_override:
         (repo / "compose.build.override.yml").write_text("services:\n  app:\n    build: .\n")
@@ -869,6 +890,28 @@ def test_an_unreadable_migration_set_stops_the_rehearsal(tmp_path, fake, message
 
     assert run.result.returncode != 0
     assert message in run.result.stderr
+
+
+@pytest.mark.parametrize("fake,code,shown", [
+    ({}, 0, "trip record before and after startup: no difference\n  trips: 40 before"),
+    ({"FAKE_RECORD_CHANGES": "1"}, 0, "trip record before and after startup: different\n  trips: 40 before"),
+    ({"FAKE_RECORD_EXIT": "3"}, 0, "trip record before and after startup: not compared (the archive is older"),
+    ({"FAKE_RECORD_EXIT": "2"}, 1, "stopped at: step 5: could not capture the restored trip record"),
+], ids=["same", "changed", "old-archive", "failed"])
+def test_the_summary_counts_trip_record_differences_by_field(tmp_path, fake, code, shown):
+    run = _run(tmp_path, **fake)
+
+    assert run.result.returncode == code, run.result.stderr
+    assert shown in run.summary
+    assert ("  notes: 2\n" in run.summary) is ("FAKE_RECORD_CHANGES" in fake)
+    assert ("NOTE: the trip record changed during startup" in run.summary) is ("FAKE_RECORD_CHANGES" in fake)
+    assert "details:" not in run.summary and SENTINEL not in run.summary
+    records = [line.split("|") for line in run.lines if line.startswith("record|")]
+    if code == 0 and "FAKE_RECORD_EXIT" not in fake:
+        assert [record[1] for record in records] == ["trips", "trips", "compare"]
+        assert records[1][-1].endswith(":compose.rehearsal.override.yml")
+        stopped = next(i for i, line in enumerate(run.lines) if line.endswith(" stop app"))
+        assert run.lines.index("|".join(records[1])) > stopped
 
 
 def test_role_contract_failure_is_a_failed_rehearsal(tmp_path):
