@@ -31,7 +31,7 @@ from app.portable.export import (
     _fetch_export_vehicles,
     build_export_bundle,
 )
-from app.portable.importer import PortableImportError, _apply_import
+from app.portable.importer import PortableImportError, _apply_import, check_bundle_source
 from app.portable.normalize import normalize_bundle
 from app.storage import is_storage_capacity_error
 from app.uploads import bounded_multipart_form, read_capped_upload
@@ -184,6 +184,11 @@ def make_router() -> APIRouter:
                     {"ok": False, "error": "invalid_json", "detail": "Uploaded file is not valid JSON"},
                     status_code=400,
                 )
+
+            try:
+                check_bundle_source(payload)
+            except PortableImportError as exc:
+                return JSONResponse(exc.to_response(), status_code=exc.status_code)
 
             normalized, issues = await owned_thread(normalize_bundle, payload)
             if issues:

@@ -143,13 +143,13 @@ def test_import_upgrade_is_busy_if_place_create_waits_for_global_lock(monkeypatc
     async def scenario():
         async with _fixture() as (owner, _pools, _state, account, _other):
             global_locked, allow_account_upgrade = asyncio.Event(), asyncio.Event()
-            original_version = importer._fetch_schema_version
+            original_read = importer.read_ledger
             import_pid = None
             import_task = place_task = None
 
-            async def version(conn):
+            async def read_ledger(conn):
                 nonlocal import_pid
-                result = await original_version(conn)
+                result = await original_read(conn)
                 import_pid = await _pid(conn)
                 # Import holds the global detector key before the account upgrade.
                 global_locked.set()
@@ -166,7 +166,7 @@ def test_import_upgrade_is_busy_if_place_create_waits_for_global_lock(monkeypatc
             )
             observed = _ObservedPool(account)
             request = SimpleNamespace(state=SimpleNamespace(account_pool=observed), headers={})
-            monkeypatch.setattr(importer, "_fetch_schema_version", version)
+            monkeypatch.setattr(importer, "read_ledger", read_ledger)
             try:
                 import_task = asyncio.create_task(importing())
                 await asyncio.wait_for(global_locked.wait(), 5)

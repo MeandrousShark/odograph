@@ -171,9 +171,9 @@ def test_an_account_invited_after_the_upgrade_gets_the_corrected_rate(tmp_path, 
     _with_schema_51(tmp_path, monkeypatch, check)
 
 
-def test_an_upgraded_account_imports_an_older_flat_rate_as_written(tmp_path, monkeypatch):
+def test_an_upgraded_account_imports_a_flat_rate_as_written(tmp_path, monkeypatch):
     bundle, issues = normalize_bundle({
-        "format": "odograph-portable", "format_version": 3, "schema_version": 51,
+        "format": "odograph-portable", "format_version": 3, "schema_version": 52,
         "exported_at": "2026-12-20T00:00:00+00:00",
         "vehicles": [{"$id": 1, "name": "Car", "make": None, "model": None, "plate": None,
                       "is_default": True, "active": True}],

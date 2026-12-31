@@ -1,0 +1,188 @@
+{
+  "format": "odograph-portable",
+  "format_version": 3,
+  "schema_version": 52,
+  "exported_at": "2026-12-31T04:25:34.603665+00:00",
+  "vehicles": [
+    {
+      "$id": 1,
+      "name": "My Car",
+      "make": null,
+      "model": null,
+      "plate": null,
+      "is_default": true,
+      "active": true
+    },
+    {
+      "$id": 2,
+      "name": "Truck",
+      "make": "Ford",
+      "model": "F150",
+      "plate": "SYN-001",
+      "is_default": false,
+      "active": true
+    }
+  ],
+  "places": [
+    {
+      "$id": 1,
+      "name": "Office",
+      "kind": "work",
+      "lat": 47.6,
+      "lon": -122.3,
+      "radius_m": 100.0
+    },
+    {
+      "$id": 2,
+      "name": "Depot",
+      "kind": "other",
+      "lat": 47.65,
+      "lon": -122.35,
+      "radius_m": 200.0
+    }
+  ],
+  "tag_rules": [
+    {
+      "a_place": null,
+      "a_kind": "home",
+      "b_place": null,
+      "b_kind": "work",
+      "category": "personal"
+    },
+    {
+      "a_place": null,
+      "a_kind": "work",
+      "b_place": null,
+      "b_kind": "work",
+      "category": "business"
+    },
+    {
+      "a_place": 1,
+      "a_kind": null,
+      "b_place": null,
+      "b_kind": "other",
+      "category": "business"
+    }
+  ],
+  "mileage_rates": [
+    {
+      "year": 2024,
+      "rate_per_mi": 0.655,
+      "rate_h2_per_mi": null,
+      "h2_start_month": null
+    },
+    {
+      "year": 2025,
+      "rate_per_mi": 0.7,
+      "rate_h2_per_mi": null,
+      "h2_start_month": null
+    },
+    {
+      "year": 2026,
+      "rate_per_mi": 0.725,
+      "rate_h2_per_mi": 0.76,
+      "h2_start_month": 7
+    }
+  ],
+  "trips": [
+    {
+      "$id": 1,
+      "device": "phone1",
+      "source": "detected",
+      "started_at": "2026-06-15T15:00:00+00:00",
+      "ended_at": "2026-06-15T15:30:00+00:00",
+      "distance_m": 16250.5,
+      "has_gap": false,
+      "category": "business",
+      "exclusion": null,
+      "purpose": "Client visit",
+      "notes": "parked on 3rd",
+      "vehicle": 2,
+      "start_place": 1,
+      "end_place": 2,
+      "tag_source": "human",
+      "start_label": null,
+      "end_label": null
+    },
+    {
+      "$id": 2,
+      "device": "manual",
+      "source": "manual",
+      "started_at": "2026-06-16T12:00:00+00:00",
+      "ended_at": "2026-06-16T12:20:00+00:00",
+      "distance_m": 8046.72,
+      "has_gap": false,
+      "category": "personal",
+      "exclusion": null,
+      "purpose": null,
+      "notes": null,
+      "vehicle": 2,
+      "start_place": null,
+      "end_place": null,
+      "tag_source": null,
+      "start_label": null,
+      "end_label": null
+    },
+    {
+      "$id": 3,
+      "device": "manual",
+      "source": "manual",
+      "started_at": "2026-07-03T09:00:00+00:00",
+      "ended_at": "2026-07-03T09:45:00+00:00",
+      "distance_m": 12000.0,
+      "has_gap": true,
+      "category": "business",
+      "exclusion": "not_deductible",
+      "purpose": "Reimbursed",
+      "notes": null,
+      "vehicle": 2,
+      "start_place": null,
+      "end_place": null,
+      "tag_source": "human",
+      "start_label": "Synthetic caf\u00e9",
+      "end_label": "Synthetic depot"
+    },
+    {
+      "$id": 4,
+      "device": "manual",
+      "source": "manual",
+      "started_at": "2025-11-03T09:00:00+00:00",
+      "ended_at": "2025-11-03T09:45:00+00:00",
+      "distance_m": 9000.0,
+      "has_gap": false,
+      "category": "personal",
+      "exclusion": "not_my_vehicle",
+      "purpose": null,
+      "notes": null,
+      "vehicle": null,
+      "start_place": null,
+      "end_place": null,
+      "tag_source": null,
+      "start_label": null,
+      "end_label": null
+    }
+  ],
+  "expenses": [
+    {
+      "vehicle": 2,
+      "incurred_on": "2026-06-01",
+      "category": "fuel",
+      "amount": "45.67",
+      "treatment": "business_use_allocated",
+      "notes": "receipt 1",
+      "trip": 1
+    }
+  ],
+  "odometer_readings": [
+    {
+      "vehicle": 2,
+      "recorded_at": "2026-01-01T00:00:00+00:00",
+      "odometer_m": 160934.4,
+      "note": "new year"
+    }
+  ],
+  "settings": {
+    "auto_assign_default_vehicle": true,
+    "display_tz": "America/Los_Angeles"
+  }
+}

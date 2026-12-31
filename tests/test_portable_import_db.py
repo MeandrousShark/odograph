@@ -16,6 +16,7 @@ import os
 import re
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -26,11 +27,12 @@ from starlette.middleware.sessions import SessionMiddleware
 from starlette.responses import RedirectResponse
 
 from app.auth import AuthRedirect
-from app.db import make_pool
+from app.db import known_migrations, make_pool
 from app.detector.core import Params
 from app.detector.runner import DetectorRunner
 from app.ingest import FailedAuthLimiter, make_router as make_ingest_router
 from app.main import make_templates
+from app.portable import importer
 from app.portable import SEEDED_TAG_RULES, SEEDED_VEHICLE, _tag_rule_sort_key
 from app.portable import make_router as make_portable_router
 from app.rates import MAX_ODOMETER_M, YearRate, deduction
@@ -104,13 +106,13 @@ async def _import(
     return await client.post("/settings/import/data", data=data, files=files)
 
 
-def _minimal_bundle(schema_version: int) -> dict:
+def _minimal_bundle(schema_version: int = 52, format_version: int = 3) -> dict:
     # A bundle must carry at least one vehicle (normalize_bundle rejects an
     # empty vehicles list), so every test using this helper gets one by
     # default even though most of them don't otherwise care about vehicles.
     return {
         "format": "odograph-portable",
-        "format_version": 1 if schema_version == 21 else 2 if schema_version <= 25 else 3,
+        "format_version": format_version,
         "schema_version": schema_version,
         "exported_at": "2026-08-05T00:00:00+00:00",
         "vehicles": [{
@@ -133,12 +135,12 @@ def _minimal_bundle_text(
     Python version's json.dumps happens to do with a float('nan') today.
     """
     return (
-        '{"format":"odograph-portable","format_version":1,"schema_version":24,'
+        '{"format":"odograph-portable","format_version":3,"schema_version":52,'
         '"exported_at":"2026-08-05T00:00:00+00:00",'
         f'"vehicles":{vehicles},"places":{places},"tag_rules":{tag_rules},'
         f'"mileage_rates":{mileage_rates},"trips":{trips},"expenses":{expenses},'
         f'"odometer_readings":{odometer_readings},'
-        '"settings":{"auto_assign_default_vehicle":false}}'
+        '"settings":{"auto_assign_default_vehicle":false,"display_tz":"UTC"}}'
     )
 
 
@@ -332,6 +334,82 @@ def test_round_trip_preserves_ledger_content_and_report_totals():
     _scenario(run)
 
 
+V1_9_1_BUNDLE = Path(__file__).parent / "fixtures" / "portable" / "v1.9.1.json"
+
+
+def test_a_bundle_exported_by_v1_9_1_imports_whole():
+    """The fixture is that release's own GET /settings/export/data response,
+    for made-up data."""
+    async def run(pool):
+        bundle = json.loads(V1_9_1_BUNDLE.read_text())
+        transport = httpx.ASGITransport(app=_bare_app(pool))
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            response = await _import(client, await _csrf(client), bundle)
+            assert response.status_code == 200, response.text
+            assert response.json()["counts"] == {
+                "vehicles": 2, "places": 2, "tag_rules": 3, "mileage_rates": 3,
+                "trips": 4, "expenses": 1, "odometer_readings": 1,
+            }
+            assert _comparable(await _export(client)) == _comparable(bundle)
+
+    _scenario(run)
+
+
+async def _every_row(pool) -> dict[str, list[str]]:
+    async with pool.admin_pool.connection() as conn:
+        cur = await conn.execute(
+            "SELECT c.oid::regclass::text FROM pg_class c WHERE c.relkind = 'r' "
+            "AND c.relnamespace::regnamespace::text IN ('public', 'odograph_service')")
+        return {
+            table: sorted(row[0] for row in await (
+                await conn.execute(f"SELECT to_jsonb(t)::text FROM {table} t")).fetchall())
+            for (table,) in await cur.fetchall()
+        }
+
+
+def test_an_unsupported_source_is_refused_and_changes_no_table():
+    async def run(pool):
+        transport = httpx.ASGITransport(app=_bare_app(pool))
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            csrf = await _csrf(client)
+            before = await _every_row(pool)
+            for format_version, schema_version, advice in (
+                (1, 21, "latest 1.x release"), (2, 21, "latest 1.x release"), (2, 25, "latest 1.x release"),
+                (3, 26, "latest 1.x release"), (3, 51, "latest 1.x release"),
+                (3, 53, "newer release"), (3, 101, "newer release"),
+            ):
+                # Contents that today's rules reject do not hide the advice.
+                for contents in ({}, {"trips": "unreadable", "settings": None}):
+                    bundle = {**_minimal_bundle(schema_version, format_version), **contents}
+                    response = await _import(client, csrf, bundle)
+                    assert response.status_code == 409, response.text
+                    assert response.json()["error"] == "schema_version_mismatch"
+                    assert advice in response.json()["detail"]
+            assert await _every_row(pool) == before
+
+    _scenario(run)
+
+
+def test_a_target_not_at_exactly_this_release_is_refused_and_changes_no_table(monkeypatch):
+    known = known_migrations()
+
+    async def run(pool):
+        transport = httpx.ASGITransport(app=_bare_app(pool))
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            csrf = await _csrf(client)
+            before = await _every_row(pool)
+            # A pending migration, then a ledger row this release does not know.
+            for release in (known | {9999}, known - {max(known)}):
+                monkeypatch.setattr(importer, "known_migrations", lambda: release)
+                response = await _import(client, csrf, _minimal_bundle())
+                assert response.status_code == 409, response.text
+                assert response.json()["error"] == "schema_version_mismatch"
+                assert "does not match the running release" in response.json()["detail"]
+            assert await _every_row(pool) == before
+
+    _scenario(run)
+
+
 def _exclusion_trip(dollar_id: int, exclusion: str | None, *, category: str = "personal") -> dict:
     return {
         "$id": dollar_id, "device": "phone1", "source": "manual",
@@ -346,7 +424,7 @@ def _exclusion_trip(dollar_id: int, exclusion: str | None, *, category: str = "p
 
 def test_round_trip_preserves_trip_exclusion_for_both_states():
     async def run(pool):
-        bundle = _minimal_bundle(25)
+        bundle = _minimal_bundle()
         bundle["trips"] = [
             _exclusion_trip(1, "not_my_vehicle"),
             _exclusion_trip(2, "not_deductible", category="business"),
@@ -363,111 +441,6 @@ def test_round_trip_preserves_trip_exclusion_for_both_states():
 
         exclusions = sorted(trip["exclusion"] for trip in exported["trips"])
         assert exclusions == ["not_deductible", "not_my_vehicle"]
-
-    _scenario(run)
-
-
-def test_format_version_1_bundle_with_no_exclusion_field_imports_trips_as_normal():
-    """Acceptance criterion 7's compatibility promise: a pre-existing v1
-    backup has no "exclusion" key on any trip at all (not even an explicit
-    null), and must still import, arriving as a normal (non-excluded) trip.
-    """
-    async def run(pool):
-        bundle = _minimal_bundle(21)  # the actual schema of a pre-feature v1 export
-        assert bundle["format_version"] == 1
-        bundle["trips"] = [{
-            "$id": 1, "device": "phone1", "source": "manual",
-            "started_at": "2026-06-15T15:00:00+00:00",
-            "ended_at": "2026-06-15T15:30:00+00:00",
-            "distance_m": 1000.0, "has_gap": False, "category": "business",
-            "purpose": None, "notes": None,
-            "vehicle": 1, "start_place": None, "end_place": None, "tag_source": None,
-        }]
-        bundle["expenses"] = [{
-            "vehicle": 1, "incurred_on": "2026-06-15", "category": "fuel",
-            "amount": "12.34", "treatment": "business_use_allocated", "notes": "legacy",
-        }]
-        assert "exclusion" not in bundle["trips"][0]
-
-        transport = httpx.ASGITransport(app=_bare_app(pool))
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            csrf = await _csrf(client)
-            response = await _import(client, csrf, bundle)
-
-        assert response.status_code == 200
-        assert response.json()["ok"] is True
-
-        async with pool.connection() as conn:
-            cur = await conn.execute("SELECT exclusion FROM trips")
-            assert await cur.fetchone() == (None,)
-            cur = await conn.execute("SELECT trip_id, notes FROM expenses")
-            assert await cur.fetchone() == (None, "legacy")
-
-    _scenario(run)
-
-
-def test_schema_23_format_2_bundle_preserves_an_expense_trip_link():
-    async def run(pool):
-        bundle = _minimal_bundle(23)
-        bundle["format_version"] = 2
-        bundle["trips"] = [{
-            "$id": 7, "device": "phone1", "source": "manual",
-            "started_at": "2026-06-15T15:00:00+00:00",
-            "ended_at": "2026-06-15T15:30:00+00:00",
-            "distance_m": 1000.0, "has_gap": False, "category": "business",
-            "exclusion": None, "purpose": None, "notes": None,
-            "vehicle": 1, "start_place": None, "end_place": None, "tag_source": None,
-        }]
-        bundle["expenses"] = [{
-            "vehicle": 1, "trip": 7, "incurred_on": "2026-06-15",
-            "category": "fuel", "amount": "12.34",
-            "treatment": "business_use_allocated", "notes": "linked legacy expense",
-        }]
-
-        transport = httpx.ASGITransport(app=_bare_app(pool))
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            csrf = await _csrf(client)
-            response = await _import(client, csrf, bundle)
-
-        assert response.status_code == 200
-        assert response.json()["ok"] is True
-        async with pool.connection() as conn:
-            cur = await conn.execute(
-                "SELECT e.trip_id, t.id, e.notes FROM expenses e JOIN trips t ON t.id = e.trip_id"
-            )
-            assert await cur.fetchone() == (1, 1, "linked legacy expense")
-
-    _scenario(run)
-
-
-def test_schema_24_format_2_bundle_imports_trips_with_null_endpoint_labels():
-    """A schema-24 bundle predates start_label/end_label (added in schema
-    25), so it never carries those keys at all. The losslessness claim for
-    this transition is that the imported trip ends up with both columns
-    NULL rather than the import failing or defaulting to something else.
-    """
-    async def run(pool):
-        bundle = _minimal_bundle(24)
-        bundle["format_version"] = 2
-        bundle["trips"] = [{
-            "$id": 7, "device": "phone1", "source": "manual",
-            "started_at": "2026-06-15T15:00:00+00:00",
-            "ended_at": "2026-06-15T15:30:00+00:00",
-            "distance_m": 1000.0, "has_gap": False, "category": "business",
-            "exclusion": None, "purpose": None, "notes": None,
-            "vehicle": 1, "start_place": None, "end_place": None, "tag_source": None,
-        }]
-
-        transport = httpx.ASGITransport(app=_bare_app(pool))
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            csrf = await _csrf(client)
-            response = await _import(client, csrf, bundle)
-
-        assert response.status_code == 200
-        assert response.json()["ok"] is True
-        async with pool.connection() as conn:
-            cur = await conn.execute("SELECT start_label, end_label FROM trips")
-            assert await cur.fetchone() == (None, None)
 
     _scenario(run)
 
@@ -489,8 +462,7 @@ def _labeled_trip(
 
 def test_round_trip_preserves_endpoint_labels_including_unicode():
     async def run(pool):
-        bundle = _minimal_bundle(25)
-        bundle["format_version"] = 2
+        bundle = _minimal_bundle()
         bundle["trips"] = [
             _labeled_trip(1, "Café de la Gare", "山小屋 🏕"),
             _labeled_trip(2, None, None),
@@ -518,7 +490,7 @@ def test_round_trip_preserves_endpoint_labels_including_unicode():
 
 def test_label_on_a_detected_trip_is_refused_with_a_clear_issue_not_a_db_error():
     async def run(pool):
-        bundle = _minimal_bundle(25)
+        bundle = _minimal_bundle()
         bundle["trips"] = [_labeled_trip(1, "Depot", None, source="detected")]
 
         transport = httpx.ASGITransport(app=_bare_app(pool))
@@ -540,7 +512,7 @@ def test_label_on_a_detected_trip_is_refused_with_a_clear_issue_not_a_db_error()
 
 def test_label_alongside_a_place_reference_is_refused_with_a_clear_issue_not_a_db_error():
     async def run(pool):
-        bundle = _minimal_bundle(25)
+        bundle = _minimal_bundle()
         bundle["places"] = [
             {"$id": 1, "name": "Office", "kind": "work", "lat": 47.6, "lon": -122.3, "radius_m": 100},
         ]
@@ -570,7 +542,7 @@ def test_label_with_surrounding_whitespace_is_refused_with_a_clear_issue_not_a_d
     # own btrim; the import must be caught here instead, as a named
     # malformed_bundle issue rather than an opaque insert_failed error.
     async def run(pool):
-        bundle = _minimal_bundle(25)
+        bundle = _minimal_bundle()
         bundle["trips"] = [_labeled_trip(1, " Depot ", None)]
 
         transport = httpx.ASGITransport(app=_bare_app(pool))
@@ -590,25 +562,9 @@ def test_label_with_surrounding_whitespace_is_refused_with_a_clear_issue_not_a_d
     _scenario(run)
 
 
-def test_schema_21_compatibility_is_limited_to_format_version_1():
-    async def run(pool):
-        bundle = _minimal_bundle(21)
-        bundle["format_version"] = 2
-
-        transport = httpx.ASGITransport(app=_bare_app(pool))
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            csrf = await _csrf(client)
-            response = await _import(client, csrf, bundle)
-
-        assert response.status_code == 409
-        assert response.json()["error"] == "schema_version_mismatch"
-
-    _scenario(run)
-
-
 def test_bogus_trip_exclusion_value_rejected_with_clear_issue():
     async def run(pool):
-        bundle = _minimal_bundle(24)
+        bundle = _minimal_bundle()
         bundle["trips"] = [_exclusion_trip(1, "not_a_real_state")]
 
         transport = httpx.ASGITransport(app=_bare_app(pool))
@@ -628,8 +584,8 @@ def test_bogus_trip_exclusion_value_rejected_with_clear_issue():
     _scenario(run)
 
 
-def _v1_9_0_bundle_with_a_flat_2026_rate() -> dict:
-    return {**_minimal_bundle(51), "mileage_rates": [
+def _bundle_with_a_flat_2026_rate() -> dict:
+    return {**_minimal_bundle(), "mileage_rates": [
         {"year": 2026, "rate_per_mi": 0.725, "rate_h2_per_mi": None, "h2_start_month": None},
     ]}
 
@@ -641,12 +597,12 @@ async def _stored_rates(pool) -> list[tuple]:
         return await cur.fetchall()
 
 
-def test_a_flat_2026_rate_in_an_older_bundle_is_imported_as_written():
+def test_a_flat_2026_rate_in_a_bundle_is_imported_as_written():
     async def run(pool):
         assert (2026, Decimal("0.7250"), Decimal("0.7600"), 7) in await _stored_rates(pool)
         transport = httpx.ASGITransport(app=_bare_app(pool))
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            response = await _import(client, await _csrf(client), _v1_9_0_bundle_with_a_flat_2026_rate())
+            response = await _import(client, await _csrf(client), _bundle_with_a_flat_2026_rate())
         assert response.status_code == 200, response.text
         assert await _stored_rates(pool) == [(2026, Decimal("0.725"), None, None)]
 
@@ -660,7 +616,7 @@ def test_an_edited_2026_rate_still_refuses_an_import():
         before = await _stored_rates(pool)
         transport = httpx.ASGITransport(app=_bare_app(pool))
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            response = await _import(client, await _csrf(client), _v1_9_0_bundle_with_a_flat_2026_rate())
+            response = await _import(client, await _csrf(client), _bundle_with_a_flat_2026_rate())
         assert response.status_code == 409
         assert "mileage_rates" in response.json()["conflicts"]
         assert await _stored_rates(pool) == before
@@ -682,7 +638,7 @@ def test_detector_run_after_import_does_not_delete_imported_trips():
     """
     async def run(pool):
         bundle = {
-            "format": "odograph-portable", "format_version": 2, "schema_version": 25,
+            "format": "odograph-portable", "format_version": 3, "schema_version": 52,
             "exported_at": "2026-08-05T00:00:00+00:00",
             "vehicles": [{
                 "$id": 1, "name": "Car", "make": None, "model": None, "plate": None,
@@ -769,7 +725,7 @@ def test_detector_run_after_import_does_not_delete_imported_trips():
 
 def _two_imported_detected_trips_bundle() -> dict:
     return {
-        "format": "odograph-portable", "format_version": 2, "schema_version": 25,
+        "format": "odograph-portable", "format_version": 3, "schema_version": 52,
         "exported_at": "2026-08-05T00:00:00+00:00",
         "vehicles": [{
             "$id": 1, "name": "Car", "make": None, "model": None, "plate": None,
@@ -894,7 +850,7 @@ def test_import_into_non_clean_target_is_refused_and_leaves_target_unchanged():
         transport = httpx.ASGITransport(app=_bare_app(pool))
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             csrf = await _csrf(client)
-            response = await _import(client, csrf, _minimal_bundle(25))
+            response = await _import(client, csrf, _minimal_bundle())
 
         assert response.status_code == 409
         body = response.json()
@@ -927,7 +883,7 @@ def test_import_into_target_with_leftover_points_is_refused():
         transport = httpx.ASGITransport(app=_bare_app(pool))
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             csrf = await _csrf(client)
-            response = await _import(client, csrf, _minimal_bundle(25))
+            response = await _import(client, csrf, _minimal_bundle())
 
         assert response.status_code == 409
         body = response.json()
@@ -944,7 +900,7 @@ def test_import_into_target_with_leftover_points_is_refused():
 ])
 def test_wrong_format_or_version_rejected(mutate, expected_field):
     async def run(pool):
-        bundle = _minimal_bundle(24)
+        bundle = _minimal_bundle()
         mutate(bundle)
 
         transport = httpx.ASGITransport(app=_bare_app(pool))
@@ -960,32 +916,6 @@ def test_wrong_format_or_version_rejected(mutate, expected_field):
 
         async with pool.connection() as conn:
             assert (await (await conn.execute("SELECT count(*) FROM vehicles")).fetchone())[0] == 1
-
-    _scenario(run)
-
-
-@pytest.mark.parametrize("schema_version", [26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46])
-def test_format_3_bundles_import_into_current_schema(schema_version):
-    """Migration 027 only deletes raw_messages rows, which bundles never
-    carry, 028 only enforces row-level security, 029 adds invitations, 030
-    adds email challenges, 031 adds password resets, and 032 adds OIDC member
-    authentication. Schema 33 adds sign-out, 34 adds invitation metadata, and
-    35 adds administrator recovery functions, and 36 adds account audit and
-    lifecycle state. Schema 38 adds internal snap retry state, and 39 adds
-    import admission. Schema 40 adds internal storage accounting, 41 adds
-    durable geocode state, 42 adds storage limits, 43 adds the account
-    display name, 44 adds trip warning acknowledgements, 45 removes the
-    single-account guard, and 46 makes storage limits optional. Format-3
-    exports from schema 26 through 46 import because these additions do not
-    change bundle data."""
-    async def run(pool):
-        transport = httpx.ASGITransport(app=_bare_app(pool))
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            csrf = await _csrf(client)
-            response = await _import(client, csrf, _minimal_bundle(schema_version))
-
-        assert response.status_code == 200
-        assert response.json()["ok"] is True
 
     _scenario(run)
 
@@ -1012,7 +942,7 @@ def test_mismatched_schema_version_rejected():
 
 def test_duplicate_mileage_rate_year_rejected():
     async def run(pool):
-        bundle = _minimal_bundle(24)
+        bundle = _minimal_bundle()
         bundle["mileage_rates"] = [
             {"year": 2026, "rate_per_mi": 0.7, "rate_h2_per_mi": None, "h2_start_month": None},
             {"year": 2026, "rate_per_mi": 0.75, "rate_h2_per_mi": None, "h2_start_month": None},
@@ -1036,7 +966,7 @@ def test_duplicate_mileage_rate_year_rejected():
 
 def test_duplicate_odometer_reading_vehicle_and_time_rejected():
     async def run(pool):
-        bundle = _minimal_bundle(24)
+        bundle = _minimal_bundle()
         bundle["vehicles"] = [{
             "$id": 1, "name": "Car", "make": None, "model": None, "plate": None,
             "is_default": True, "active": True,
@@ -1065,7 +995,7 @@ def test_duplicate_odometer_reading_vehicle_and_time_rejected():
 
 def test_duplicate_place_name_rejected():
     async def run(pool):
-        bundle = _minimal_bundle(24)
+        bundle = _minimal_bundle()
         bundle["places"] = [
             {"$id": 1, "name": "Home", "kind": "home", "lat": 47.6, "lon": -122.3, "radius_m": 150},
             {"$id": 2, "name": "Home", "kind": "other", "lat": 47.7, "lon": -122.4, "radius_m": 150},
@@ -1089,7 +1019,7 @@ def test_duplicate_place_name_rejected():
 
 def test_dangling_dollar_id_reference_rejected():
     async def run(pool):
-        bundle = _minimal_bundle(24)
+        bundle = _minimal_bundle()
         bundle["trips"] = [{
             "$id": 1, "device": "phone1", "source": "manual",
             "started_at": "2026-01-01T00:00:00+00:00", "ended_at": "2026-01-01T00:30:00+00:00",
@@ -1177,7 +1107,7 @@ def test_non_finite_float_rejected(overrides, expected_issue_substring):
 
 
 def _odometer_bundle(odometer_m: float | int) -> dict:
-    bundle = _minimal_bundle(25)
+    bundle = _minimal_bundle()
     bundle["odometer_readings"] = [{
         "vehicle": 1, "recorded_at": "2026-01-01T00:00:00+00:00",
         "odometer_m": odometer_m, "note": None,
@@ -1397,7 +1327,7 @@ def test_import_requires_csrf_token(bad_token):
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             await _csrf(client)  # primes the session's real token
             response = await _import(
-                client, "unused", _minimal_bundle(24), override_csrf=bad_token
+                client, "unused", _minimal_bundle(), override_csrf=bad_token
             )
         assert response.status_code == 403
 
@@ -1413,7 +1343,7 @@ def test_import_requires_authentication():
         async with httpx.AsyncClient(
             transport=transport, base_url="http://testserver", follow_redirects=False,
         ) as client:
-            files = {"file": ("bundle.json", json.dumps(_minimal_bundle(24)).encode(), "application/json")}
+            files = {"file": ("bundle.json", json.dumps(_minimal_bundle()).encode(), "application/json")}
             response = await client.post(
                 "/settings/import/data", data={"csrf_token": "x"}, files=files,
             )
@@ -1552,7 +1482,7 @@ def test_import_into_target_with_edited_rates_is_refused_and_keeps_them(mutation
         transport = httpx.ASGITransport(app=_bare_app(pool))
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             csrf = await _csrf(client)
-            response = await _import(client, csrf, _minimal_bundle(26))
+            response = await _import(client, csrf, _minimal_bundle())
 
         assert response.status_code == 409
         body = response.json()
@@ -1600,7 +1530,7 @@ def test_rates_the_delete_cannot_destroy_do_not_block_an_import(mutation, label)
         transport = httpx.ASGITransport(app=_bare_app(pool))
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             csrf = await _csrf(client)
-            response = await _import(client, csrf, _minimal_bundle(26))
+            response = await _import(client, csrf, _minimal_bundle())
 
         assert response.status_code == 200, response.text
 
