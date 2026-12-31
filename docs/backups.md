@@ -107,9 +107,11 @@ release.
 
 The script refuses to run while the app is running or its state is unclear,
 and refuses a database that already holds application data. It checks the
-archive's `.sha256` first, which must sit beside it. It refuses an archive
-newer than the installed release before changing anything; use the release that
-made the backup, or a later one. The data loads in one transaction. It then
+archive's `.sha256` first, which must sit beside it. Before changing anything
+it refuses an archive the installed release does not support: one from a newer
+release, one from before 1.9.1 when restoring with 2.0
+([Upgrading to 2.0](upgrading.md#upgrading-to-20)), or one whose record of
+migrations is missing or damaged. The data loads in one transaction. It then
 recreates the restricted roles and validates the security contract, and prints
 the restored schema version. Do not let a backup job write the same file
 meanwhile: the script refuses an archive that changed after it was checked.
