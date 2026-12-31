@@ -48,6 +48,10 @@ case "$1" in
                 cd "$APP_ROOT" && exec "$APP_PYTHON" -c "${!#}"
                 ;;
             *odograph-newest-migration*) echo "odograph-newest-migration $IMAGE_VERSION" ;;
+            *"python -m app.application_roles finalize-restore")
+                if [ -n "${PAUSE_FINALIZE:-}" ]; then : > "$PAUSE_FINALIZE"; exec sleep 45; fi
+                cd "$APP_ROOT" && exec "$APP_PYTHON" -c "$APP_ROLES" "${!#}"
+                ;;
             *"python -m app.application_roles "*) cd "$APP_ROOT" && exec "$APP_PYTHON" -c "$APP_ROLES" "${!#}" ;;
             *) exit 1 ;;
         esac
@@ -114,6 +118,16 @@ class _Database:
     def recreate(self) -> None:
         self.sql("DROP DATABASE IF EXISTS mileage WITH (FORCE)", "postgres")
         self.sql("CREATE DATABASE mileage", "postgres")
+
+    def restart(self) -> None:
+        _podman("restart", self.container)
+        deadline = time.monotonic() + 30
+        while subprocess.run(
+            ["podman", "exec", self.container, "pg_isready", "-h", "127.0.0.1", "-U", "mileage"],
+            capture_output=True, timeout=20,
+        ).returncode != 0:
+            assert time.monotonic() < deadline, "the database did not come back"
+            time.sleep(0.2)
 
     def relations(self) -> str:
         return self.sql("SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace")
@@ -270,35 +284,6 @@ def test_newer_archive_is_refused_before_anything_changes(tmp_path, database, du
 
     assert result.returncode != 0
     assert "schema version 52" in result.stderr
-    assert database.relations() == "0"
-
-
-@pytest.mark.parametrize(
-    ("ledger", "message"),
-    [
-        ("SELECT generate_series(1, 52) UNION SELECT 999999", "only knows versions up to"),
-        ("SELECT generate_series(1, 51)", "the oldest the installed release can upgrade is 52"),
-        ("SELECT generate_series(1, 52) EXCEPT SELECT 30", "damaged: migration 30 is missing"),
-        ("SELECT 1 WHERE false", "no record of applied migrations"),
-        (None, "no record of applied migrations"),
-    ],
-    ids=["unknown", "too-old", "damaged", "empty-ledger", "no-ledger"],
-)
-def test_unsupported_archive_is_refused_before_anything_changes(tmp_path, database, ledger, message):
-    database.sql("CREATE TABLE points (id int)")
-    if ledger is not None:
-        database.sql(
-            "CREATE TABLE schema_migrations (version int PRIMARY KEY, applied_at timestamptz DEFAULT now());"
-            f"INSERT INTO schema_migrations (version) {ledger}"
-        )
-    archive = _podman("exec", database.container, "pg_dump", "-U", "mileage", "-d", "mileage", "-Fc")
-    database.recreate()
-
-    result = _restore(tmp_path, database, archive)
-
-    assert result.returncode == 1
-    assert message in result.stderr
-    assert "Nothing was changed" in result.stderr
     assert database.relations() == "0"
 
 
@@ -462,6 +447,10 @@ class _Site:
         return asyncio.run(self._open(run))
 
 
+def _archive(server: _Database, *options: str) -> bytes:
+    return _podman("exec", server.container, "pg_dump", "-U", "mileage", "-d", "mileage", "-Fc", *options)
+
+
 @pytest.fixture(scope="module")
 def accounts_dump(server):
     """An archive of the real schema with two signed-in accounts."""
@@ -486,8 +475,56 @@ def accounts_dump(server):
     account_ids = asyncio.run(seed())
     issued = _Site(server.url).sign_in(account_ids)
     assert _Site(server.url).works(issued) == [(True, True)] * 2
-    archive = _podman("exec", server.container, "pg_dump", "-U", "mileage", "-d", "mileage", "-Fc")
-    return archive, account_ids, issued
+    return _archive(server), account_ids, issued
+
+
+# Each leaves the archive's role schema and data as they are.
+REFUSED_LEDGERS = {
+    "unknown": ("INSERT INTO schema_migrations (version) VALUES (999999)", "only knows versions up to"),
+    "too-old": ("DELETE FROM schema_migrations WHERE version > 51",
+                "the oldest the installed release can upgrade is 52"),
+    "damaged": ("DELETE FROM schema_migrations WHERE version = 30", "damaged: migration 30 is missing"),
+    "empty-ledger": ("DELETE FROM schema_migrations", "no record of applied migrations"),
+    "no-ledger": ("DROP TABLE schema_migrations", "no record of applied migrations"),
+}
+
+
+@pytest.fixture(scope="module")
+def refused_dumps(server, accounts_dump):
+    server.recreate()
+    _podman("exec", "-i", server.container, "pg_restore", "-U", "mileage", "-d", "mileage",
+            "--exit-on-error", stdin=accounts_dump[0])
+    server.sql("CREATE TABLE kept AS SELECT * FROM schema_migrations")
+    dumps = {}
+    for case, (change, _) in REFUSED_LEDGERS.items():
+        server.sql(change)
+        dumps[case] = _archive(server, "--exclude-table=kept")
+        if case != "no-ledger":
+            server.sql("DELETE FROM schema_migrations; INSERT INTO schema_migrations SELECT * FROM kept")
+    return dumps
+
+
+def _cluster_state(database: _Database) -> str:
+    """Everything a restore could write: roles, which outlive the database, with
+    the transaction that last changed each, and the database's own objects."""
+    return database.sql(
+        "SELECT string_agg(rolname || ' ' || xmin || ' ' || rolcanlogin, ',' ORDER BY rolname) FROM pg_authid;"
+        "SELECT string_agg(nspname, ',' ORDER BY nspname) FROM pg_namespace;"
+        "SELECT count(*) FROM pg_class; SELECT count(*) FROM pg_proc; SELECT count(*) FROM pg_extension")
+
+
+@pytest.mark.parametrize("case", REFUSED_LEDGERS)
+def test_unsupported_archive_is_refused_before_anything_changes(tmp_path, server, refused_dumps, case):
+    server.recreate()
+    before = _cluster_state(server)
+
+    result = _restore(tmp_path, server, refused_dumps[case])
+
+    assert result.returncode == 1
+    assert REFUSED_LEDGERS[case][1] in result.stderr
+    assert "Nothing was changed" in result.stderr
+    assert server.relations() == "0"
+    assert _cluster_state(server) == before
 
 
 def _versions(database: _Database) -> dict[int, int]:
@@ -525,6 +562,92 @@ def test_each_restore_ends_every_earlier_session_and_api_grant(tmp_path, server,
     assert all(seen[0][owner] != seen[1][owner] for owner in account_ids)
     between = [tokens.grant_id for _, _, tokens in old[2:4]]
     assert server.sql(f"SELECT count(*) FROM api_grants WHERE public_id IN ('{between[0]}', '{between[1]}')") == "0"
+
+
+def _interrupt(tmp_path: Path, database: _Database, archive: bytes, ready, **overrides: str) -> str:
+    """Presses Ctrl+C on a restore once it is ready, and returns its errors."""
+    command, env = _command(tmp_path, database, archive, **overrides)
+    process = subprocess.Popen(
+        command, cwd=tmp_path, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        # A test run started in the background ignores Ctrl+C, and bash cannot
+        # trap a signal it was started ignoring.
+        start_new_session=True, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+    )
+    try:
+        _wait_for_load(process, ready, "the restore never reached the point to interrupt")
+        os.killpg(process.pid, signal.SIGINT)
+        _, stderr = process.communicate(timeout=20)
+    finally:
+        if process.poll() is None:
+            # SIGTERM lets the script stop the load, which holds its output.
+            process.terminate()
+            try:
+                process.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+    assert process.returncode == 130, stderr
+    return stderr
+
+
+def _assert_restored_and_signed_out(database: _Database, accounts_dump) -> None:
+    _, account_ids, before_backup = accounts_dump
+    site = _Site(database.url)
+    assert site.works(before_backup) == [(False, False)] * 2
+    assert site.refreshes(before_backup) == [False] * 2
+    assert site.works(site.sign_in(account_ids)) == [(True, True)] * 2
+    assert database.sql("SELECT public.storage_usage_consistent()") == "t"
+
+
+def test_role_bearing_archive_interrupted_during_the_load_is_retried_into_the_same_database(
+    tmp_path, server, accounts_dump
+):
+    archive = accounts_dump[0]
+    server.recreate()
+    paused = tmp_path / "paused"
+    before = _cluster_state(server)
+
+    stderr = _interrupt(
+        tmp_path, server, archive, lambda: paused.exists() and server.load_sessions() == "1",
+        # Most of this archive is its table of contents, and pg_restore connects
+        # only after reading that. The end is in the data of the last table.
+        PAUSE_AT=str(len(archive) - 16), PAUSED=str(paused))
+
+    # The roles were prepared, so they are no reason to refuse the retry.
+    assert _cluster_state(server) != before
+    assert "its result is unclear" in stderr
+    # The guide's answer: restart the database, which ends what is left of the
+    # load, then run the same command again.
+    server.restart()
+    assert server.relations() == "0"
+    retry = _restore(tmp_path, server, archive)
+    assert retry.returncode == 0, retry.stderr
+    _assert_restored_and_signed_out(server, accounts_dump)
+
+
+def test_restore_interrupted_before_the_roles_are_finalized_needs_a_fresh_database(
+    tmp_path, server, accounts_dump
+):
+    archive, account_ids, _ = accounts_dump
+    server.recreate()
+    finalizing = tmp_path / "finalizing"
+
+    stderr = _interrupt(tmp_path, server, archive, finalizing.exists, PAUSE_FINALIZE=str(finalizing))
+
+    assert "data restored, but restricted-role reconstruction" in stderr
+    assert "Keep the app stopped; restore into a fresh database" in stderr
+    # The load is committed with the versions of the archive, so old sessions
+    # are still good, and the same database is refused.
+    assert _versions(server) == dict(zip(account_ids, [1, 7]))
+    again = _restore(tmp_path, server, archive)
+    assert again.returncode == 1
+    assert "not empty; refusing to restore over existing data" in again.stderr
+    assert _versions(server) == dict(zip(account_ids, [1, 7]))
+
+    server.recreate()
+    fresh = _restore(tmp_path, server, archive)
+    assert fresh.returncode == 0, fresh.stderr
+    _assert_restored_and_signed_out(server, accounts_dump)
 
 
 def _plain_accounts_dump(server: _Database, version: str) -> bytes:
