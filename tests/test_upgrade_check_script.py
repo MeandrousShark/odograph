@@ -179,6 +179,9 @@ _SEEDED_TRIPS = [
 _SEEDED_PLAN = json.dumps({
     "trips": _SEEDED_TRIPS, "split_point": {"id": 900, "at": "2026-01-01T01:15:00+00:00"}})
 
+# What the replay reports for each device the base release has points for.
+_ALL_REPLAYED = "replayed 1 1 200 QA-IPHONE\nreplayed 1 2 37 test\nreplayed 1 3 1 postrestore-check"
+
 _FAKE_TRIP_RECORD = f"SEEDED = {_SEEDED_TRIPS!r}\n" + r"""
 import json, os, pathlib, sys
 args = sys.argv[1:]
@@ -323,6 +326,7 @@ case "${1-}" in
         [ "$original" = "${original%% run *} run --rm --no-deps -T app python - QA-IPHONE test" ] || exit 95
         cat > "$FAKE_STAGE.program"
         echo replay > "$FAKE_STAGE"
+        printf '%s\n' "${FAKE_REPLAYED-$FAKE_ALL_REPLAYED}"
         exit "${FAKE_REPLAY_EXIT:-0}"
         ;;
     exec)
@@ -336,15 +340,17 @@ case "${1-}" in
                 done
                 exit 0
                 ;;
-            *"AS detector_lock_held"*)
+            *"SELECT a.pid AS detector_lock_holder"*)
+                [ "${FAKE_LOCK_FAULT:-}" != stalled-probe ] || sleep 60
                 if [ -f "$FAKE_LOCK_HOLDER" ] && { [ "${FAKE_LOCK_FAULT:-}" != lost ] || [ "$(cat "$FAKE_ACTIVE_APP")" = base ]; }; then
-                    printf '%s\n' t
-                else
-                    printf '%s\n' f
+                    echo 4242
                 fi
                 exit 0
                 ;;
-            *"AS detector_lock_released"*) rm -f "$FAKE_LOCK_HOLDER"; exit 0 ;;
+            *"AS detector_lock_released"*"a.application_name = 'odograph-upgrade-drill'"*"l.granted AND a.pid = 4242"*)
+                [ "${FAKE_LOCK_FAULT:-}" != stalled-release ] || sleep 60
+                rm -f "$FAKE_LOCK_HOLDER"; exit 0 ;;
+            *"AS points_to_replay"*) printf '%s\n' '1|1|200' '1|2|37' '1|3|1'; exit 0 ;;
             *"AS seeded_edits"*) printf '%s\n' "$FAKE_SEEDED_PLAN"; exit 0 ;;
             *"AS snapped_trips"*) printf '%s\n' 1; exit 0 ;;
             *pg_isready*) exit 0 ;;
@@ -766,6 +772,7 @@ def _run(
         "FAKE_STAGE": str(tmp_path / "stage"),
         "FAKE_LOCK_HOLDER": str(tmp_path / "lock-holder"),
         "FAKE_SEEDED_PLAN": _SEEDED_PLAN,
+        "FAKE_ALL_REPLAYED": _ALL_REPLAYED,
         "FAKE_VOLUME_FAILURE": "1" if volume_failure else "",
         "FAKE_UP_EXIT": "42" if fail_up else "0",
         "TMPDIR": str(scratch_root),
@@ -908,7 +915,7 @@ def test_candidate_image_uses_app_only_override_without_build_and_tears_down(
     # Once in place, and once on a new volume for the restored archive.
     for db_up, app_up in (candidate_up[:2], candidate_up[2:]):
         assert db_up.endswith(" up -d db")
-        assert app_up.endswith(" up -d --no-build app")
+        assert app_up.endswith(" up -d --no-build --no-deps app")
         assert "--build" not in app_up
     assert not any(line.endswith(" build app") and "compose.candidate-image" in line for line in lines)
     assert any(line.endswith(" down") for line in lines)
@@ -1758,11 +1765,11 @@ def test_image_only_keeps_the_base_install_and_changes_only_the_app_image(
         assert db_up.endswith(" up -d db")
         if candidate_image:
             assert "compose.candidate-image.override.yml" in app_up
-            assert app_up.endswith(" up -d --no-build app")
+            assert app_up.endswith(" up -d --no-build --no-deps app")
             assert f"image: '{candidate_image}'" in override_capture.read_text()
         else:
             assert "compose.build.override.yml" in app_up
-            assert app_up.endswith(" up -d --build app")
+            assert app_up.endswith(" up -d --build --no-deps app")
     assert list(scratch_root.glob("upgrade_check.*")) == []
 
 
@@ -1906,7 +1913,7 @@ def test_database_image_swap_upgrades_and_rolls_back_on_the_same_volume(
     app_up = [i for i, line in enumerate(lines) if "/cand/" in line and " up " in f" {line} " and line.endswith(" app")]
     assert len(app_up) == 2 and candidate_db_up < app_up[0] < swap_back_up < db_ups[5] < app_up[1]
     if candidate_image:
-        assert lines[app_up[0]].endswith(" up -d --no-build app")
+        assert lines[app_up[0]].endswith(" up -d --no-build --no-deps app")
     children = [line for line in lines if line.startswith("child|")]
     assert len(children) == 8
     assert "same database identity (postgresql=16.15" in result.stdout
@@ -2654,7 +2661,7 @@ def test_step_7a_applies_the_rate_correction_in_both_branches(
         "verify_detector_reprocess() { :; }; verify_defaulted_additions() { :; }; wait_for_pg_ready() { :; }\n"
         "detector_lock_key_of() { echo 1; }; hold_detector_lock() { :; }; detector_lock_is_held() { :; }\n"
         "release_detector_lock() { :; }; replay_detector() { :; }; assert_seeded_edits() { :; }\n"
-        "start_candidate_app() { :; }; step7_sign_ins() { :; }\n"
+        "start_candidate_app() { :; }; step7_sign_ins() { :; }; assert_replay_covered() { :; }\n"
         'capture_manifest() { cp "$SCRATCH/candidate-rows.txt" "$2"; }\n'
         f"{step_7a}}}\nstep7_upgrade",
     )
@@ -2870,9 +2877,9 @@ def test_drill_replays_the_detector_between_two_comparisons_with_background_pass
     def first(text, after=0):
         return next(i for i in range(after, len(lines)) if text in lines[i])
 
-    order = [first(" up -d db"), first("pg_advisory_lock("), first("AS detector_lock_held")]
+    order = [first(" up -d db"), first("pg_advisory_lock("), first("AS detector_lock_holder")]
     order.append(first(" app", first(" up -d", order[-1])))
-    for text in ("FROM trips t ORDER BY id", "AS detector_lock_held", " stop app", "AS detector_lock_released",
+    for text in ("FROM trips t ORDER BY id", "AS detector_lock_holder", " stop app", "AS detector_lock_released",
                  " run --rm --no-deps -T app python - QA-IPHONE test", "FROM trips t ORDER BY id", " start app",
                  "reset-password"):
         order.append(first(text, order[-1] + 1))
@@ -2902,6 +2909,74 @@ def test_drill_fails_when_an_edit_is_lost_or_cannot_be_checked(tmp_path, fault, 
     assert f"[FAIL] {message}" in result.stderr
     # Whatever failed, the session that holds the lock is gone.
     assert not (tmp_path / "lock-holder").exists()
+
+
+@pytest.mark.parametrize("replayed,shown", [
+    (_ALL_REPLAYED.rsplit("\n", 1)[0], "account 1, device 3: 1 points before the upgrade, replayed none"),
+    (_ALL_REPLAYED.replace("2 37", "2 36"), "account 1, device 2: 37 points before the upgrade, replayed 36"),
+], ids=["missing-device", "missing-point"])
+def test_drill_fails_when_the_replay_leaves_out_a_device_or_point(tmp_path, replayed, shown):
+    repo, base_ref, candidate_ref = _install_repo(tmp_path, modern_auth=True, owned_schema=True)
+    result, _, _, _ = _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref], tmp_path, fail_up=False,
+        modern_auth=True, owned_schema=True, extra_env={"FAKE_REPLAYED": replayed})
+    assert result.returncode != 0
+    assert shown in result.stderr
+    assert "[FAIL] step 7: the full reprocess did not cover every device and point" in result.stderr
+
+
+@pytest.mark.parametrize("fault,message", [
+    ("stalled-probe", "step 7: could not hold the detector lock before the candidate starts"),
+    ("stalled-release", "step 7: the drill's detector lock session did not end"),
+])
+def test_a_stalled_lock_call_is_cut_off_and_cleanup_still_finishes(tmp_path, fault, message):
+    repo, base_ref, candidate_ref = _install_repo(tmp_path)
+    script = repo / "scripts" / "upgrade_check.sh"
+    source = script.read_text()
+    for name, usual, short in (("WAIT", 90, 3), ("RELEASE", 20, 3), ("PROBE", 15, 2)):
+        assert f"\nDETECTOR_LOCK_{name}_S={usual}\n" in source
+        source = source.replace(f"DETECTOR_LOCK_{name}_S={usual}", f"DETECTOR_LOCK_{name}_S={short}")
+    script.write_text(source)
+    # The stalled call would last a minute, longer than _run waits.
+    result, log, _, scratch = _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref], tmp_path, fail_up=False,
+        extra_env={"FAKE_LOCK_FAULT": fault})
+    assert result.returncode != 0
+    assert f"[FAIL] {message}" in result.stderr
+    assert log.read_text().splitlines()[-1].startswith("runtime|podman|image ls")
+    assert list(scratch.glob("upgrade_check.*")) == []
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((tmp_path / "lock-holder").read_text()), 0)
+
+
+def test_manifest_comparison_ends_lines_at_newlines_only(tmp_path):
+    # PostgreSQL leaves these two separators unescaped in JSON, and Python's
+    # splitlines() would break a row at them.
+    script = _bash_with_functions(
+        tmp_path, "separators.sh",
+        ("step_pass", "step_fail", "assert_manifests_equal", "strip_schema_version_section",
+         "assert_data_manifests_equal", "strip_reprocess_fields", "assert_reprocessed_data_manifests_equal",
+         "apply_intended_differences", "compare_with_upgraded"),
+        'SCRATCH="$1"; BASE_SCHEMA_VERSION=51\ncompare_with_upgraded candidate "$2" 52 "step 7a: same"')
+
+    def manifest(notes: str) -> str:
+        row = json.dumps({"id": 1, "notes": notes, "source": "manual"}, ensure_ascii=False)
+        return f"== schema_version ==\n52\n== exact_trips ==\n{row}\n== exact_mileage_rates ==\n{_rate_row()}\n"
+
+    for comparison in ("assert_data_manifests_equal", "assert_reprocessed_data_manifests_equal"):
+        for before, after, same in (
+            ("a\u2028b\u2029c", "a\u2028b\u2029c", True), ("a\u2028b", "a\u2029b", False),
+        ):
+            (tmp_path / "manifest-after-ingest.txt").write_text(manifest(before), encoding="utf-8")
+            (tmp_path / "candidate.txt").write_text(
+                manifest(after).replace(_rate_row(), _CORRECTED), encoding="utf-8")
+            result = subprocess.run(
+                [str(script), str(tmp_path), comparison], capture_output=True, text=True, timeout=20)
+            assert (result.returncode == 0) is same, result.stdout + result.stderr
+            assert "Traceback" not in result.stderr
+            # Rewriting the rate rows leaves every other line as it was.
+            assert manifest(after).split("\n")[3] in (tmp_path / "candidate-found.txt").read_text(
+                encoding="utf-8").split("\n")
 
 
 def test_a_difference_is_allowed_only_while_it_is_listed(tmp_path):

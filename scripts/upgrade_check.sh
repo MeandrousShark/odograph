@@ -41,6 +41,11 @@ OIDC_EMAIL="drill-oidc@example.test"
 SEEDED_DEVICES=(QA-IPHONE test)
 DETECTOR_LOCK_NAME="odograph-upgrade-drill"
 DETECTOR_LOCK_CLIENT=""
+DETECTOR_LOCK_BACKEND=""
+# Seconds to get the lock, to end its session, and for one question about it.
+DETECTOR_LOCK_WAIT_S=90
+DETECTOR_LOCK_RELEASE_S=20
+DETECTOR_LOCK_PROBE_S=15
 
 # Every difference an upgrade may make to the recorded data, one per line:
 # "area|table.field|rule|since|value". An entry applies when the base predates
@@ -287,11 +292,14 @@ start_base_app() {
     fi
 }
 
+# The candidate's database is up by now and holds the drill's detector lock, so
+# starting the app must not touch it. podman-compose 1.3.0 accepts --no-deps
+# but ignores it; there the running database simply stays.
 start_candidate_app() {
     if [ -n "$CANDIDATE_IMAGE" ]; then
-        compose_cand up -d --no-build app
+        compose_cand up -d --no-build --no-deps app
     else
-        compose_cand up -d --build app
+        compose_cand up -d --build --no-deps app
     fi
 }
 
@@ -363,8 +371,45 @@ remove_stamp_images() {
 
 # --- detector lock ----------------------------------------------------------
 # A session of the drill's own holds the app's detector lock exclusively, so
-# that no background pass changes a trip before the first comparison. Its
-# backend is found by application name, never by process id.
+# that no background pass changes a trip before the first comparison. Every
+# question about it is cut off in time, so a frontend or psql that hangs can
+# neither outlast a deadline nor keep cleanup from finishing.
+
+# Starts a command in a process group of its own, since a Compose frontend runs
+# the container client as a child. Sets GROUP_PID.
+start_group() {
+    set -m
+    "$@" </dev/null &
+    GROUP_PID=$!
+    set +m
+}
+
+end_group() {
+    local pid="$1" _
+    kill -TERM -- "-$pid" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 -- "-$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    kill -KILL -- "-$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+}
+
+# Runs a command for at most that many seconds. Fails when it had to be ended.
+bounded() {
+    local deadline pid
+    deadline=$(( $(date +%s) + $1 )); shift
+    start_group "$@"
+    pid="$GROUP_PID"
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            end_group "$pid"
+            return 1
+        fi
+        sleep 0.05
+    done
+    wait "$pid"
+}
 
 detector_lock_key_of() {
     local key
@@ -373,44 +418,66 @@ detector_lock_key_of() {
     printf '%d\n' "$key"
 }
 
+# The sessions of the drill's name that hold the lock, in FROM and WHERE form.
+detector_lock_holder_sql() {
+    printf '%s' "FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE a.application_name = '${DETECTOR_LOCK_NAME}' AND a.datname = current_database() AND l.locktype = 'advisory' AND l.objsubid = 1 AND l.classid = $(($1 >> 32)) AND l.objid = $(($1 & 0xFFFFFFFF)) AND l.mode = 'ExclusiveLock' AND l.granted"
+}
+
+# Prints the backend that holds the lock, if one does.
+detector_lock_holder() {
+    local key="$1" seconds="$2" holder
+    holder="$(bounded "$seconds" db_query "$CAND_DIR" "SELECT a.pid AS detector_lock_holder $(detector_lock_holder_sql "$key")")" || return 1
+    [[ "$holder" =~ ^[1-9][0-9]*$ ]] || return 1
+    printf '%s\n' "$holder"
+}
+
 detector_lock_is_held() {
-    local key="$1"
-    [ "$(db_query "$CAND_DIR" "SELECT count(*) = 1 AS detector_lock_held FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE a.application_name = '${DETECTOR_LOCK_NAME}' AND a.datname = current_database() AND l.locktype = 'advisory' AND l.objsubid = 1 AND l.classid = $((key >> 32)) AND l.objid = $((key & 0xFFFFFFFF)) AND l.mode = 'ExclusiveLock' AND l.granted")" = t ]
+    [ -n "$DETECTOR_LOCK_BACKEND" ] \
+        && [ "$(detector_lock_holder "$1" "$DETECTOR_LOCK_PROBE_S")" = "$DETECTOR_LOCK_BACKEND" ]
 }
 
 hold_detector_lock() {
-    local key="$1" deadline
+    local key="$1" deadline left
+    DETECTOR_LOCK_KEY="$key"
+    DETECTOR_LOCK_BACKEND=""
     # The session ends by itself after half an hour, whatever happens here.
-    compose_cand exec -T db psql -X -q -At -v ON_ERROR_STOP=1 -U mileage \
+    start_group compose_cand exec -T db psql -X -q -At -v ON_ERROR_STOP=1 -U mileage \
         -d "dbname=mileage application_name=${DETECTOR_LOCK_NAME}" \
         -c "SET lock_timeout = '60s'" -c "SELECT pg_advisory_lock(${key})" -c "SELECT pg_sleep(1800)" \
-        </dev/null >"$SCRATCH/detector-lock.log" 2>&1 &
-    DETECTOR_LOCK_CLIENT=$!
-    deadline=$(( $(date +%s) + 90 ))
-    while ! detector_lock_is_held "$key"; do
+        >"$SCRATCH/detector-lock.log" 2>&1
+    DETECTOR_LOCK_CLIENT="$GROUP_PID"
+    deadline=$(( $(date +%s) + DETECTOR_LOCK_WAIT_S ))
+    while :; do
+        left=$(( deadline - $(date +%s) ))
+        [ "$left" -gt 0 ] || return 1
         kill -0 "$DETECTOR_LOCK_CLIENT" 2>/dev/null || return 1
-        [ "$(date +%s)" -lt "$deadline" ] || return 1
+        [ "$left" -le "$DETECTOR_LOCK_PROBE_S" ] || left="$DETECTOR_LOCK_PROBE_S"
+        if DETECTOR_LOCK_BACKEND="$(detector_lock_holder "$key" "$left")"; then
+            return 0
+        fi
+        DETECTOR_LOCK_BACKEND=""
         sleep 0.2
     done
 }
 
-# Ends the session and waits for its client. Safe to call when none was started.
+# Ends the session and waits for its client. Only the backend seen holding the
+# lock is ended, and only while it still does. Safe to call when none was
+# started.
 release_detector_lock() {
     local deadline result=0
     [ -n "$DETECTOR_LOCK_CLIENT" ] || return 0
-    db_query "$CAND_DIR" "SELECT count(pg_terminate_backend(pid)) AS detector_lock_released FROM pg_stat_activity WHERE application_name = '${DETECTOR_LOCK_NAME}'" \
-        >/dev/null 2>&1 || result=1
-    deadline=$(( $(date +%s) + 20 ))
-    while kill -0 "$DETECTOR_LOCK_CLIENT" 2>/dev/null; do
-        if [ "$(date +%s)" -ge "$deadline" ]; then
-            kill "$DETECTOR_LOCK_CLIENT" 2>/dev/null || true
-            result=1
-            break
-        fi
-        sleep 0.2
-    done
-    wait "$DETECTOR_LOCK_CLIENT" 2>/dev/null || true
+    if [ -n "$DETECTOR_LOCK_BACKEND" ]; then
+        bounded "$DETECTOR_LOCK_PROBE_S" db_query "$CAND_DIR" "SELECT count(pg_terminate_backend(a.pid)) AS detector_lock_released $(detector_lock_holder_sql "$DETECTOR_LOCK_KEY") AND a.pid = ${DETECTOR_LOCK_BACKEND}" \
+            >/dev/null 2>&1 || result=1
+        deadline=$(( $(date +%s) + DETECTOR_LOCK_RELEASE_S ))
+        while [ "$result" -eq 0 ] && kill -0 "$DETECTOR_LOCK_CLIENT" 2>/dev/null; do
+            [ "$(date +%s)" -lt "$deadline" ] || result=1
+            sleep 0.2
+        done
+    fi
+    end_group "$DETECTOR_LOCK_CLIENT"
     DETECTOR_LOCK_CLIENT=""
+    DETECTOR_LOCK_BACKEND=""
     return "$result"
 }
 
@@ -988,17 +1055,19 @@ def july_2026_rate(section, value):
 RULES = {"july-2026-rate": july_2026_rate}
 
 base_path, candidate_path, base_out, candidate_out, *entries = sys.argv[1:]
-with open(base_path) as manifest:
-    base = manifest.read().splitlines()
-with open(candidate_path) as manifest:
-    candidate = manifest.read().splitlines()
+# JSON strings may hold other characters that Python counts as line ends.
+def read_lines(path):
+    with open(path, encoding="utf-8", newline="") as manifest:
+        return manifest.read().removesuffix("\n").split("\n")
+
+base, candidate = read_lines(base_path), read_lines(candidate_path)
 for entry in entries:
     _area, field, rule, _since, value = entry.split("|")
     if rule not in RULES:
         raise SystemExit(f"unknown rule in the intended differences: {entry}")
     RULES[rule]("exact_" + field.split(".")[0], value)
 for path, lines in ((base_out, base), (candidate_out, candidate)):
-    with open(path, "w") as manifest:
+    with open(path, "w", encoding="utf-8", newline="") as manifest:
         manifest.write("\n".join(lines) + "\n")
 PYEOF
 }
@@ -1031,8 +1100,10 @@ def row_text(value):
 section = None
 stays = []
 out = []
-with open(sys.argv[1]) as manifest:
-    lines = manifest.read().splitlines()
+sys.stdout.reconfigure(encoding="utf-8", newline="")
+# JSON strings may hold other characters that Python counts as line ends.
+with open(sys.argv[1], encoding="utf-8", newline="") as manifest:
+    lines = manifest.read().removesuffix("\n").split("\n")
 for line in lines + [None]:
     if line is None or (line.startswith("== ") and line.endswith(" ==")):
         if section == "exact_stays":
@@ -1440,7 +1511,7 @@ import sys
 
 expected = json.load(open(sys.argv[1]))
 sections = {}
-for line in open(sys.argv[2], encoding="utf-8").read().splitlines():
+for line in open(sys.argv[2], encoding="utf-8", newline="").read().removesuffix("\n").split("\n"):
     if line.startswith("== "):
         rows = sections.setdefault(line[3:-3], [])
     else:
@@ -1591,7 +1662,7 @@ capture_db_service_config() {
 import pathlib
 import sys
 
-source = pathlib.Path(sys.argv[1]).read_text().splitlines()
+source = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").removesuffix("\n").split("\n")
 start = None
 for index, line in enumerate(source):
     if line.rstrip() == "  db:":
@@ -2004,6 +2075,7 @@ step6_post_restore_check() {
     [ "$after" -eq "$((before + 1))" ] \
         || step_fail "step 6: points count for device '$POSTRESTORE_DEVICE' did not increment ($before -> $after)"
 
+    record_replay_expectation
     capture_manifest "$BASE_DIR" "$SCRATCH/manifest-after-ingest.txt"
     assert_seeded_edits manifest-after-ingest \
         || step_fail "step 6: the seeded edits are not in the trip record before the upgrade"
@@ -2169,9 +2241,39 @@ compare_with_upgraded() {
     "$comparison" "$SCRATCH/$name-expected.txt" "$SCRATCH/$name-found.txt" "$desc"
 }
 
+# Keeps the account, device and point count of every device the detector runs
+# for, as the base release has them, so that one the candidate leaves out is
+# missed. Devices have ids from schema 26 on.
+record_replay_expectation() {
+    [ "$BASE_SCHEMA_VERSION" -ge 26 ] || return 0
+    db_query "$BASE_DIR" "SELECT d.account_id, d.id, count(p.id) AS points_to_replay FROM accounts a JOIN tracking_devices d ON d.account_id = a.id JOIN points p ON p.account_id = d.account_id AND p.tracking_device_id = d.id WHERE a.is_enabled AND d.enabled AND d.revoked_at IS NULL GROUP BY 1, 2 ORDER BY 1, 2" \
+        > "$SCRATCH/points-to-replay.txt" || step_fail "step 6: could not record the devices to replay"
+    [ -s "$SCRATCH/points-to-replay.txt" ] || step_fail "step 6: no device has points to replay"
+}
+
+# Fails unless the replay's own statistics account for every recorded device
+# with exactly its points.
+assert_replay_covered() {
+    [ "$BASE_SCHEMA_VERSION" -ge 26 ] || return 0
+    awk '
+        FNR == NR { if ($1 == "replayed" && NF >= 4) points[$2 "|" $3] = $4; next }
+        {
+            split($0, row, "|")
+            found = points[row[1] "|" row[2]]
+            if (found != row[3]) {
+                print "account " row[1] ", device " row[2] ": " row[3] " points before the upgrade, replayed " (found == "" ? "none" : found)
+                bad = 1
+            }
+            rows++
+        }
+        END { exit bad || !rows }
+    ' "$SCRATCH/replay.txt" "$SCRATCH/points-to-replay.txt" >&2
+}
+
 # Runs the runner's full reprocess on every enabled device with points, with
-# the app stopped. Fails unless the runner counted every point of a device, and
-# unless each device named in the arguments was among them.
+# the app stopped, and prints the points its statistics count for each. Fails
+# unless the runner counted every point of a device, and unless each device
+# named in the arguments was among them.
 replay_detector() {
     compose_cand run --rm --no-deps -T app python - "$@" <<'PYEOF'
 import asyncio
@@ -2200,7 +2302,7 @@ async def replay(pool, capacity, cfg):
         stats = runner.last_stats
         if stats is None or stats["points"] != points:
             raise SystemExit(f"device {label}: the detector did not process its {points} points: {stats}")
-        print(f"replayed {label}: {points} points, {stats['trips']} trips")
+        print("replayed", pool.principal.account_id, device, stats["points"], label)
         yield label
 
 async def main(wanted):
@@ -2230,8 +2332,11 @@ step7_replay() {
     compose_cand stop app >/dev/null
     release_detector_lock \
         || step_fail "step 7: the drill's detector lock session did not end"
-    replay_detector "${SEEDED_DEVICES[@]}" \
+    replay_detector "${SEEDED_DEVICES[@]}" > "$SCRATCH/replay.txt" \
         || step_fail "step 7: the full reprocess did not cover every seeded device"
+    cat "$SCRATCH/replay.txt"
+    assert_replay_covered \
+        || step_fail "step 7: the full reprocess did not cover every device and point there was before the upgrade"
     capture_manifest "$CAND_DIR" "$SCRATCH/manifest-after-replay.txt"
     compare_with_upgraded manifest-after-replay assert_reprocessed_data_manifests_equal "$version" \
         "step 7a: a full reprocess of every device changed nothing but its own fields (detected trip detector_version and updated_at, stay ids)"
