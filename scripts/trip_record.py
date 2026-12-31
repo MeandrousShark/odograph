@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""Capture what an upgrade must keep, and compare two captures.
+
+    scripts/trip_record.py trips --dir DIR --name NAME -- COMMAND...
+    scripts/trip_record.py figures --dir DIR --name NAME -- COMMAND...
+    scripts/trip_record.py compare --dir DIR BEFORE AFTER
+
+`trips` records every trip, and every deletion, merge and split of one.
+COMMAND runs psql as the database superuser, for example
+`docker compose exec -T db psql -U mileage -d mileage`.
+
+`figures` records the annual report's Summary sheet for every enabled account
+and every year with a trip. COMMAND runs a program in the app image under test
+with the app's environment, for example `docker compose exec -T app` or
+`docker compose run --rm --no-deps -T app`.
+
+`compare` reads the captures named BEFORE and AFTER, prints the number of
+differences per field and lists each one in DIR.
+
+The files hold personal data. Only their owner can read them, no file is ever
+overwritten or deleted, and trip ids are written nowhere else.
+
+Exit status: 0 done, or nothing differs; 1 differences found; 2 failed; 3 the
+database is older than any this script reads.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from collections import Counter
+
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+TRIP_SECTION = "trip_record"
+RESHAPE_SECTION = "removed_or_reshaped"
+
+LEDGER_SQL = """
+SELECT 'migration ' || version FROM public.schema_migrations ORDER BY version;
+SELECT 'end ' || count(*) FROM public.schema_migrations;
+"""
+
+SCHEMA_52_SQL = """
+SELECT 'trip ' || json_build_object(
+    'account_id', t.account_id,
+    'account', a.email,
+    'device_id', t.tracking_device_id,
+    'device', d.label,
+    'trip_id', t.id,
+    'started_at', t.started_at,
+    'ended_at', t.ended_at,
+    'category', t.category,
+    'purpose', t.purpose,
+    'notes', t.notes,
+    'vehicle_id', t.vehicle_id,
+    'vehicle', v.name,
+    'exclusion', t.exclusion,
+    'expenses', (
+        SELECT coalesce(json_agg(json_build_object(
+            'expense_id', e.id, 'incurred_on', e.incurred_on, 'category', e.category, 'amount', e.amount
+        ) ORDER BY e.id), '[]')
+        FROM public.expenses e WHERE e.account_id = t.account_id AND e.trip_id = t.id),
+    'distance_m', t.distance_m,
+    'displayed_distance_m', coalesce(t.distance_snapped_m, t.distance_m))
+FROM public.trips t
+LEFT JOIN public.accounts a ON a.id = t.account_id
+LEFT JOIN public.tracking_devices d ON d.account_id = t.account_id AND d.id = t.tracking_device_id
+LEFT JOIN public.vehicles v ON v.account_id = t.account_id AND v.id = t.vehicle_id
+ORDER BY t.account_id, t.started_at, t.tracking_device_id, t.id;
+
+SELECT 'reshape ' || json_build_object(
+    'account_id', o.account_id,
+    'account', a.email,
+    'device_id', o.tracking_device_id,
+    'device', d.label,
+    'kind', o.kind,
+    'range_start', o.range_start,
+    'range_end', o.range_end,
+    'point_id', o.point_id,
+    'point_at', p.recorded_at)
+FROM public.trip_boundary_overrides o
+LEFT JOIN public.accounts a ON a.id = o.account_id
+LEFT JOIN public.tracking_devices d ON d.account_id = o.account_id AND d.id = o.tracking_device_id
+LEFT JOIN public.points p ON p.account_id = o.account_id AND p.id = o.point_id
+ORDER BY o.account_id, o.tracking_device_id, coalesce(o.range_start, p.recorded_at), o.kind, o.id;
+
+SELECT 'end ' || ((SELECT count(*) FROM public.trips)
+    + (SELECT count(*) FROM public.trip_boundary_overrides));
+"""
+
+# Newest first. A database is read by the first query whose migration its
+# ledger holds. A migration that changes how these facts are stored adds the
+# query for its own number, printing the same fields.
+QUERIES = ((52, SCHEMA_52_SQL),)
+
+# A row security policy that would hide rows is an error here, and nothing can
+# be written.
+SESSION_SQL = """
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL row_security = off;
+SET LOCAL client_encoding = 'UTF8';
+SET LOCAL timezone = 'UTC';
+SET LOCAL datestyle = 'ISO';
+SET LOCAL extra_float_digits = 1;
+"""
+
+# Runs in the app image. The report's own preparation makes the workbook, with
+# its account check, and only the Summary sheet is read back.
+FIGURES_PROGRAM = '''
+import asyncio
+import io
+import json
+from types import SimpleNamespace
+
+from openpyxl import load_workbook
+
+from app.account_context import AccountPool, AccountPrincipal, account_id, control_connection
+from app.account_work import report_account_work
+from app.application_roles import application_role_pools
+from app.capacity import AdmissionManager
+from app.config import Config
+from app.preparation import PreparationOperation
+from app.report_preparation import prepare_report
+
+
+async def summary(cfg, capacity, pools, pool, year):
+    principal = pool.principal
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(config=cfg)),
+        state=SimpleNamespace(principal=principal, account_pool=pool, config=cfg),
+        session={}, url=SimpleNamespace(path=f"/report/{year}/export"))
+    body = bytearray()
+
+    async def send(message):
+        body.extend(message.get("body", b""))
+
+    async with capacity.operation("foreground", principal=principal):
+        spool = getattr(cfg, "preparation_spool_dir", "")
+        async with PreparationOperation(spool_root=spool) as operation:
+            request.state._preparation = operation
+
+            async def prepare():
+                async with report_account_work(pools.control, principal) as conn:
+                    request.state._report_control_connection = conn
+                    try:
+                        user = {"id": principal.account_id}
+                        response = await prepare_report(request, user, "annual_xlsx", year=year)
+                        await response({}, None, send)
+                    finally:
+                        await operation.close()
+
+            await operation.perform(prepare)
+    rows = []
+    book = load_workbook(io.BytesIO(bytes(body)), read_only=True)
+    for cells in book["Summary"].iter_rows(values_only=True):
+        cells = list(cells)
+        while cells and cells[-1] is None:
+            cells.pop()
+        rows.append(cells)
+    return rows
+
+
+async def main():
+    cfg = Config.from_env()
+    capacity = AdmissionManager(cfg)
+    count = 0
+    async with application_role_pools(cfg.database_url) as pools:
+        async with control_connection(pools.control) as conn:
+            cur = await conn.execute(
+                "SELECT id, is_enabled, auth_version, email FROM accounts WHERE is_enabled ORDER BY id")
+            accounts = await cur.fetchall()
+        for *binding, email in accounts:
+            pool = AccountPool(pools.runtime, AccountPrincipal(*binding))
+            async with pool.connection() as conn:
+                cur = await conn.execute(
+                    "SELECT DISTINCT s.display_tz, extract(year FROM t.started_at AT TIME ZONE s.display_tz)::int "
+                    "FROM trips t JOIN account_settings s ON s.account_id = t.account_id "
+                    "WHERE t.account_id = %s ORDER BY 2", (account_id(conn),))
+                years = await cur.fetchall()
+            for timezone, year in years:
+                rows = await summary(cfg, capacity, pools, pool, year)
+                print("year", json.dumps({"account_id": binding[0], "account": email, "timezone": timezone,
+                                          "year": year, "summary": rows}))
+                count += 1
+    print("end", count)
+
+
+asyncio.run(main())
+'''
+
+
+class RecordError(Exception):
+    def __init__(self, message: str, status: int = 2):
+        super().__init__(message)
+        self.status = status
+
+
+def run_command(command: list[str], text: str, kinds: tuple[str, ...]) -> list[tuple[str, str]]:
+    """Give the command `text` on stdin and return its marked lines. Lines a
+    Compose frontend adds are skipped. A last line that is missing or has
+    another count means that rows were lost."""
+    try:
+        result = subprocess.run(command, input=text.encode(), stdout=subprocess.PIPE)
+    except OSError as exc:
+        raise RecordError(f"could not run {command[0]}: {exc.strerror}") from None
+    if result.returncode != 0:
+        raise RecordError(f"the command failed (exit {result.returncode})")
+    lines = []
+    for line in result.stdout.decode().split("\n"):
+        kind, _, value = line.rstrip("\r").partition(" ")
+        if kind in (*kinds, "end"):
+            lines.append((kind, value))
+    if not lines or lines[-1] != ("end", str(len(lines) - 1)):
+        raise RecordError("the command's output is incomplete")
+    return lines[:-1]
+
+
+def new_path(directory: str, name: str) -> str:
+    try:
+        os.mkdir(directory, 0o700)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        raise RecordError(f"cannot create {directory}: {exc.strerror}") from None
+    path = os.path.join(directory, name)
+    if os.path.lexists(path):
+        raise RecordError(f"{path} already exists; choose another name")
+    return path
+
+
+def write_private(path: str, lines: list[str]) -> None:
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as output:
+            output.writelines(line + "\n" for line in lines)
+    except OSError as exc:
+        raise RecordError(f"cannot write {path}: {exc.strerror}") from None
+
+
+def capture_trips(directory: str, name: str, command: list[str]) -> None:
+    path = new_path(directory, name + ".trips")
+    psql = [*command, "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1"]
+    ledger = {int(value) for _, value in run_command(psql, SESSION_SQL + LEDGER_SQL + "COMMIT;\n", ("migration",))}
+    query = next((sql for migration, sql in QUERIES if migration in ledger), None)
+    if query is None:
+        raise RecordError(f"the database is older than schema {QUERIES[-1][0]}, the oldest this script reads", 3)
+    rows = run_command(psql, SESSION_SQL + query + "COMMIT;\n", ("trip", "reshape"))
+    trips = [value for kind, value in rows if kind == "trip"]
+    reshapes = [value for kind, value in rows if kind == "reshape"]
+    write_private(path, [f"== {TRIP_SECTION} ==", *trips, f"== {RESHAPE_SECTION} ==", *reshapes])
+    print(f"captured {len(trips)} trips and {len(reshapes)} deletions, merges and splits in {path}")
+
+
+def capture_figures(directory: str, name: str, command: list[str]) -> None:
+    path = new_path(directory, name + ".figures")
+    rows = run_command([*command, "python", "-"], FIGURES_PROGRAM, ("year",))
+    write_private(path, [value for _, value in rows])
+    print(f"captured the figures of {len(rows)} account years in {path}")
+
+
+def read_lines(path: str) -> list[str]:
+    try:
+        with open(path, encoding="utf-8", newline="\n") as capture:
+            return capture.read().split("\n")[:-1]
+    except OSError as exc:
+        raise RecordError(f"cannot read {path}: {exc.strerror}") from None
+
+
+def read_trips(path: str) -> tuple[dict, dict]:
+    sections: dict[str, list[str]] = {}
+    for line in read_lines(path):
+        if line.startswith("== "):
+            rows = sections.setdefault(line[3:-3], [])
+        elif sections:
+            rows.append(line)
+    if set(sections) != {TRIP_SECTION, RESHAPE_SECTION}:
+        raise RecordError(f"{path} is not a trip capture")
+    trips = {}
+    for row in map(json.loads, sections[TRIP_SECTION]):
+        trips[f"account {row['account_id']} trip {row['trip_id']}"] = row
+    return trips, {line: {} for line in sections[RESHAPE_SECTION]}
+
+
+def summary_figures(rows: list[list]) -> dict[tuple[str, str], object]:
+    """The Summary sheet as {(field, row name): value}. Blank rows separate its
+    blocks: the title, the headline figures, then tables and lists of
+    sentences under a heading."""
+    blocks: list[list[list]] = [[]]
+    for row in rows:
+        if row:
+            blocks[-1].append(row)
+        elif blocks[-1]:
+            blocks.append([])
+    figures: dict[tuple[str, str], object] = {}
+    for label, *values in blocks[1] if len(blocks) > 1 else []:
+        figures[label, ""] = values
+    for block in blocks[2:]:
+        heading, columns = None, None
+        for row in block:
+            if columns is not None:
+                name, copy = str(row[0]), 1
+                while (f"{heading}: {columns[1]}", name) in figures:
+                    copy += 1
+                    name = f"{row[0]} ({copy})"
+                for column, value in zip(columns[1:], row[1:]):
+                    figures[f"{heading}: {column}", name] = value
+            elif len(row) > 1:
+                heading, columns = heading or row[0], row
+            elif heading is None:
+                heading = row[0]
+            else:
+                figures.setdefault((heading, ""), []).append(row[0])
+    return figures
+
+
+def read_figures(path: str) -> dict[str, dict]:
+    captured = {}
+    for row in map(json.loads, read_lines(path)):
+        captured[f"account {row['account_id']} year {row['year']}"] = {
+            ("Time zone", ""): row["timezone"], **summary_figures(row["summary"])}
+    return captured
+
+
+def compare_rows(title: str, before: dict, after: dict, details: list[str]) -> bool:
+    lost = [key for key in before if key not in after]
+    added = [key for key in after if key not in before]
+    details += [f"{title}: only before: {key}" for key in lost]
+    details += [f"{title}: only after: {key}" for key in added]
+    fields: Counter[str] = Counter()
+    changed = 0
+    for key, old in before.items():
+        new = after.get(key, old)
+        changed += old != new
+        for field in dict.fromkeys([*old, *new]):
+            values = [json.dumps(side[field], ensure_ascii=False) if field in side else "absent"
+                      for side in (old, new)]
+            if values[0] == values[1]:
+                continue
+            label, row = field if isinstance(field, tuple) else (field, "")
+            fields[label] += 1
+            details.append(f"{title}: {key}: {label}{f' [{row}]' if row else ''}: {values[0]} -> {values[1]}")
+    print(f"{title}: {len(before)} before, {len(after)} after, {len(lost)} only before, "
+          f"{len(added)} only after, {changed} changed")
+    for label, count in sorted(fields.items()):
+        print(f"  {label}: {count}")
+    return bool(lost or added or fields)
+
+
+def compare(directory: str, before: str, after: str) -> int:
+    path = new_path(directory, f"{before}-to-{after}.differences")
+    details: list[str] = []
+    compared = found = False
+    for suffix in ("trips", "figures"):
+        paths = [os.path.join(directory, f"{name}.{suffix}") for name in (before, after)]
+        missing = [capture for capture in paths if not os.path.exists(capture)]
+        if len(missing) == 2:
+            continue
+        if missing:
+            raise RecordError(f"{missing[0]} does not exist, so the {suffix} cannot be compared")
+        compared = True
+        if suffix == "trips":
+            (old_trips, old_reshapes), (new_trips, new_reshapes) = map(read_trips, paths)
+            found |= compare_rows("trips", old_trips, new_trips, details)
+            found |= compare_rows("deletions, merges and splits", old_reshapes, new_reshapes, details)
+        else:
+            found |= compare_rows("account years", *map(read_figures, paths), details)
+    if not compared:
+        raise RecordError(f"no captures named {before} and {after} in {directory}")
+    write_private(path, details or ["no differences"])
+    print(f"details: {path}")
+    return 1 if found else 0
+
+
+def capture_name(value: str) -> str:
+    if not NAME.fullmatch(value):
+        raise argparse.ArgumentTypeError("a name holds letters, digits, dots, dashes and underscores")
+    return value
+
+
+def main(argv: list[str]) -> int:
+    command: list[str] = []
+    if "--" in argv:
+        split = argv.index("--")
+        argv, command = argv[:split], argv[split + 1:]
+    parser = argparse.ArgumentParser(
+        prog="trip_record.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    modes = parser.add_subparsers(dest="mode", required=True)
+    for mode in ("trips", "figures"):
+        capture = modes.add_parser(mode, usage=f"trip_record.py {mode} --dir DIR --name NAME -- COMMAND...")
+        capture.add_argument("--dir", required=True)
+        capture.add_argument("--name", required=True, type=capture_name)
+    comparison = modes.add_parser("compare")
+    comparison.add_argument("--dir", required=True)
+    comparison.add_argument("before", type=capture_name)
+    comparison.add_argument("after", type=capture_name)
+    args = parser.parse_args(argv)
+    if (args.mode == "compare") == bool(command):
+        parser.error("trips and figures need a command after --, and compare takes none")
+    try:
+        if args.mode == "compare":
+            return compare(args.dir, args.before, args.after)
+        capture = capture_trips if args.mode == "trips" else capture_figures
+        capture(args.dir, args.name, command)
+    except RecordError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return exc.status
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
