@@ -379,11 +379,15 @@ remove_stamp_images() {
 # Runs a command in a process group of its own, since a Compose frontend runs
 # the container client as a child. This shell leads the group and outlives the
 # command, so the group id stays the drill's until end_group ends them all. The
-# command's status goes to the file $1. Should the drill die, the group ends.
+# command's status goes to the file $1. Should the drill die, the group ends,
+# also while the command runs.
 supervise() {
     local result="$1" command status; shift
     set +m
     trap : TERM
+    # A drill that died answers kill -0 until its parent has collected it.
+    ( while kill -0 "$$" && [[ "$(ps -o stat= -p "$$")" != Z* ]]; do sleep 0.5; done
+      kill -KILL 0 ) </dev/null >/dev/null 2>&1 &
     "$@" </dev/null &
     command=$!
     while :; do
@@ -393,8 +397,7 @@ supervise() {
         kill -0 "$command" 2>/dev/null || break
     done
     echo "$status" > "$result"
-    while kill -0 "$$" 2>/dev/null; do sleep 0.5; done
-    kill -KILL 0
+    while :; do sleep 0.5; done
 }
 
 # Starts a supervised command, with the file for its status. Sets GROUP_PID.
@@ -429,8 +432,15 @@ bounded() {
     local deadline pid result status=1
     deadline=$(( $(date +%s) + $1 )); shift
     result="$(mktemp "$SCRATCH/bounded.XXXXXX")" || return 1
-    start_group "$result" "$@" > "$result.out"
+    # When the output file cannot be opened nothing starts, and the last
+    # group's id must not be taken for this one's.
+    GROUP_PID=""
+    start_group "$result" "$@" > "$result.out" || true
     pid="$GROUP_PID"
+    if [ -z "$pid" ]; then
+        rm -f -- "$result"
+        return 1
+    fi
     while group_command_runs "$pid" "$result" && [ "$(date +%s)" -lt "$deadline" ]; do
         sleep 0.05
     done
@@ -475,6 +485,7 @@ hold_detector_lock() {
     # The session ends by itself after half an hour, whatever happens here.
     DETECTOR_LOCK_RESULT="$SCRATCH/detector-lock.status"
     rm -f -- "$DETECTOR_LOCK_RESULT"
+    GROUP_PID=""
     start_group "$DETECTOR_LOCK_RESULT" compose_cand exec -T db psql -X -q -At -v ON_ERROR_STOP=1 -U mileage \
         -d "dbname=mileage application_name=${DETECTOR_LOCK_NAME}" \
         -c "SET lock_timeout = '60s'" -c "SELECT pg_advisory_lock(${key})" -c "SELECT pg_sleep(1800)" \

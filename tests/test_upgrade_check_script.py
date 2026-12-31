@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -3093,11 +3094,33 @@ start_group "$SCRATCH/status" true
 while group_command_runs "$GROUP_PID" "$SCRATCH/status"; do sleep 0.05; done
 kill -0 -- "-$GROUP_PID" && echo reserved
 end_group "$GROUP_PID" "$SCRATCH/status"
+for _ in {1..100}; do kill -0 -- "-$GROUP_PID" 2>/dev/null || break; sleep 0.05; done
 kill -0 -- "-$GROUP_PID" 2>/dev/null || echo released
 # Without its leader, a saved id may name a group the drill never started.
 kill() { [ "$1" = -0 ] || echo "signalled $*"; [ "$1" != -0 ]; }
 end_group "$GROUP_PID" "$SCRATCH/status"''')
     assert (result.returncode, result.stdout, result.stderr) == (0, "reserved\nreleased\n", "")
+
+
+def test_a_running_command_ends_when_the_drill_is_killed(tmp_path):
+    result = _run_groups(tmp_path, '''
+runs_on() { echo "$BASHPID" > "$SCRATCH/child"; sleep 30; }
+start_group "$SCRATCH/status" runs_on
+until [ -s "$SCRATCH/child" ]; do sleep 0.05; done
+kill -KILL "$$"''')
+    assert result.returncode == -signal.SIGKILL
+    _assert_gone(int((tmp_path / "child").read_text()))
+
+
+def test_a_bound_that_cannot_open_its_output_ends_no_other_group(tmp_path):
+    result = _run_groups(tmp_path, '''
+start_group "$SCRATCH/status" sleep 30
+other="$GROUP_PID"
+mktemp() { mkdir "$SCRATCH/bounded.out"; : > "$SCRATCH/bounded"; echo "$SCRATCH/bounded"; }
+bounded 1 true 2>/dev/null || echo failed
+kill -0 "$other" && echo kept
+end_group "$other" "$SCRATCH/status"''')
+    assert (result.returncode, result.stdout, result.stderr) == (0, "failed\nkept\n", "")
 
 
 def test_manifest_comparison_ends_lines_at_newlines_only(tmp_path):
