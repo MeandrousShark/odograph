@@ -269,7 +269,7 @@
       const update = () => {
         const height = surface.offsetHeight;
         const pinned = height <= window.innerHeight / 2;
-        surface.classList.toggle('is-unpinned', !pinned);
+        surface.classList.toggle('is-pinned', pinned);
         document.documentElement.style.setProperty(
           '--archive-bar-height', pinned ? `${height}px` : '0px',
         );

@@ -1444,8 +1444,8 @@ input.notes:hover, input.notes:focus { border-color: var(--border-strong); }
 .trip-filter-toggle[hidden], .trip-filter-controls[hidden] { display: none; }
 .trip-filter-active-indicator { color: var(--accent-primary); font-size: .75rem; }
 @media (min-width: 761px) {
-  .trip-filter-surface { position: sticky; top: 0; }
-  .trip-filter-surface.is-unpinned { position: static; }
+  /* The page script pins the bar only while it leaves room for the list. */
+  .trip-filter-surface.is-pinned { position: sticky; top: 0; }
   .trip-filter-surface { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
   .trip-selection-select-all { max-width: 8.5rem; }
   /* The filters and the status region share one grid cell, which puts Select
@@ -1465,8 +1465,7 @@ input.notes:hover, input.notes:focus { border-color: var(--border-strong); }
      happening -- it only checks the newly focused element's own box against
      the scrollport, so without this, tabbing into a row control near the
      top of the list can land it hidden behind the bar. The
-     page script measures the bar; 15rem covers it until then. The
-     app header itself is never at risk, since it is not sticky and has
+     page script supplies the bar's measured height. The app header itself is never at risk, since it is not sticky and has
      already scrolled out of view by the time this bar reaches the top.
      Both selectors are needed: the descendant one covers a focusable
      element nested inside a later sibling, and the plain sibling one covers
@@ -2618,9 +2617,11 @@ a { color: var(--accent-primary); text-underline-offset: 3px; }
   .trip-filter-surface { display: flex; flex-flow: row wrap; gap: var(--space-2); }
   .trip-filter-surface.is-js-enhanced .trip-filter-toggle { flex: 1 1 7rem; width: auto; }
   .trip-filter-controls { flex: 1 0 100%; }
-  .trip-archive-status { flex: 1 1 8.5rem; }
-  .trip-archive-status:has(.trip-archive-status-message:not(:empty, .visually-hidden)) {
-    flex-basis: 100%;
+  .trip-archive-status { flex: 1 1 100%; }
+  @supports selector(:has(*)) {
+    .trip-archive-status:not(:has(.trip-archive-status-message:not(:empty, .visually-hidden))) {
+      flex-basis: 8.5rem;
+    }
   }
   .trip-selection-select-all { flex: 1 1 auto; margin: 0; }
   .trip-filter-search, .trip-filter-category { flex: 1 0 100%; }

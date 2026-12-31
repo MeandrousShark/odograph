@@ -990,6 +990,8 @@ function completeCategoryRefresh() {
       deleteDisabled: deleteSelectedOpen.disabled,
       inlineWritePrevented: inlineWriteAttempt.defaultPrevented,
     };
+    result.statusText = status.textContent;
+    result.statusShown = !status.classes.has("visually-hidden");
     window.archiveClearSelection();
     resolveSelectionFetch({ ok: true, json: async () => ({ trip_ids: [1], count: 1 }) });
     await pending;
@@ -1494,6 +1496,9 @@ def test_late_matching_snapshot_cannot_restore_selection_after_navigation_or_cle
 
 def test_loading_snapshot_blocks_row_changes_and_write_entry_points_until_cancelled():
     result = _run("selection-loading", selection=True)
+
+    assert result["statusText"] == "Selecting matching trips"
+    assert result["statusShown"] is False
 
     assert result["loading"] == {
         "selectDisabled": True,
