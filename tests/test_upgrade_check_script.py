@@ -110,6 +110,8 @@ def _install_repo(
     runner = repo / "app" / "detector" / "runner.py"
     runner.parent.mkdir(parents=True)
     runner.write_text("DETECTOR_VERSION = 2  # v2: fixture\n")
+    (repo / "app" / "db.py").write_text("DETECTOR_ADVISORY_LOCK_KEY = 0x6D696C6531  # fixture\n")
+    (scripts_dir / "trip_record.py").write_text(_FAKE_TRIP_RECORD)
     if owned_schema:
         for version in range(2, schema + 1):
             (migrations_dir / f"{version:03d}_fixture.sql").write_text("SELECT 1;\n")
@@ -157,6 +159,43 @@ def _install_repo(
     _git(repo, "commit", "-qm", "candidate")
     candidate_ref = _git(repo, "rev-parse", "HEAD")
     return repo, base_ref, candidate_ref
+
+
+# The seeded device's trips, one an hour, before the drill edits them. The
+# recorder shows them as edited, minus whatever FAKE_LOST_EDIT names once the
+# detector was replayed.
+_SEEDED_TRIPS = [
+    {"id": n, "started_at": f"2026-01-01T{n:02d}:00:00+00:00", "ended_at": f"2026-01-01T{n:02d}:30:00+00:00",
+     "distance_m": 1000.0} for n in range(1, 18)
+]
+_SEEDED_PLAN = json.dumps({
+    "trips": _SEEDED_TRIPS, "split_point": {"id": 900, "at": "2026-01-01T01:15:00+00:00"}})
+
+_FAKE_TRIP_RECORD = f"SEEDED = {_SEEDED_TRIPS!r}\n" + r"""
+import json, os, pathlib, sys
+args = sys.argv[1:]
+assert args[:2] == ["trips", "--dir"] and args[3] == "--name" and args[5] == "--", args
+assert args[-8:] == ["exec", "-T", "db", "psql", "-U", "mileage", "-d", "mileage"], args
+directory, name = pathlib.Path(args[2]), args[4]
+if os.environ.get("FAKE_RECORD_EXIT"):
+    sys.exit(int(os.environ["FAKE_RECORD_EXIT"]))
+stage = pathlib.Path(os.environ["FAKE_STAGE"])
+lost = os.environ.get("FAKE_LOST_EDIT", "") if stage.exists() else ""
+trips = {t["id"]: {"trip_id": t["id"], "device": "QA-IPHONE", "expenses": [], "notes": None, "exclusion": None,
+                   "displayed_distance_m": t["distance_m"], **{k: t[k] for k in ("started_at", "ended_at", "distance_m")}}
+         for t in SEEDED}
+trips[1]["ended_at"] = "2026-01-01T01:15:00+00:00"
+trips[101] = {**trips[1], "trip_id": 101, "started_at": trips[1]["ended_at"], "ended_at": SEEDED[0]["ended_at"]}
+trips[3].update(ended_at=trips.pop(4)["ended_at"], notes="Drill: two legs, one visit")
+trips[2]["notes"] = "Drill: picked up supplies" if lost != "notes" else None
+trips[12]["exclusion"], trips[13]["exclusion"] = "not_my_vehicle", "not_deductible"
+trips[8]["displayed_distance_m"] = 1050.0
+trips[6]["expenses"] = [{"expense_id": 1, "category": "parking", "amount": 7.25}]
+reshapes = [{"kind": kind} for kind in ("discard", "suppress", "force") if kind != lost]
+directory.mkdir(exist_ok=True)
+(directory / (name + ".trips")).write_text("\n".join(
+    ["== trip_record ==", *map(json.dumps, trips.values()), "== removed_or_reshaped ==", *map(json.dumps, reshapes)]) + "\n")
+"""
 
 
 # The candidate's identity probe: the base image db:stable and every other
@@ -250,10 +289,36 @@ case "${1-}" in
         esac
         exit "${FAKE_UP_EXIT:-42}"
         ;;
-    down|stop)
+    down|stop|start)
+        ;;
+    run)
+        [ "$original" = "${original%% run *} run --rm --no-deps -T app python - QA-IPHONE test" ] || exit 95
+        cat > "$FAKE_STAGE.program"
+        echo replay > "$FAKE_STAGE"
+        exit "${FAKE_REPLAY_EXIT:-0}"
         ;;
     exec)
         case "$original" in
+            *"SELECT pg_advisory_lock(469920146737)"*)
+                [ "${FAKE_LOCK_FAULT:-}" != refused ] || exit 3
+                echo "$$" > "$FAKE_LOCK_HOLDER"
+                for _ in $(seq 200); do
+                    [ -f "$FAKE_LOCK_HOLDER" ] || exit 0
+                    sleep 0.1
+                done
+                exit 0
+                ;;
+            *"AS detector_lock_held"*)
+                if [ -f "$FAKE_LOCK_HOLDER" ] && { [ "${FAKE_LOCK_FAULT:-}" != lost ] || [ "$(cat "$FAKE_ACTIVE_APP")" = base ]; }; then
+                    printf '%s\n' t
+                else
+                    printf '%s\n' f
+                fi
+                exit 0
+                ;;
+            *"AS detector_lock_released"*) rm -f "$FAKE_LOCK_HOLDER"; exit 0 ;;
+            *"AS seeded_edits"*) printf '%s\n' "$FAKE_SEEDED_PLAN"; exit 0 ;;
+            *"AS snapped_trips"*) printf '%s\n' 1; exit 0 ;;
             *pg_isready*) exit 0 ;;
             *"exec -T app python -")
                 cat > "$FAKE_ISSUANCE_SCRIPT"
@@ -280,6 +345,7 @@ case "${1-}" in
                 exit 0
                 ;;
             *"AS detector_reprocessed"*)
+                echo reprocess > "$FAKE_STAGE"
                 if [ "${FAKE_REPROCESS_PENDING:-}" = 1 ]; then printf '%s\n' f; else printf '%s\n' t; fi
                 exit 0
                 ;;
@@ -288,8 +354,13 @@ case "${1-}" in
             *"FROM trips t ORDER BY id"*|*"FROM stays t ORDER BY id"*)
                 case "$original" in *"FROM trips t"*) table=trips;; *) table=stays;; esac
                 case "$PWD" in */cand/*) side=cand;; *) side=base;; esac
+                # The candidate shows its own rows from this stage on.
+                case "${FAKE_ROWS_FROM:-start}:$(cat "$FAKE_STAGE" 2>/dev/null)" in
+                    start:*|replay:replay|*:reprocess) ;;
+                    *) side=base ;;
+                esac
                 rows="${FAKE_EXACT_ROWS_DIR:-/nonexistent}/$side-$table"
-                if [ -f "$rows" ]; then cat "$rows"; else printf '%s\n' row; fi
+                if [ -f "$rows" ]; then cat "$rows"; else printf '%s\n' '{"id": 1, "source": "manual"}'; fi
                 exit 0
                 ;;
             *"python -m app.manage_account list-accounts"*)
@@ -518,6 +589,10 @@ def _run(
         "done\n"
         "if [ -n \"$outfile\" ] && [ \"$outfile\" != /dev/null ]; then\n"
         "  printf '%s\\n' '<input name=\"csrf_token\" value=\"fake-csrf\">' > \"$outfile\"\n"
+        "  case \"$url\" in\n"
+        "    */trips) printf '%s\\n' '<body hx-headers='\"'\"'{\"X-CSRF-Token\": \"page-csrf\"}'\"'\"'>' > \"$outfile\";;\n"
+        "    */trips/merge_selected) echo '{\"trip_id\": 3}' > \"$outfile\";;\n"
+        "  esac\n"
         "  if [ \"$url\" = 'http://127.0.0.1:8077/login' ]; then\n"
         "    active=$(cat \"$FAKE_ACTIVE_APP\" 2>/dev/null || true)\n"
         "    if { [ \"$active\" = base ] && [ \"${FAKE_MODERN_AUTH:-}\" != 1 ]; } || { [ \"$active\" = candidate ] && [ -f \"$FAKE_LINK_MARKER\" ] "
@@ -566,6 +641,11 @@ def _run(
         # A refresh error starts after the first restore, past the control.
         "    if [ \"${FAKE_AUTH_FAULT:-}\" = \"api-$kind-error\" ] "
         "&& { [ \"$kind\" = access ] || [ \"$(cat \"$FAKE_VERSION_READS\")\" -gt 1 ]; }; then status=503; fi\n"
+        "    ;;\n"
+        "  */trips/*)\n"
+        "    case \"$args\" in *'X-CSRF-Token: page-csrf'*) status=204;; *) status=403;; esac\n"
+        "    printf 'edit|%s\\n' \"${args#*--data-urlencode }\" >> \"$FAKE_LOG\"\n"
+        "    [ \"${FAKE_AUTH_FAULT:-}\" != edit-refused ] || status=409\n"
         "    ;;\n"
         "  */setup)\n"
         "    case \"$args\" in *--data-urlencode*) status=303; printf '%s' \"$password\" > \"$FAKE_ORIGINAL_PASSWORD\";; esac\n"
@@ -638,6 +718,9 @@ def _run(
         "FAKE_INSPECT_EVENTS": str(tmp_path / "inspect-events"),
         "FAKE_DB_UP_EXIT": db_up_failure,
         "FAKE_PROJECT_FILE": str(tmp_path / "project-name"),
+        "FAKE_STAGE": str(tmp_path / "stage"),
+        "FAKE_LOCK_HOLDER": str(tmp_path / "lock-holder"),
+        "FAKE_SEEDED_PLAN": _SEEDED_PLAN,
         "FAKE_VOLUME_FAILURE": "1" if volume_failure else "",
         "FAKE_UP_EXIT": "42" if fail_up else "0",
         "TMPDIR": str(scratch_root),
@@ -777,6 +860,7 @@ def test_candidate_image_uses_app_only_override_without_build_and_tears_down(
     assert "compose.candidate-image.override.yml" in config_lines[1]
     up_lines = [line for line in lines if " up " in f" {line} "]
     candidate_up = [line for line in up_lines if "compose.candidate-image.override.yml" in line]
+    assert candidate_up.pop(0).endswith(" up -d db")
     assert len(candidate_up) == 1
     assert candidate_up[0].endswith(" up -d --no-build app")
     assert "--build" not in candidate_up[0]
@@ -1066,22 +1150,22 @@ EXACT_ROW_TABLES = (
 )
 
 
-def _defaulted_additions_block(source: str) -> str:
+def _intended_differences_block(source: str) -> str:
     match = re.search(
-        r"^EXACT_ROW_ADDITIONS_AFTER_SCHEMA=\d+\nEXACT_ROW_DEFAULTED_ADDITIONS=\(\n.*?^\)$",
+        r"^EXACT_ROW_ADDITIONS_AFTER_SCHEMA=\d+\nINTENDED_DIFFERENCES=\(\n.*?^\)$",
         source, re.MULTILINE | re.DOTALL,
     )
-    assert match, "upgrade_check.sh must define the defaulted-addition list"
+    assert match, "upgrade_check.sh must define the list of intended differences"
     return match.group(0)
 
 
 def _defaulted_additions() -> tuple[int, list[tuple[str, str, str, int]]]:
-    block = _defaulted_additions_block(UPGRADE_SCRIPT.read_text())
+    block = _intended_differences_block(UPGRADE_SCRIPT.read_text())
     floor = int(re.search(r"EXACT_ROW_ADDITIONS_AFTER_SCHEMA=(\d+)", block).group(1))
     entries = [
         (table, column, default, int(since))
-        for table, column, default, since in re.findall(
-            r'^\s+"(\w+) (\w+) (\S+) (\d+)"$', block, re.MULTILINE
+        for table, column, since, default in re.findall(
+            r'^\s+"[^"|]+\|(\w+)\.(\w+)\|new-default\|(\d+)\|([^"|]+)"$', block, re.MULTILINE
         )
     ]
     return floor, entries
@@ -1156,8 +1240,8 @@ def test_every_later_not_null_defaulted_exact_row_addition_is_listed():
 
     assert not missing, (
         "migrations add NOT NULL defaulted columns to upgrade drill exact-row tables; "
-        "add each to EXACT_ROW_DEFAULTED_ADDITIONS in scripts/upgrade_check.sh as "
-        f"'table column default since-schema': {missing}"
+        "add each to INTENDED_DIFFERENCES in scripts/upgrade_check.sh as "
+        f"'area|table.column|new-default|migration|default': {missing}"
     )
 
 
@@ -1194,7 +1278,7 @@ def _bash_with_functions(tmp_path: Path, name: str, functions: tuple[str, ...], 
     script = tmp_path / name
     script.write_text(
         "#!/usr/bin/env bash\nset -euo pipefail\n"
-        f"{_defaulted_additions_block(source)}\n\n"
+        f"{_intended_differences_block(source)}\n\n"
         + "\n\n".join(_extract_function(source, function) for function in functions)
         + f"\n\n{body}\n"
     )
@@ -1272,6 +1356,7 @@ def _compare_exact_trip_rows(
         ),
         'SCRATCH="$1"\nBASE_SCHEMA_VERSION=25\n'
         f'db_query() {{ {sys.executable!r} {str(fake_db)!r} "$1" "$2" {str(fixture)!r}; }}\n'
+        'append_trip_record() { :; }\n'
         'capture_manifest base "$SCRATCH/base.txt"\n'
         'capture_manifest candidate "$SCRATCH/candidate.txt"\n'
         'assert_data_manifests_equal "$SCRATCH/base.txt" "$SCRATCH/candidate.txt" exact-rows',
@@ -1620,6 +1705,7 @@ def test_image_only_keeps_the_base_install_and_changes_only_the_app_image(
     candidate_up = [
         line for line in lines if "/cand/" in line and " up " in f" {line} "
     ]
+    assert candidate_up.pop(0).endswith(" up -d db")
     assert len(candidate_up) == 1
     if candidate_image:
         assert "compose.candidate-image.override.yml" in candidate_up[0]
@@ -2373,10 +2459,10 @@ def _compare_rate_rows(
         (
             "step_pass", "step_fail", "assert_manifests_equal", "strip_schema_version_section",
             "assert_data_manifests_equal", "strip_reprocess_fields",
-            "assert_reprocessed_data_manifests_equal", "expect_2026_rate_correction",
+            "assert_reprocessed_data_manifests_equal", "apply_intended_differences",
         ),
         'SCRATCH="$1"\nBASE_SCHEMA_VERSION="$2"\n'
-        'expect_2026_rate_correction "$SCRATCH/base.txt" "$SCRATCH/candidate.txt" "$3"'
+        'apply_intended_differences "$SCRATCH/base.txt" "$SCRATCH/candidate.txt" "$3"'
         ' "$SCRATCH/expected.txt" "$SCRATCH/upgraded.txt"\n'
         '"$4" "$SCRATCH/expected.txt" "$SCRATCH/upgraded.txt" rates',
     )
@@ -2438,7 +2524,7 @@ def test_step_7a_applies_the_rate_correction_in_both_branches(
     tmp_path, candidate_detector, candidate_row, success,
 ):
     step = _extract_function(UPGRADE_SCRIPT.read_text(), "step7_upgrade")
-    step_7a, later_steps, _ = step.partition("    verify_defaulted_additions ")
+    step_7a, later_steps, _ = step.partition("    verify_ownership_upgrade ")
     assert later_steps
     header = "== schema_version ==\n{}\n== exact_mileage_rates ==\n{}\n"
     (tmp_path / "manifest-after-ingest.txt").write_text(header.format(51, _rate_row()))
@@ -2448,13 +2534,16 @@ def test_step_7a_applies_the_rate_correction_in_both_branches(
         (
             "step_pass", "step_fail", "assert_manifests_equal", "strip_schema_version_section",
             "assert_data_manifests_equal", "strip_reprocess_fields",
-            "assert_reprocessed_data_manifests_equal", "expect_2026_rate_correction",
+            "assert_reprocessed_data_manifests_equal", "apply_intended_differences",
+            "compare_with_upgraded", "step7_replay",
         ),
         'SCRATCH="$1"; BASE_SCHEMA_VERSION=51; BASE_DETECTOR_VERSION=2; CANDIDATE_DETECTOR_VERSION="$2"\n'
         'DATABASE_IMAGE_MODE=""; IMAGE_ONLY=0; CANDIDATE_IMAGE=""; CAND_DIR=candidate\n'
         "compose_base() { :; }; compose_cand() { :; }; wait_for_healthz() { :; }\n"
         "schema_version() { echo 52; }; candidate_versions() { echo 52; }; assert_ledger_is() { :; }\n"
-        "verify_detector_reprocess() { :; }\n"
+        "verify_detector_reprocess() { :; }; verify_defaulted_additions() { :; }; wait_for_pg_ready() { :; }\n"
+        "detector_lock_key_of() { echo 1; }; hold_detector_lock() { :; }; detector_lock_is_held() { :; }\n"
+        "release_detector_lock() { :; }; replay_detector() { :; }; assert_seeded_edits() { :; }\n"
         'capture_manifest() { cp "$SCRATCH/candidate-rows.txt" "$2"; }\n'
         f"{step_7a}}}\nstep7_upgrade",
     )
@@ -2463,7 +2552,9 @@ def test_step_7a_applies_the_rate_correction_in_both_branches(
         capture_output=True, text=True, timeout=20,
     )
     assert (result.returncode == 0) is success, result.stdout + result.stderr
-    assert ("[PASS] step 7a" in result.stdout) is success
+    # The strict comparison, the one after the replay, and the reprocess's own.
+    passes = {2: 2, 3: 3}[candidate_detector] if success else 0
+    assert result.stdout.count("[PASS] step 7a") == passes
 
 
 _DETECTED_TRIP_V2 = (
@@ -2504,7 +2595,7 @@ def _reprocessed_rows(**changes: tuple[str, str]) -> dict[str, str]:
 
 def _run_detector_change(
     tmp_path: Path, rows: dict[str, str], *, candidate_version: int = 3,
-    owned_schema: bool = False, extra_env: dict[str, str] | None = None,
+    owned_schema: bool = False, rows_from: str = "start", extra_env: dict[str, str] | None = None,
 ):
     repo, base_ref, candidate_ref = _install_repo(
         tmp_path, modern_auth=owned_schema, owned_schema=owned_schema,
@@ -2517,7 +2608,7 @@ def _run_detector_change(
     return _run(
         repo, ["--base", base_ref, "--candidate", candidate_ref], tmp_path,
         fail_up=False, modern_auth=owned_schema, owned_schema=owned_schema,
-        extra_env={"FAKE_EXACT_ROWS_DIR": str(rows_dir), **(extra_env or {})},
+        extra_env={"FAKE_EXACT_ROWS_DIR": str(rows_dir), "FAKE_ROWS_FROM": rows_from, **(extra_env or {})},
     )
 
 
@@ -2536,7 +2627,7 @@ def test_detector_version_change_waits_for_the_reprocess_and_ignores_its_fields(
     tmp_path, owned_schema
 ):
     result, log, _, _ = _run_detector_change(
-        tmp_path, _reprocessed_rows(), owned_schema=owned_schema
+        tmp_path, _reprocessed_rows(), owned_schema=owned_schema, rows_from="replay"
     )
     assert result.returncode == 0, result.stderr
     assert _REPROCESS_PASS in result.stdout
@@ -2555,9 +2646,9 @@ def test_detector_version_change_waits_for_the_reprocess_and_ignores_its_fields(
         assert "WHERE s.id = 1" in lines[waits[0]]
     stale = next(i for i, line in enumerate(lines)
                  if "source = 'detected' AND detector_version <> 3" in line)
-    candidate_rows = next(i for i, line in enumerate(lines)
-                          if "/cand/" in line and "FROM trips t ORDER BY id" in line)
-    assert waits[0] < stale < candidate_rows
+    strict, replayed, reprocessed = [i for i, line in enumerate(lines)
+                                     if "/cand/" in line and "FROM trips t ORDER BY id" in line]
+    assert strict < replayed < waits[0] < stale < reprocessed
     assert result.stdout.index(_REPROCESS_PASS) < result.stdout.index(_REPROCESSED_DATA_DESC)
 
 
@@ -2583,7 +2674,7 @@ def test_detector_version_change_waits_for_the_reprocess_and_ignores_its_fields(
     ],
 )
 def test_detector_version_change_still_fails_on_real_data_changes(tmp_path, changes, shown):
-    result, _, _, _ = _run_detector_change(tmp_path, _reprocessed_rows(**changes))
+    result, _, _, _ = _run_detector_change(tmp_path, _reprocessed_rows(**changes), rows_from="reprocess")
     assert result.returncode != 0
     assert _REPROCESS_PASS in result.stdout
     assert (
@@ -2635,26 +2726,97 @@ def test_unchanged_detector_version_passes_identical_rows_without_a_reprocess_wa
 
 def test_detector_reprocess_timeout_fails_step_7a_before_the_manifest(tmp_path):
     result, log, _, _ = _run_detector_change(
-        tmp_path, _reprocessed_rows(), extra_env={"FAKE_REPROCESS_PENDING": "1"}
+        tmp_path, _reprocessed_rows(), rows_from="reprocess", extra_env={"FAKE_REPROCESS_PENDING": "1"}
     )
     assert result.returncode != 0
     assert (
         "[FAIL] step 7a: DETECTOR_VERSION 2 -> 3 reprocess did not finish on every"
         " eligible device within 240 s"
     ) in result.stderr
-    assert not any("/cand/" in line and "FROM trips t ORDER BY id" in line
-                   for line in log.read_text().splitlines())
+    lines = log.read_text().splitlines()
+    wait = next(i for i, line in enumerate(lines) if "AS detector_reprocessed" in line)
+    assert not any("/cand/" in line and "FROM trips t ORDER BY id" in line for line in lines[wait:])
 
 
 def test_stale_detected_trips_fail_step_7a_after_the_reprocess(tmp_path):
     result, _, _, _ = _run_detector_change(
-        tmp_path, _reprocessed_rows(), extra_env={"FAKE_STALE_DETECTED_TRIPS": "2"}
+        tmp_path, _reprocessed_rows(), rows_from="reprocess", extra_env={"FAKE_STALE_DETECTED_TRIPS": "2"}
     )
     assert result.returncode != 0
     assert (
         "[FAIL] step 7a: 2 detected trip(s) do not carry DETECTOR_VERSION 3 after the reprocess"
     ) in result.stderr
     assert _REPROCESS_PASS not in result.stdout
+
+
+def test_drill_replays_the_detector_between_two_comparisons_with_background_passes_held_out(tmp_path):
+    repo, base_ref, candidate_ref = _install_repo(tmp_path)
+    result, log, _, _ = _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref], tmp_path, fail_up=False)
+    assert result.returncode == 0, result.stderr
+    lines = [line for line in log.read_text().splitlines() if line.startswith("compose|") and "/cand/" in line]
+
+    def first(text, after=0):
+        return next(i for i in range(after, len(lines)) if text in lines[i])
+
+    order = [first(" up -d db"), first("pg_advisory_lock("), first("AS detector_lock_held")]
+    order.append(first(" app", first(" up -d", order[-1])))
+    for text in ("FROM trips t ORDER BY id", "AS detector_lock_held", " stop app", "AS detector_lock_released",
+                 " run --rm --no-deps -T app python - QA-IPHONE test", "FROM trips t ORDER BY id", " start app",
+                 "reset-password"):
+        order.append(first(text, order[-1] + 1))
+    assert order == sorted(order)
+
+    edits = [line for line in log.read_text().splitlines() if line.startswith(("http|http://127.0.0.1:8077/trips/", "edit|"))]
+    routes = [line.rsplit("8077", 1)[1] for line in edits if line.startswith("http|")]
+    assert routes == ["/trips/1/split", "/trips/merge_selected", "/trips/2/notes", "/trips/12/exclusion",
+                      "/trips/13/exclusion", "/trips/6/expenses"]
+    assert "distance_snapped_m = 1050.0" in log.read_text()
+
+
+@pytest.mark.parametrize("fault,message", [
+    ({"FAKE_LOCK_FAULT": "refused"}, "step 7: could not hold the detector lock before the candidate starts"),
+    ({"FAKE_LOCK_FAULT": "lost"}, "step 7: the detector lock was lost before the first comparison"),
+    ({"FAKE_REPLAY_EXIT": "1"}, "step 7: the full reprocess did not cover every seeded device"),
+    ({"FAKE_LOST_EDIT": "notes"}, "step 7a: a full reprocess of every device changed nothing but its own fields"),
+    ({"FAKE_LOST_EDIT": "suppress"}, "step 7a: a full reprocess of every device changed nothing but its own fields"),
+    ({"FAKE_RECORD_EXIT": "2"}, "could not capture the trip record for manifest-before.txt"),
+    ({"FAKE_AUTH_FAULT": "edit-refused"}, "step 2: could not add the merge, split, notes"),
+], ids=["lock-refused", "lock-lost", "replay-failed", "lost-notes", "lost-merge", "no-record", "edit-refused"])
+def test_drill_fails_when_an_edit_is_lost_or_cannot_be_checked(tmp_path, fault, message):
+    repo, base_ref, candidate_ref = _install_repo(tmp_path)
+    result, _, _, _ = _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref], tmp_path, fail_up=False, extra_env=fault)
+    assert result.returncode != 0
+    assert f"[FAIL] {message}" in result.stderr
+    # Whatever failed, the session that holds the lock is gone.
+    assert not (tmp_path / "lock-holder").exists()
+
+
+def test_a_difference_is_allowed_only_while_it_is_listed(tmp_path):
+    header = "== exact_reference_mileage_rates ==\n{}\n"
+    base_row = '{"year": 2026, "rate_per_mi": 0.7250, "h2_start_month": null, "rate_h2_per_mi": null}'
+    (tmp_path / "manifest-after-ingest.txt").write_text(header.format(base_row))
+    (tmp_path / "after.txt").write_text(header.format(
+        '{"year": 2026, "rate_per_mi": 0.7250, "h2_start_month": 7, "rate_h2_per_mi": 0.7600}'))
+    script = _bash_with_functions(
+        tmp_path, "listed.sh",
+        ("step_pass", "step_fail", "assert_manifests_equal", "strip_schema_version_section",
+         "assert_data_manifests_equal", "apply_intended_differences", "compare_with_upgraded"),
+        'SCRATCH="$1"; BASE_SCHEMA_VERSION=51\n'
+        'compare_with_upgraded after assert_data_manifests_equal 52 rates')
+    listed = script.read_text()
+    entry = '    "mileage rates|reference_mileage_rates.rate_h2_per_mi|july-2026-rate|52|0.7600"\n'
+    assert entry in listed
+    outcomes = {}
+    for name, text in (("listed", listed), ("unlisted", listed.replace(entry, "")),
+                       ("unknown-rule", listed.replace(entry, entry.replace("july-2026-rate", "anything")))):
+        script.write_text(text)
+        outcomes[name] = subprocess.run([str(script), str(tmp_path)], capture_output=True, text=True, timeout=20)
+    assert outcomes["listed"].returncode == 0, outcomes["listed"].stderr
+    assert outcomes["unlisted"].returncode != 0
+    assert "manifest mismatch (rates)" in outcomes["unlisted"].stderr
+    assert "unknown rule in the intended differences" in outcomes["unknown-rule"].stderr
 
 
 @pytest.mark.parametrize("side", ["base", "candidate"])

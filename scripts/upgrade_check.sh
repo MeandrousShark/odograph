@@ -37,20 +37,32 @@ OIDC_ISSUER="https://idp.example.test"
 OIDC_CLIENT_ID="upgrade-drill-client"
 OIDC_SUBJECT="upgrade-drill-subject"
 OIDC_EMAIL="drill-oidc@example.test"
+# The devices dev_seed.py and send_test_track.sh record points for.
+SEEDED_DEVICES=(QA-IPHONE test)
+DETECTOR_LOCK_NAME="odograph-upgrade-drill"
+DETECTOR_LOCK_CLIENT=""
 
-# Exact-row manifest sections drop nulls, so a nullable column added by a
-# migration compares equal across an upgrade. A NOT NULL column with a default
-# is present only on the candidate, so each one added to an exact-row table is
-# listed here as "table column default since-schema". It is removed from both
-# sides when the base predates it, and the candidate must then hold the default
-# in every row. The list covers migrations after the schema below, which every
-# drill base already has; tests/test_upgrade_check_script.py fails when a later
-# migration adds such a column without a matching entry.
+# Every difference an upgrade may make to the recorded data, one per line:
+# "area|table.field|rule|since|value". An entry applies when the base predates
+# migration `since` and the candidate has it. Any other difference fails.
+#
+#   new-default      a NOT NULL column added with a default. The exact rows drop
+#                    nulls, so a nullable column compares equal without an
+#                    entry. The column is left out of both sides, and every
+#                    candidate row must then hold `value`.
+#   july-2026-rate   a flat 0.7250 rate for 2026 gains `value` from July on.
+#
+# A new rule is a function in apply_intended_differences that rewrites the
+# expected rows. The new-default entries cover migrations after the schema
+# below, which every drill base already has; tests/test_upgrade_check_script.py
+# fails when a later migration adds such a column without an entry.
 # shellcheck disable=SC2034 # read by the migration scan test
 EXACT_ROW_ADDITIONS_AFTER_SCHEMA=25
-EXACT_ROW_DEFAULTED_ADDITIONS=(
-    "trips geocode_generation 1 41"
-    "trips snap_capacity_needed_bytes 0 42"
+INTENDED_DIFFERENCES=(
+    "address lookup|trips.geocode_generation|new-default|41|1"
+    "road snapping|trips.snap_capacity_needed_bytes|new-default|42|0"
+    "mileage rates|mileage_rates.rate_h2_per_mi|july-2026-rate|52|0.7600"
+    "mileage rates|reference_mileage_rates.rate_h2_per_mi|july-2026-rate|52|0.7600"
 )
 
 usage() {
@@ -341,8 +353,62 @@ remove_stamp_images() {
     done <<< "$matches"
 }
 
+# --- detector lock ----------------------------------------------------------
+# A session of the drill's own holds the app's detector lock exclusively, so
+# that no background pass changes a trip before the first comparison. Its
+# backend is found by application name, never by process id.
+
+detector_lock_key_of() {
+    local key
+    key="$(sed -nE 's/^DETECTOR_ADVISORY_LOCK_KEY = (0x[0-9A-Fa-f]+|[0-9]+)([[:space:]].*)?$/\1/p' "$1/app/db.py" 2>/dev/null)" || return 1
+    [[ "$key" =~ ^(0x[0-9A-Fa-f]+|[1-9][0-9]*)$ ]] || return 1
+    printf '%d\n' "$key"
+}
+
+detector_lock_is_held() {
+    local key="$1"
+    [ "$(db_query "$CAND_DIR" "SELECT count(*) = 1 AS detector_lock_held FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE a.application_name = '${DETECTOR_LOCK_NAME}' AND a.datname = current_database() AND l.locktype = 'advisory' AND l.objsubid = 1 AND l.classid = $((key >> 32)) AND l.objid = $((key & 0xFFFFFFFF)) AND l.mode = 'ExclusiveLock' AND l.granted")" = t ]
+}
+
+hold_detector_lock() {
+    local key="$1" deadline
+    # The session ends by itself after half an hour, whatever happens here.
+    compose_cand exec -T db psql -X -q -At -v ON_ERROR_STOP=1 -U mileage \
+        -d "dbname=mileage application_name=${DETECTOR_LOCK_NAME}" \
+        -c "SET lock_timeout = '60s'" -c "SELECT pg_advisory_lock(${key})" -c "SELECT pg_sleep(1800)" \
+        </dev/null >"$SCRATCH/detector-lock.log" 2>&1 &
+    DETECTOR_LOCK_CLIENT=$!
+    deadline=$(( $(date +%s) + 90 ))
+    while ! detector_lock_is_held "$key"; do
+        kill -0 "$DETECTOR_LOCK_CLIENT" 2>/dev/null || return 1
+        [ "$(date +%s)" -lt "$deadline" ] || return 1
+        sleep 0.2
+    done
+}
+
+# Ends the session and waits for its client. Safe to call when none was started.
+release_detector_lock() {
+    local deadline result=0
+    [ -n "$DETECTOR_LOCK_CLIENT" ] || return 0
+    db_query "$CAND_DIR" "SELECT count(pg_terminate_backend(pid)) AS detector_lock_released FROM pg_stat_activity WHERE application_name = '${DETECTOR_LOCK_NAME}'" \
+        >/dev/null 2>&1 || result=1
+    deadline=$(( $(date +%s) + 20 ))
+    while kill -0 "$DETECTOR_LOCK_CLIENT" 2>/dev/null; do
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            kill "$DETECTOR_LOCK_CLIENT" 2>/dev/null || true
+            result=1
+            break
+        fi
+        sleep 0.2
+    done
+    wait "$DETECTOR_LOCK_CLIENT" 2>/dev/null || true
+    DETECTOR_LOCK_CLIENT=""
+    return "$result"
+}
+
 cleanup() {
     local exit_code=$?
+    release_detector_lock || true
     if [ "$KEEP" -eq 1 ]; then
         echo
         echo "--keep given: leaving containers/volumes/scratch in place for inspection."
@@ -658,14 +724,27 @@ administrator_email() {
 # column is dropped only when the base predates it; otherwise both sides have
 # it and it is compared like any other column.
 exact_row_dropped_keys() {
-    local table="$1" entry entry_table column since keys="'account_id', 'tracking_device_id'"
-    for entry in "${EXACT_ROW_DEFAULTED_ADDITIONS[@]}"; do
-        read -r entry_table column _ since <<< "$entry"
-        if [ "$entry_table" = "$table" ] && [ "$BASE_SCHEMA_VERSION" -lt "$since" ]; then
-            keys="$keys, '$column'"
+    local table="$1" entry field rule since keys="'account_id', 'tracking_device_id'"
+    for entry in "${INTENDED_DIFFERENCES[@]}"; do
+        IFS='|' read -r _ field rule since _ <<< "$entry"
+        if [ "$rule" = new-default ] && [ "${field%%.*}" = "$table" ] && [ "$BASE_SCHEMA_VERSION" -lt "$since" ]; then
+            keys="$keys, '${field#*.}'"
         fi
     done
     printf 'ARRAY[%s]' "$keys"
+}
+
+# The manifest ends with the trip record and what a person removed or reshaped,
+# read by the same script an operator runs. The capture stays in records/ under
+# the manifest's name.
+append_trip_record() {
+    local dir="$1" outfile="$2" name
+    name="$(basename "$outfile" .txt)"
+    # shellcheck disable=SC2086 # "docker compose" is two words
+    run_install_script "$dir" python3 "$REPO_ROOT/scripts/trip_record.py" trips \
+        --dir "$SCRATCH/records" --name "$name" -- \
+        $compose_cmd exec -T db psql -U mileage -d mileage >/dev/null || return 1
+    cat "$SCRATCH/records/$name.trips" >> "$outfile"
 }
 
 # schema_version is its own manifest section so a migration's expected
@@ -730,7 +809,7 @@ capture_manifest() {
         # Exact synthetic rows catch geometry, IDs, foreign keys, exclusions,
         # labels and human edits that aggregate totals alone can conceal.
         # New nullable columns, the ownership columns and the listed defaulted
-        # columns (see EXACT_ROW_DEFAULTED_ADDITIONS) are expected additions.
+        # columns (see INTENDED_DIFFERENCES) are expected additions.
         for table in trips points stays places tag_rules vehicles expenses odometer_readings trip_boundary_overrides; do
             echo "== exact_${table} =="
             db_query "$dir" \
@@ -739,7 +818,11 @@ capture_manifest() {
         echo "== exact_mileage_rates =="
         db_query "$dir" \
             "SELECT to_jsonb(r) - 'account_id' FROM mileage_rates r ORDER BY year"
+        echo "== exact_reference_mileage_rates =="
+        db_query "$dir" \
+            "SELECT to_jsonb(r) FROM reference_mileage_rates r ORDER BY year"
     } > "$outfile"
+    append_trip_record "$dir" "$outfile" || step_fail "could not capture the trip record for $(basename "$outfile")"
 }
 
 verify_ownership_upgrade() {
@@ -770,9 +853,12 @@ verify_ownership_upgrade() {
 # nonzero snap_capacity_needed_bytes is written together with
 # snap_attempted_at. Either would already fail the exact-row comparison.
 verify_defaulted_additions() {
-    local dir="$1" version="$2" entry table column default since mismatched checked=""
-    for entry in "${EXACT_ROW_DEFAULTED_ADDITIONS[@]}"; do
-        read -r table column default since <<< "$entry"
+    local dir="$1" version="$2" entry field rule table column default since mismatched checked=""
+    for entry in "${INTENDED_DIFFERENCES[@]}"; do
+        IFS='|' read -r _ field rule since default <<< "$entry"
+        [ "$rule" = new-default ] || continue
+        table="${field%%.*}"
+        column="${field#*.}"
         if [ "$BASE_SCHEMA_VERSION" -ge "$since" ] || [ "$version" -lt "$since" ]; then
             continue
         fi
@@ -820,56 +906,69 @@ assert_data_manifests_equal() {
     assert_manifests_equal "$a_data" "$b_data" "$desc"
 }
 
-# Migration 052 gives a flat 0.7250 rate for 2026 its July change. Writes the
-# two manifests to compare after an upgrade: when it crosses 052, each such base
-# row becomes the expected corrected row, without updated_at on either side. A
-# row the candidate did not correct, and every other row, still has to match.
-expect_2026_rate_correction() {
+# Writes the two manifests to compare after an upgrade: the base rows as the
+# listed differences say the candidate should hold them, and the candidate's.
+# A row the candidate did not change as listed, and every other row, still has
+# to match.
+apply_intended_differences() {
     local base="$1" candidate="$2" version="$3" base_out="$4" candidate_out="$5"
-    if [ "$BASE_SCHEMA_VERSION" -ge 52 ] || [ "$version" -lt 52 ]; then
-        cp "$base" "$base_out"
-        cp "$candidate" "$candidate_out"
-        return 0
-    fi
-    python3 - "$base" "$candidate" "$base_out" "$candidate_out" <<'PYEOF'
+    local entry rule since active=()
+    for entry in "${INTENDED_DIFFERENCES[@]}"; do
+        IFS='|' read -r _ _ rule since _ <<< "$entry"
+        # new-default is handled by exact_row_dropped_keys and
+        # verify_defaulted_additions.
+        [ "$rule" != new-default ] || continue
+        if [ "$BASE_SCHEMA_VERSION" -lt "$since" ] && [ "$version" -ge "$since" ]; then
+            active+=("$entry")
+        fi
+    done
+    python3 - "$base" "$candidate" "$base_out" "$candidate_out" ${active[@]+"${active[@]}"} <<'PYEOF'
 import json
 import sys
 from decimal import Decimal
 
-def rate_rows(lines):
+def section_rows(lines, wanted):
     section = None
     for index, line in enumerate(lines):
         if line.startswith("== ") and line.endswith(" =="):
             section = line[3:-3]
-        elif section == "exact_mileage_rates" and line.strip():
+        elif section == wanted and line.strip():
             yield index, json.loads(line, parse_float=Decimal)
 
-base_path, candidate_path, base_out, candidate_out = sys.argv[1:]
+def july_2026_rate(section, value):
+    # Rows pair by position; an added or lost row is left for the comparison.
+    for (i, old), (j, new) in zip(list(section_rows(base, section)), list(section_rows(candidate, section))):
+        if (old["year"] != 2026 or old["rate_per_mi"] != Decimal("0.7250")
+                or old["rate_h2_per_mi"] is not None):
+            continue
+        old.update(rate_h2_per_mi=Decimal(value), h2_start_month=7)
+        for lines, index, row in ((base, i, old), (candidate, j, new)):
+            row.pop("updated_at", None)
+            # repr keeps each value's type and exact digits.
+            lines[index] = repr(sorted(row.items()))
+
+RULES = {"july-2026-rate": july_2026_rate}
+
+base_path, candidate_path, base_out, candidate_out, *entries = sys.argv[1:]
 with open(base_path) as manifest:
     base = manifest.read().splitlines()
 with open(candidate_path) as manifest:
     candidate = manifest.read().splitlines()
-# Rows pair by position; an added or lost row is left for the comparison.
-for (i, old), (j, new) in zip(list(rate_rows(base)), list(rate_rows(candidate))):
-    if (old["year"] != 2026 or old["rate_per_mi"] != Decimal("0.7250")
-            or old["rate_h2_per_mi"] is not None):
-        continue
-    old.update(rate_h2_per_mi=Decimal("0.7600"), h2_start_month=7)
-    for lines, index, row in ((base, i, old), (candidate, j, new)):
-        row.pop("updated_at")
-        # repr keeps each value's type and exact digits.
-        lines[index] = repr(sorted(row.items()))
+for entry in entries:
+    _area, field, rule, _since, value = entry.split("|")
+    if rule not in RULES:
+        raise SystemExit(f"unknown rule in the intended differences: {entry}")
+    RULES[rule]("exact_" + field.split(".")[0], value)
 for path, lines in ((base_out, base), (candidate_out, candidate)):
     with open(path, "w") as manifest:
         manifest.write("\n".join(lines) + "\n")
 PYEOF
 }
 
-# A DETECTOR_VERSION change makes the candidate reprocess every device. That
-# stamps each detected trip with the new detector_version and updated_at, and
-# recreates every stay with a new id. Only those fields are removed, from both
-# sides alike, and stays are sorted by content; every other value still has to
-# match.
+# A full reprocess, by the replay or after a DETECTOR_VERSION change, stamps
+# each detected trip with detector_version and updated_at, and recreates every
+# stay with a new id. Only those fields are removed, from both sides alike, and
+# stays are sorted by content; every other value still has to match.
 strip_reprocess_fields() {
     python3 - "$1" <<'PYEOF'
 import json
@@ -1106,6 +1205,140 @@ api_refresh_state() {
         400) echo refused ;;
         *) echo "HTTP $status" ;;
     esac
+}
+
+# Posts a form as the signed-in administrator. Prints the response body, and
+# fails unless the status is a success.
+post_form() {
+    local jar="$1" csrf="$2" path="$3" status body field fields=(); shift 3
+    for field in "$@"; do
+        fields+=(--data-urlencode "$field")
+    done
+    body="$(mktemp "$SCRATCH/http/post-form.XXXXXX")"
+    status="$(curl -sS -m 60 -b "$jar" -H "X-CSRF-Token: ${csrf}" -o "$body" -w '%{http_code}' \
+        "${fields[@]}" "${BASE_URL}${path}")" || return 1
+    case "$status" in
+        2??) cat "$body" ;;
+        *) echo "error: POST $path answered HTTP $status" >&2; return 1 ;;
+    esac
+}
+
+# Reads what the edits below need: the seeded device's detected trips in order,
+# and the point nearest the middle of the first one.
+SEEDED_EDITS_SQL="WITH seeded AS (
+    SELECT id, account_id, tracking_device_id, started_at, ended_at, distance_m,
+        row_number() OVER (ORDER BY started_at) AS place
+    FROM trips WHERE device = 'QA-IPHONE' AND source = 'detected')
+SELECT json_build_object(
+    'trips', (SELECT json_agg(json_build_object('id', id, 'started_at', started_at, 'ended_at', ended_at,
+        'distance_m', distance_m) ORDER BY place) FROM seeded),
+    'split_point', (SELECT json_build_object('id', p.id, 'at', p.recorded_at) FROM points p JOIN seeded s
+        ON s.place = 1 AND p.account_id = s.account_id AND p.tracking_device_id = s.tracking_device_id
+        AND p.recorded_at > s.started_at AND p.recorded_at < s.ended_at
+        ORDER BY abs(extract(epoch FROM (p.recorded_at - s.started_at) - (s.ended_at - p.recorded_at))), p.id
+        LIMIT 1)) AS seeded_edits"
+
+# The seed has a deletion and manual trips. This adds, through the base
+# release's own routes, the other edits an upgrade has to keep, each on trips
+# of its own. What they must look like from here on is kept in
+# seeded-edits.json for assert_seeded_edits.
+seed_user_edits() {
+    local jar="$SCRATCH/http/seed-edits" html csrf plan="$SCRATCH/http/seed-plan.json" merged
+    local split point first second noted other_vehicle other_driver expense snapped distance
+    login_local_admin "$ADMIN_EMAIL" "$ADMIN_PASSWORD" "$jar" || return 1
+    html="$(mktemp "$SCRATCH/http/seed-page.XXXXXX")"
+    curl -sS -m 30 -b "$jar" -o "$html" "${BASE_URL}/trips" || return 1
+    csrf="$(sed -nE 's/.*"X-CSRF-Token": "([^"]+)".*/\1/p' "$html" | head -n1)"
+    [ -n "$csrf" ] || { echo "error: could not read the csrf token of the trips page" >&2; return 1; }
+    db_query "$BASE_DIR" "$SEEDED_EDITS_SQL" > "$plan" || return 1
+    read -r split point first second noted other_vehicle other_driver expense snapped distance < <(
+        python3 - "$plan" <<'PYEOF'
+import json
+import sys
+
+plan = json.load(open(sys.argv[1]))
+trips = plan["trips"]
+if len(trips) != 17 or plan["split_point"] is None:
+    raise SystemExit(f"the seed has {len(trips)} detected trips and not the expected 17")
+chosen = [trips[n]["id"] for n in (2, 3, 1, 11, 12, 5, 7)]
+print(trips[0]["id"], plan["split_point"]["id"], *chosen, round(trips[7]["distance_m"] * 1.05, 1))
+PYEOF
+    )
+    [ -n "${distance:-}" ] || return 1
+
+    post_form "$jar" "$csrf" "/trips/$split/split" "point_id=$point" >/dev/null || return 1
+    merged="$(post_form "$jar" "$csrf" /trips/merge_selected "trip_ids=$first" "trip_ids=$second" \
+        "notes=Drill: two legs, one visit")" || return 1
+    post_form "$jar" "$csrf" "/trips/$noted/notes" "notes=Drill: picked up supplies" >/dev/null || return 1
+    post_form "$jar" "$csrf" "/trips/$other_vehicle/exclusion" "exclusion=not_my_vehicle" >/dev/null || return 1
+    post_form "$jar" "$csrf" "/trips/$other_driver/exclusion" "exclusion=not_deductible" >/dev/null || return 1
+    post_form "$jar" "$csrf" "/trips/$expense/expenses" "category=parking" "amount=7.25" \
+        "treatment=fully_business" "notes=Drill: garage" >/dev/null || return 1
+    # Snapping is off, so no route stores a snapped distance. The columns are
+    # those app/snap.py writes for a match.
+    [ "$(db_query "$BASE_DIR" "WITH snapped AS (UPDATE trips SET path_snapped = path, distance_snapped_m = ${distance}, snap_status = 'ok', snapped_at = now(), snap_attempted_at = now(), snap_capacity_needed_bytes = 0 WHERE id = ${snapped} AND path IS NOT NULL AND distance_m <> ${distance} RETURNING 1) SELECT count(*) AS snapped_trips FROM snapped")" = 1 ] \
+        || return 1
+
+    python3 - "$plan" "$merged" "$distance" > "$SCRATCH/seeded-edits.json" <<'PYEOF'
+import json
+import sys
+
+plan, merged, distance = json.load(open(sys.argv[1])), json.loads(sys.argv[2]), float(sys.argv[3])
+trips = plan["trips"]
+json.dump({
+    "split": {"from": trips[0]["started_at"], "at": plan["split_point"]["at"], "to": trips[0]["ended_at"]},
+    "merged": {"trip_id": merged["trip_id"], "started_at": trips[2]["started_at"],
+               "ended_at": trips[3]["ended_at"], "notes": "Drill: two legs, one visit"},
+    "inner": [trips[2]["ended_at"], trips[3]["started_at"]],
+    "trips": [
+        {"trip_id": trips[1]["id"], "notes": "Drill: picked up supplies"},
+        {"trip_id": trips[11]["id"], "exclusion": "not_my_vehicle"},
+        {"trip_id": trips[12]["id"], "exclusion": "not_deductible"},
+        {"trip_id": trips[7]["id"], "distance_m": trips[7]["distance_m"], "displayed_distance_m": distance},
+    ],
+    "expense_trip_id": trips[5]["id"],
+}, sys.stdout)
+PYEOF
+}
+
+# Fails unless the trip record holds every edit above. It reads the record and
+# not the tables, so it holds for any schema the record can be read from.
+assert_seeded_edits() {
+    python3 - "$SCRATCH/seeded-edits.json" "$SCRATCH/records/$1.trips" <<'PYEOF'
+import json
+import sys
+
+expected = json.load(open(sys.argv[1]))
+sections = {}
+for line in open(sys.argv[2], encoding="utf-8").read().splitlines():
+    if line.startswith("== "):
+        rows = sections.setdefault(line[3:-3], [])
+    else:
+        rows.append(json.loads(line))
+trips = [trip for trip in sections["trip_record"] if trip["device"] == "QA-IPHONE"]
+by_id = {trip["trip_id"]: trip for trip in trips}
+spans = {(trip["started_at"], trip["ended_at"]) for trip in trips}
+edges = {edge for span in spans for edge in span}
+problems = []
+split = expected["split"]
+if not {(split["from"], split["at"]), (split["at"], split["to"])} <= spans or (split["from"], split["to"]) in spans:
+    problems.append("the split trip is not two trips")
+if edges & set(expected["inner"]):
+    problems.append("the merged trips are apart again")
+for wanted in [expected["merged"], *expected["trips"]]:
+    trip = by_id.get(wanted["trip_id"], {})
+    problems += [f"trip {wanted['trip_id']}: {field} is {trip.get(field)!r}, not {value!r}"
+                 for field, value in wanted.items() if trip.get(field) != value]
+expenses = by_id.get(expected["expense_trip_id"], {}).get("expenses", [])
+if [(expense["category"], float(expense["amount"])) for expense in expenses] != [("parking", 7.25)]:
+    problems.append("the linked expense is missing from its trip")
+missing = {"discard", "suppress", "force"} - {row["kind"] for row in sections["removed_or_reshaped"]}
+if missing:
+    problems.append(f"no {', '.join(sorted(missing))} is in force")
+for problem in problems:
+    print(problem, file=sys.stderr)
+sys.exit(bool(problems))
+PYEOF
 }
 
 login_page_offers_oidc() {
@@ -1519,6 +1752,10 @@ step2_seed() {
         || step_fail "step 2: no detected trip appeared for device 'test' within the debounce window"
     step_pass "step 2c: a real detected trip (with points/geometry) captured via send_test_track.sh"
 
+    seed_user_edits \
+        || step_fail "step 2: could not add the merge, split, notes, exclusions, linked expense and snapped distance"
+    step_pass "step 2c: a merge, a split, notes, both exclusions, a linked expense and a snapped distance added to the seed"
+
     # The detector runs once on startup. Restarting only once the newest point
     # is a full overlap margin old lets that run's watermark cover it, so the
     # archive in step 4 cannot make a restored app rewrite rows.
@@ -1535,7 +1772,9 @@ step2_seed() {
 step3_manifest_before() {
     print_detector_watermark "$BASE_DIR" "step 3"
     capture_manifest "$BASE_DIR" "$SCRATCH/manifest-before.txt"
-    step_pass "step 3: captured the semantic manifest before backup"
+    assert_seeded_edits manifest-before \
+        || step_fail "step 3: the seeded edits are not in the trip record"
+    step_pass "step 3: captured the semantic manifest before backup, with every seeded edit in it"
     if tracks_account_versions; then
         capture_account_versions "$BASE_DIR" "$SCRATCH/versions-archived.txt"
         login_local_admin "$ADMIN_EMAIL" "$ADMIN_PASSWORD" "$SCRATCH/http/session-before-backup" \
@@ -1629,6 +1868,8 @@ step6_post_restore_check() {
         || step_fail "step 6: points count for device '$POSTRESTORE_DEVICE' did not increment ($before -> $after)"
 
     capture_manifest "$BASE_DIR" "$SCRATCH/manifest-after-ingest.txt"
+    assert_seeded_edits manifest-after-ingest \
+        || step_fail "step 6: the seeded edits are not in the trip record before the upgrade"
     step_pass "step 6: restored app healthy, admin sign-in succeeded, ingest accepted a new point ($before -> $after)"
 }
 
@@ -1778,13 +2019,106 @@ assert_image_only_install() {
     step_pass "step 7: image-only candidate keeps the base compose.yaml and .env byte-for-byte"
 }
 
+# Compares the state right before the upgrade with the candidate's, as the
+# listed differences allow. NAME labels the candidate's manifest, and COMPARISON
+# is one of the two assert_*data_manifests_equal functions.
+compare_with_upgraded() {
+    local name="$1" comparison="$2" version="$3" desc="$4"
+    apply_intended_differences "$SCRATCH/manifest-after-ingest.txt" "$SCRATCH/$name.txt" "$version" \
+        "$SCRATCH/$name-expected.txt" "$SCRATCH/$name-found.txt" \
+        || step_fail "step 7a: could not apply the intended differences"
+    "$comparison" "$SCRATCH/$name-expected.txt" "$SCRATCH/$name-found.txt" "$desc"
+}
+
+# Runs the runner's full reprocess on every enabled device with points, with
+# the app stopped. Fails unless the runner counted every point of a device, and
+# unless each device named in the arguments was among them.
+replay_detector() {
+    compose_cand run --rm --no-deps -T app python - "$@" <<'PYEOF'
+import asyncio
+import sys
+
+from app.account_context import AccountPool, AccountPrincipal, account_id, control_connection
+from app.account_work import external_account_work
+from app.application_roles import application_role_pools
+from app.capacity import AdmissionManager
+from app.config import Config
+from app.detector.runner import DetectorRunner
+
+async def replay(pool, capacity, cfg):
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            "SELECT d.id, d.label, count(p.id) FROM tracking_devices d JOIN points p "
+            "ON p.account_id = d.account_id AND p.tracking_device_id = d.id "
+            "WHERE d.account_id = %s AND d.enabled AND d.revoked_at IS NULL "
+            "GROUP BY d.id, d.label ORDER BY d.id", (account_id(conn),))
+        devices = await cur.fetchall()
+    for device, label, points in devices:
+        runner = DetectorRunner(pool, cfg.detector_params, cfg.full_reprocess_warn_points)
+        async with capacity.operation("background", principal=pool.principal):
+            async with pool.connection() as conn:
+                await runner.reprocess_device_in(conn, device)
+        stats = runner.last_stats
+        if stats is None or stats["points"] != points:
+            raise SystemExit(f"device {label}: the detector did not process its {points} points: {stats}")
+        print(f"replayed {label}: {points} points, {stats['trips']} trips")
+        yield label
+
+async def main(wanted):
+    cfg = Config.from_env()
+    capacity = AdmissionManager(cfg)
+    replayed = []
+    async with application_role_pools(cfg.database_url) as pools:
+        async with control_connection(pools.control) as conn:
+            cur = await conn.execute(
+                "SELECT id, is_enabled, auth_version FROM accounts WHERE is_enabled ORDER BY id")
+            principals = [AccountPrincipal(*row) for row in await cur.fetchall()]
+        for principal in principals:
+            async with external_account_work(pools.control, principal.account_id):
+                replayed += [label async for label in replay(AccountPool(pools.runtime, principal), capacity, cfg)]
+    missing = set(wanted) - set(replayed)
+    if missing:
+        raise SystemExit(f"not replayed: {', '.join(sorted(missing))}")
+
+asyncio.run(main(sys.argv[1:]))
+PYEOF
+}
+
+# Shows that every deletion, merge and split still holds when the candidate's
+# detector works through all points again.
+step7_replay() {
+    local version="$1"
+    compose_cand stop app >/dev/null
+    release_detector_lock \
+        || step_fail "step 7: the drill's detector lock session did not end"
+    replay_detector "${SEEDED_DEVICES[@]}" \
+        || step_fail "step 7: the full reprocess did not cover every seeded device"
+    capture_manifest "$CAND_DIR" "$SCRATCH/manifest-after-replay.txt"
+    compare_with_upgraded manifest-after-replay assert_reprocessed_data_manifests_equal "$version" \
+        "step 7a: a full reprocess of every device changed nothing but its own fields (detected trip detector_version and updated_at, stay ids)"
+    assert_seeded_edits manifest-after-replay \
+        || step_fail "step 7: a seeded edit did not survive the full reprocess"
+    compose_cand start app >/dev/null
+    wait_for_healthz 120 || step_fail "step 7: candidate app did not come back healthy after the replay"
+}
+
 step7_upgrade() {
-    local v expected account_count identity_count
+    local v expected account_count identity_count lock_key
     case "$DATABASE_IMAGE_MODE" in
         migration) step7_database_image_migration ;;
         swap) step7_database_image_swap ;;
-        *) compose_base stop app ;;
+        *)
+            compose_base stop app
+            # Some Compose frontends recreate the db container for the other
+            # checkout, which has to happen before the lock is taken in it.
+            compose_cand up -d db || step_fail "step 7: db did not start for the candidate"
+            wait_for_pg_ready "$CAND_DIR" 180 || step_fail "step 7: db did not become ready for the candidate"
+            ;;
     esac
+    lock_key="$(detector_lock_key_of "$CAND_DIR")" \
+        || step_fail "step 7: could not read DETECTOR_ADVISORY_LOCK_KEY from the candidate app/db.py"
+    hold_detector_lock "$lock_key" \
+        || step_fail "step 7: could not hold the detector lock before the candidate starts"
     if [ "$IMAGE_ONLY" -eq 1 ]; then
         assert_image_only_install
     fi
@@ -1800,23 +2134,19 @@ step7_upgrade() {
     assert_ledger_is "step 7" "$CAND_DIR" "$expected" candidate
     v="$(schema_version "$CAND_DIR")"
 
-    if [ "$BASE_DETECTOR_VERSION" = "$CANDIDATE_DETECTOR_VERSION" ]; then
-        capture_manifest "$CAND_DIR" "$SCRATCH/manifest-after-upgrade.txt"
-        expect_2026_rate_correction "$SCRATCH/manifest-after-ingest.txt" "$SCRATCH/manifest-after-upgrade.txt" "$v" \
-            "$SCRATCH/manifest-expected.txt" "$SCRATCH/manifest-upgraded.txt" \
-            || step_fail "step 7a: could not derive the expected 2026 rate"
-        assert_data_manifests_equal "$SCRATCH/manifest-expected.txt" "$SCRATCH/manifest-upgraded.txt" \
-            "step 7a: candidate healthy, schema_version=$v, every known migration applied, data unchanged"
-    else
+    capture_manifest "$CAND_DIR" "$SCRATCH/manifest-after-upgrade.txt"
+    detector_lock_is_held "$lock_key" \
+        || step_fail "step 7: the detector lock was lost before the first comparison"
+    compare_with_upgraded manifest-after-upgrade assert_data_manifests_equal "$v" \
+        "step 7a: candidate healthy, schema_version=$v, every known migration applied, data unchanged"
+    verify_defaulted_additions "$CAND_DIR" "$v"
+    step7_replay "$v"
+    if [ "$BASE_DETECTOR_VERSION" != "$CANDIDATE_DETECTOR_VERSION" ]; then
         verify_detector_reprocess "$v"
-        capture_manifest "$CAND_DIR" "$SCRATCH/manifest-after-upgrade.txt"
-        expect_2026_rate_correction "$SCRATCH/manifest-after-ingest.txt" "$SCRATCH/manifest-after-upgrade.txt" "$v" \
-            "$SCRATCH/manifest-expected.txt" "$SCRATCH/manifest-upgraded.txt" \
-            || step_fail "step 7a: could not derive the expected 2026 rate"
-        assert_reprocessed_data_manifests_equal "$SCRATCH/manifest-expected.txt" "$SCRATCH/manifest-upgraded.txt" \
+        capture_manifest "$CAND_DIR" "$SCRATCH/manifest-after-reprocess.txt"
+        compare_with_upgraded manifest-after-reprocess assert_reprocessed_data_manifests_equal "$v" \
             "step 7a: candidate healthy, schema_version=$v, every known migration applied, data unchanged apart from the reprocess-owned fields (detected trip detector_version and updated_at, stay ids)"
     fi
-    verify_defaulted_additions "$CAND_DIR" "$v"
     verify_ownership_upgrade "$CAND_DIR" "$v"
 
     oidc_env_loaded "$CAND_DIR" \
