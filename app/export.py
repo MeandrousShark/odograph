@@ -2,7 +2,8 @@
 `build_export_rows` is pure -- no I/O, no DB/openpyxl imports -- so it's
 unit-testable without a workbook or a filesystem. `to_csv`/`to_xlsx` are thin,
 in-memory writers around it; `to_report_xlsx` adds a Summary sheet ahead
-of the same Trips sheet, so the report carries its own audit-appendix detail.
+of a Trips sheet with typed values, so the report carries its own
+audit-appendix detail.
 `to_range_report_xlsx` reuses the same sheet writers for a range report,
 without the annual-only Expenses/odometer sections.
 """
@@ -23,7 +24,7 @@ from app.expenses import (
     comparison_caveat_lines,
     comparison_status,
 )
-from app.formatting import format_duration
+from app.formatting import EXCLUSION_LABELS, format_duration
 from app.odometer import VehicleCoverage, coverage_line
 from app.places_desc import describe_endpoint
 from app.rates import METERS_PER_MILE, YearRate, deduction
@@ -34,6 +35,10 @@ HEADERS = (
     "Distance (mi)", "Distance (km)", "Category", "Exclusion", "Vehicle", "Purpose", "Notes",
     "Gap", "Source", "Deduction ($)",
 )
+
+_USD_FORMAT = '"$"#,##0.00'
+_RATE_FORMAT = '"$"#,##0.0000'
+_PERCENT_FORMAT = "0.0%"
 
 
 def _write_only_cell(ws, value, *, font=None, number_format=None):
@@ -140,6 +145,20 @@ def _export_row(t: dict, rates: dict[int, YearRate], tz: ZoneInfo) -> list:
     ]
 
 
+def _report_row(t: dict, rates: dict[int, YearRate], tz: ZoneInfo) -> list:
+    """The report workbook's form of `_export_row`: a date value, the
+    exclusion's label and the unrounded deduction.
+    """
+    row = _export_row(t, rates, tz)
+    _, ded = _trip_distance_and_deduction(t, rates, tz)
+    row[HEADERS.index("Date")] = t["started_at"].astimezone(tz).date()
+    exclusion = HEADERS.index("Exclusion")
+    row[exclusion] = EXCLUSION_LABELS.get(row[exclusion], row[exclusion])
+    if ded is not None:
+        row[-1] = ded
+    return row
+
+
 def build_export_rows(trips: list[dict], rates: dict[int, YearRate], tz: ZoneInfo) -> list[list]:
     """One row per trip, in `HEADERS` order. `trips` rows are expected to
     carry the same keys `TRIP_COLUMNS` selects (including start/end place
@@ -159,7 +178,9 @@ def to_csv(trips: list[dict], rates: dict[int, YearRate], tz: ZoneInfo) -> bytes
     return buf.getvalue().encode("utf-8")
 
 
-def _populate_trips_sheet(ws, trips: list[dict], rates: dict[int, YearRate], tz: ZoneInfo) -> None:
+def _populate_trips_sheet(
+    ws, trips: list[dict], rates: dict[int, YearRate], tz: ZoneInfo, trip_row=_export_row,
+) -> None:
     from openpyxl.styles import Font
 
     header_font = Font(bold=True)
@@ -180,7 +201,7 @@ def _populate_trips_sheet(ws, trips: list[dict], rates: dict[int, YearRate], tz:
     total_m = 0.0
     total_ded = 0.0
     for index, t in enumerate(trips, 1):
-        row = _export_row(t, rates, tz)
+        row = trip_row(t, rates, tz)
         distance_m, ded = _trip_distance_and_deduction(t, rates, tz)
         if t.get("exclusion") != "not_my_vehicle":
             total_m += distance_m
@@ -189,7 +210,7 @@ def _populate_trips_sheet(ws, trips: list[dict], rates: dict[int, YearRate], tz:
         deduction_value = row[-1]
         if isinstance(deduction_value, (int, float)):
             row[-1] = _write_only_cell(
-                ws, deduction_value, number_format='"$"#,##0.00'
+                ws, deduction_value, number_format=_USD_FORMAT
             )
         ws.append(_text_row(ws, row))
         if index % 64 == 0:
@@ -204,9 +225,17 @@ def _populate_trips_sheet(ws, trips: list[dict], rates: dict[int, YearRate], tz:
     for index, value in enumerate(totals):
         total_cells.append(_write_only_cell(
             ws, value, font=header_font,
-            number_format='"$"#,##0.00' if index == ded_col - 1 else None,
+            number_format=_USD_FORMAT if index == ded_col - 1 else None,
         ))
     ws.append(total_cells)
+
+
+def _populate_report_trips_sheet(ws, trips: list[dict], rates: dict[int, YearRate], tz: ZoneInfo) -> None:
+    # A spreadsheet shows a date or amount too wide for its column as ####.
+    # Widths must be set before the first row is written.
+    ws.column_dimensions["A"].width = 12
+    ws.column_dimensions["P"].width = 16
+    _populate_trips_sheet(ws, trips, rates, tz, trip_row=_report_row)
 
 
 def to_xlsx(trips: list[dict], rates: dict[int, YearRate], tz: ZoneInfo) -> bytes:
@@ -240,12 +269,19 @@ def _write_summary_sheet(
     for col, width in zip("ABCDEFGHIJK", (32, 18, 14, 16, 18, 19, 18, 20, 18, 28, 18)):
         ws.column_dimensions[col].width = width
 
-    def append(values, *, bold=False, title_row=False):
+    def append(values, *, bold=False, title_row=False, formats=None):
         if not values:
             ws.append([])
             return
         font = Font(bold=True, size=14) if title_row else Font(bold=True) if bold else None
-        cells = [_write_only_cell(ws, value, font=font) for value in values]
+        # `formats` maps a column index to a number format; "--" stays plain text.
+        cells = [
+            _write_only_cell(
+                ws, value, font=font,
+                number_format=None if isinstance(value, str) else (formats or {}).get(index),
+            )
+            for index, value in enumerate(values)
+        ]
         ws.append(cells)
 
     append([title or f"Annual Mileage Report: {report.year}"], bold=True, title_row=True)
@@ -257,13 +293,13 @@ def _write_summary_sheet(
     append(["Total miles", round(report.total_m / METERS_PER_MILE, 1)])
     append([
         "Business share",
-        f"{report.business_pct:.1f}%" if report.business_pct is not None else "--",
-    ])
+        report.business_pct / 100 if report.business_pct is not None else "--",
+    ], formats={1: _PERCENT_FORMAT})
     append(["Rate(s) applied", format_rate_periods(report.rate_periods)])
     append([
         "Total deduction",
-        f"${report.total_deduction:,.2f}" if report.total_deduction is not None else "--",
-    ])
+        round(report.total_deduction, 2) if report.total_deduction is not None else "--",
+    ], formats={1: _USD_FORMAT})
     append(["Trip count", report.trip_count])
     append([])
 
@@ -275,7 +311,7 @@ def _write_summary_sheet(
             round(month.business_m / METERS_PER_MILE, 1),
             round(month.rate_per_mi, 4) if month.rate_per_mi is not None else "--",
             round(month.deduction, 2) if month.deduction is not None else "--",
-        ])
+        ], formats={3: _RATE_FORMAT, 4: _USD_FORMAT})
 
     if report.caveats.any:
         append([])
@@ -300,7 +336,7 @@ def _write_summary_sheet(
                 round(v.nondeductible_m / METERS_PER_MILE, 1),
                 round(v.total_m / METERS_PER_MILE, 1),
                 round(v.deduction, 2) if v.deduction is not None else "--",
-            ])
+            ], formats={4: _USD_FORMAT})
 
     # Appended after "By vehicle" for the same fixed-row-position reason;
     # one text line per vehicle via `coverage_line` (not a data table) so
@@ -332,7 +368,7 @@ def _write_summary_sheet(
                 line.vehicle_name,
                 round(line.business_m / METERS_PER_MILE, 1),
                 round(line.denominator_m / METERS_PER_MILE, 1),
-                f"{line.business_pct * 100:.1f}%" if line.business_pct is not None else "--",
+                float(line.business_pct) if line.business_pct is not None else "--",
                 "Odometer" if line.denominator_source == "odometer" else "GPS detected",
                 float(line.allocated_expenses),
                 float(line.fully_business_expenses),
@@ -340,7 +376,7 @@ def _write_summary_sheet(
                 float(line.actual_total) if line.actual_total is not None else "--",
                 larger,
                 comparison_status(line),
-            ])
+            ], formats={3: _PERCENT_FORMAT, **dict.fromkeys((5, 6, 7, 8), _USD_FORMAT)})
         append([])
         append(["Actual-expense caveats: review before filing"], bold=True)
         for line in comparison_caveat_lines(expense_report.comparisons):
@@ -365,14 +401,14 @@ def _populate_expenses_sheet(ws, expenses: list[dict]) -> None:
             CATEGORY_LABELS[expense["category"]], float(amount),
             TREATMENT_LABELS[expense["treatment"]], expense.get("notes") or "",
         ]
-        row[3] = _write_only_cell(ws, row[3], number_format='"$"#,##0.00')
+        row[3] = _write_only_cell(ws, row[3], number_format=_USD_FORMAT)
         ws.append(_text_row(ws, row))
     total_row = ["Total", "", "", float(total.quantize(Decimal("0.01"))), "", ""]
     total_cells = []
     for index, value in enumerate(total_row):
         total_cells.append(_write_only_cell(
             ws, value, font=Font(bold=True),
-            number_format='"$"#,##0.00' if index == 3 else None,
+            number_format=_USD_FORMAT if index == 3 else None,
         ))
     ws.append(total_cells)
 
@@ -384,8 +420,8 @@ def to_report_xlsx(
     expenses: list[dict] | None = None,
 ) -> bytes:
     """Summary sheet with the headline numbers/month table/caveats, plus a
-    Trips sheet (the same detail `to_xlsx` writes, filtered to the report's
-    year) as an audit appendix backing the summary. When an expense report is
+    Trips sheet (the columns `to_xlsx` writes, with typed values, filtered to
+    the report's year) as an audit appendix backing the summary. When an expense report is
     supplied, an Expenses sheet carries the ledger behind the comparison.
     `odometer_coverage` is computed by the caller (app.ui's report routes),
     same as `report` itself -- kept a plain parameter here rather than folded
@@ -399,7 +435,7 @@ def to_report_xlsx(
         _write_summary_sheet(summary_ws, report, odometer_coverage, expense_report)
 
         trips_ws = wb.create_sheet("Trips")
-        _populate_trips_sheet(trips_ws, trips, rates, tz)
+        _populate_report_trips_sheet(trips_ws, trips, rates, tz)
 
         if expense_report is not None:
             expenses_ws = wb.create_sheet("Expenses")
@@ -417,7 +453,7 @@ def to_range_report_xlsx(
     report: RangeReport, trips: list[dict], rates: dict[int, YearRate], tz: ZoneInfo
 ) -> bytes:
     """Range-report analog of `to_report_xlsx` -- reuses the same
-    `_write_summary_sheet`/`_populate_trips_sheet` writers so the two exports
+    `_write_summary_sheet`/`_populate_report_trips_sheet` writers so the two exports
     can't drift on layout, with no `odometer_coverage`/`expense_report`
     arguments to pass through (the range report deliberately carries no
     odometer-coverage or standard-vs-actual section, so there's nothing
@@ -441,7 +477,7 @@ def to_range_report_xlsx(
         in_range_trips = (
             t for t in trips if report.start <= t["started_at"].astimezone(tz).date() <= report.end
         )
-        _populate_trips_sheet(trips_ws, in_range_trips, rates, tz)
+        _populate_report_trips_sheet(trips_ws, in_range_trips, rates, tz)
 
         buf = io.BytesIO()
         wb.save(buf)
