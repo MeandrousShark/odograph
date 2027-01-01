@@ -240,7 +240,9 @@ monthly charts, category share, top saved-place routes, most-used places
 
 ### Report workbooks
 
-**Export XLSX** on a report downloads a workbook:
+**Export XLSX** on a report downloads a workbook. Its money, percentages and
+trip dates are numbers and dates, so a spreadsheet can sum and sort them, and a
+missing figure reads `--`.
 
 - **Summary:** business, personal, non-deductible and total miles, business
   share, the rates applied, the total deduction and trip count, a
@@ -251,10 +253,13 @@ monthly charts, category share, top saved-place routes, most-used places
 - **Trips:** one row per trip with date, start and end time, duration, start
   and end location, distance in miles and kilometers, category, exclusion,
   vehicle, purpose, notes, gap, source and deduction, ending in a total row.
+  Each deduction is stored unrounded, so the column adds up to the total.
 - **Expenses** (annual report only): date, vehicle, category, amount, tax
   treatment and notes, ending in a total row.
 
-The Trips **Export** menu writes the same trip columns as CSV or XLSX.
+The Trips **Export** menu writes the same trip columns as CSV or XLSX, with
+dates as text, deductions rounded to the cent and exclusions as codes. For a
+spreadsheet, choose XLSX.
 
 ### US deduction limits
 

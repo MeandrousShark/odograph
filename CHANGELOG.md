@@ -33,6 +33,10 @@ reproduced here.
   fill the width on a phone. Dropdowns show their label inside and are
   highlighted while they filter. Progress and success messages are announced
   to screen readers without being shown; errors stay visible.
+- Report workbooks store money, percentages and trip dates as numbers and dates
+  instead of text, name exclusions in words, and keep each trip's deduction
+  unrounded, so a spreadsheet sum matches the total. The Trips CSV and XLSX
+  exports are unchanged.
 
 ## [1.10.0] - 2026-12-27
 
