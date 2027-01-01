@@ -241,8 +241,8 @@ monthly charts, category share, top saved-place routes, most-used places
 ### Report workbooks
 
 **Export XLSX** on a report downloads a workbook. Its money, percentages and
-trip dates are numbers and dates, so a spreadsheet can sum and sort them, and a
-missing figure reads `--`.
+trip dates are numbers and dates, so a spreadsheet can sum and sort them. A
+Summary figure that cannot be worked out reads `--`.
 
 - **Summary:** business, personal, non-deductible and total miles, business
   share, the rates applied, the total deduction and trip count, a
