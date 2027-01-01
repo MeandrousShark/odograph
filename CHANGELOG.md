@@ -49,6 +49,8 @@ reproduced here.
 - A manual trip dated at the very start or end of the calendar gets an error
   instead of a server error, and an overnight trip's end is checked for clock
   changes on the day it falls on.
+- Shutdown no longer hangs in a rare case where the last security email had just
+  finished sending.
 
 ## [1.10.0] - 2026-12-27
 
