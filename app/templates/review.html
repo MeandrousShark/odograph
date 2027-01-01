@@ -73,7 +73,6 @@
       path: path,
       kind: kind,
       target: detail.target,
-      swap: detail.requestConfig && detail.requestConfig.swapOverride,
       xhr: null,
     };
     // Undo is issued against document.body with explicit values, so it has
@@ -141,7 +140,9 @@
         options.target = next.kind === 'undo' && next.target.id === 'review-card'
           ? '#review-card' : next.target;
       }
-      if (next.swap) options.swap = next.swap;
+      // Every other write takes its swap from its own element. Undo's source
+      // is the body, which has none.
+      if (next.kind === 'undo') options.swap = 'outerHTML';
       if (next.values) options.values = next.values;
       var request = htmx.ajax('POST', next.path, options);
       // A validation halt can resolve htmx.ajax without emitting

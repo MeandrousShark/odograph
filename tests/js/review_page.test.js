@@ -283,22 +283,37 @@ function makeBrowser({ initialMap = null } = {}) {
     };
   };
 
+  // The same event detail htmx 1.9.12 builds. The swap an htmx.ajax caller
+  // asks for is in `etc`, never in `requestConfig`.
   const issue = (method, path, options = {}) => {
     const source = options.source || body;
     const xhr = { id: nextRequestId++ };
     const parameters = collect(source, options.values);
+    const target = typeof options.target === "string"
+      ? document.querySelector(options.target)
+      : options.target || null;
     const detail = {
       elt: source,
       xhr,
-      target: typeof options.target === "string"
-        ? document.querySelector(options.target)
-        : options.target || null,
-      pathInfo: { requestPath: path },
+      target,
       requestConfig: {
-        path,
+        boosted: undefined,
+        useUrlParams: false,
         parameters,
-        swapOverride: options.swap,
+        unfilteredParameters: parameters,
+        headers: {},
+        target,
+        verb: method.toLowerCase(),
+        errors: [],
+        withCredentials: false,
+        timeout: 0,
+        path,
+        triggeringEvent: undefined,
       },
+      etc: { values: options.values, targetOverride: target, swapOverride: options.swap },
+      boosted: undefined,
+      select: null,
+      pathInfo: { requestPath: path, finalRequestPath: path, anchor: undefined },
     };
     const event = emit("htmx:beforeRequest", detail);
     if (event.defaultPrevented) return Promise.resolve({ cancelled: true });
@@ -347,6 +362,12 @@ function makeBrowser({ initialMap = null } = {}) {
     .replace(/\{\{ map_tile_attribution \| tojson \}\}/g, '"test tiles"');
   vm.runInContext(source, context, { filename: SCRIPT_PATH });
 
+  // With no swap asked for, htmx takes hx-swap from the source or its
+  // ancestors. Nothing above a request from the body sets one, which leaves
+  // the default.
+  const swapStyle = (detail) => detail.etc.swapOverride ||
+    (detail.elt === body ? "innerHTML" : "outerHTML");
+
   const complete = async (request, successful, { detachForm = false } = {}) => {
     if (detachForm) {
       for (const item of controls) item.isConnected = false;
@@ -361,7 +382,8 @@ function makeBrowser({ initialMap = null } = {}) {
         };
       }
     }
-    if (successful && request.path.endsWith("/undo") && request.detail.target === currentCard) {
+    if (successful && request.path.endsWith("/undo") && request.detail.target === currentCard &&
+        swapStyle(request.detail) === "outerHTML") {
       currentCard.renderedBy = request;
     }
     emit("htmx:afterRequest", {
@@ -520,6 +542,43 @@ test("queued Undo replays after action bookkeeping and preserves failed Undo sta
   await browser.complete(browser.requests[2], true);
   assert.strictEqual(browser.context.lastReviewAction, null);
   assert.strictEqual(browser.undo.disabled, true);
+});
+
+test("Undo clicked during a field save replaces the card when it is replayed", async () => {
+  const browser = makeBrowser();
+  browser.issue("POST", "/review/42/tag", { source: browser.next });
+  await browser.complete(browser.requests[0], true, { detachForm: true });
+  browser.restoreForm();
+
+  browser.issue("POST", "/trips/43/notes", { source: browser.fields.notes });
+  browser.dispatch("click", browser.undo);
+  assert.strictEqual(browser.requests.length, 2);
+
+  await browser.complete(browser.requests[1], true);
+  assert.strictEqual(browser.requests.length, 3);
+  assert.strictEqual(browser.requests[2].path, "/review/42/undo");
+  assert.strictEqual(browser.requests[2].parameters.kind, "tag");
+  await browser.complete(browser.requests[2], true);
+  assert.strictEqual(browser.reviewCard.renderedBy, browser.requests[2]);
+});
+
+test("a field save replayed after a failure sends the latest values and its own swap", async () => {
+  for (const [name, path] of [["purpose", "/trips/42/purpose"], ["exclusion", "/review/42/exclusion"]]) {
+    const browser = makeBrowser();
+    browser.issue("POST", "/trips/42/notes", { source: browser.fields.notes });
+    browser.issue("POST", path, { source: browser.fields[name] });
+    assert.strictEqual(browser.requests.length, 1);
+
+    browser.fields.notes.value = "latest notes";
+    browser.fields[name].value = "latest value";
+    await browser.complete(browser.requests[0], false);
+    assert.strictEqual(browser.requests.length, 2);
+    assert.strictEqual(browser.requests[1].path, path);
+    assert.strictEqual(browser.requests[1].parameters.notes, "latest notes");
+    assert.strictEqual(browser.requests[1].parameters[name], "latest value");
+    assert.strictEqual(browser.requests[1].source, browser.fields[name]);
+    assert.strictEqual(browser.requests[1].detail.etc.swapOverride, undefined);
+  }
 });
 
 test("active Undo locks Review fields and restores them after failure", async () => {

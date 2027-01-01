@@ -40,6 +40,8 @@ reproduced here.
   instead of dropping its line breaks and outer spaces.
 - Saving a trip's edit form does the same, so it no longer marks the trip as
   tagged by you when only spaces around its purpose differed.
+- Undo Last on Review, pressed while a field was still saving, no longer shows
+  a card inside the card.
 
 ## [1.10.0] - 2026-12-27
 
