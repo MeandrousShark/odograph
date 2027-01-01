@@ -1786,3 +1786,9 @@ def test_route_picker_map_click_normalizes_longitude_before_use():
     assert handler.count("L.marker(latlng,") == 2
     assert wrap_index < handler.index("latlng.lat.toFixed(6)")
     assert wrap_index < handler.index("L.marker(latlng,")
+
+
+def test_archive_export_menu_says_which_file_opens_in_a_spreadsheet():
+    templates = make_templates(SimpleNamespace(display_tz=TZ, app_version="test"))
+    panel = templates.env.get_template("_trip_archive_export.html").render(export_url=lambda kind: f"/export/{kind}")
+    assert '<p class="trip-archive-export-hint">For a spreadsheet, choose XLSX.</p>' in panel
