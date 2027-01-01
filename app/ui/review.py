@@ -28,6 +28,7 @@ from app.ui._common import (
     _url_with_filters,
     parse_date_range,
     set_review_count,
+    single_line_value,
 )
 from app.ui.trips import _apply_human_tag, _delete_trip_in, _trip_position
 
@@ -83,14 +84,6 @@ async def _fetch_review_card(
     }
 
 
-def _posted_unedited(stored: str | None) -> str:
-    """What a browser posts back for a stored text value nobody edited. The
-    card shows it in a single-line input, which drops line breaks and keeps
-    every other character, surrounding spaces included.
-    """
-    return (stored or "").replace("\r", "").replace("\n", "")
-
-
 def _edited_text(stored: dict, purpose: str, notes: str) -> dict[str, str]:
     """The card's purpose and notes, without one nobody edited. Stored text
     can hold spaces and line breaks this form would not save (an import keeps
@@ -98,7 +91,7 @@ def _edited_text(stored: dict, purpose: str, notes: str) -> dict[str, str]:
     """
     return {
         name: submitted for name, submitted in (("purpose", purpose), ("notes", notes))
-        if submitted != _posted_unedited(stored[name])
+        if submitted != single_line_value(stored[name])
     }
 
 

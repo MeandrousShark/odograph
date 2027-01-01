@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import html
 import os
+import re
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -509,3 +511,78 @@ def test_manual_distance_edit_is_written_or_refused_without_touching_times():
         scenario, started_at=_utc(2026, 7, 14, 16, 3, 27), ended_at=_utc(2026, 7, 14, 17, 8, 41),
         distance_m=12345.678,
     ))
+
+
+async def _insert_detected(conn):
+    stream = await fixture_device(conn, "phone")
+    await conn.execute(
+        "INSERT INTO points (account_id, tracking_device_id, device, recorded_at, geom) "
+        "SELECT %s, %s, 'phone', '2026-07-14T18:00:00Z'::timestamptz + n * interval '1 hour', "
+        "ST_SetSRID(ST_MakePoint(-122.3, 47.6), 4326)::geography FROM generate_series(0, 1) n",
+        (account_id(conn), stream),
+    )
+    return (await (await conn.execute(
+        "INSERT INTO trips (account_id, tracking_device_id, device, source, started_at, ended_at, "
+        "distance_m, category, detector_version) VALUES (%s, %s, 'phone', 'detected', "
+        "'2026-07-14T18:00:00Z', '2026-07-14T19:00:00Z', 3200, 'business', 2) RETURNING id",
+        (account_id(conn), stream),
+    )).fetchone())[0]
+
+
+def _browser_text(body: str) -> dict[str, str]:
+    """The purpose and notes a browser holds for a rendered edit form."""
+    purpose = re.search(r'<input[^>]*? name="purpose" value="([^"]*)"', body).group(1)
+    notes = re.search(r'<textarea name="notes"[^>]*>(.*?)</textarea>', body, re.DOTALL).group(1)
+    notes = html.unescape(notes).replace("\r\n", "\n").replace("\r", "\n")
+    return {
+        "purpose": re.sub(r"[\r\n]", "", html.unescape(purpose)),
+        # The parser drops one line break right after the tag.
+        "notes": notes.removeprefix("\n"),
+    }
+
+
+@pytest.mark.parametrize("line_break", ["\n", "\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize("source", ["manual", "detected"])
+@pytest.mark.parametrize(("purpose", "notes"), [
+    (" Client visit ", "  Line one\nline two  "),
+    ("A & B\nC", "\nLeading break\r\nline two\n"),
+    ("  ", "\r\n\r\nTwo leading breaks\rend"),
+    ("\n", "\n"),
+    (None, None),
+])
+def test_edit_keeps_untouched_text_as_stored(purpose, notes, source, line_break):
+    async def text(pool, trip_id):
+        async with pool.connection() as conn:
+            return await (await conn.execute(
+                "SELECT purpose, notes, tag_source::text FROM trips WHERE id = %s", (trip_id,)
+            )).fetchone()
+
+    async def scenario(pool, trip_id):
+        async with pool.connection() as conn:
+            if source == "detected":
+                trip_id = await _insert_detected(conn)
+            await conn.execute(
+                "UPDATE trips SET purpose = %s, notes = %s, tag_source = 'rule', "
+                "updated_at = '2026-01-02T00:00:00Z' WHERE id = %s", (purpose, notes, trip_id),
+            )
+        form = (await EDIT(_request(pool), trip_id, USER)).body.decode()
+        shown = _browser_text(form)
+        shown["notes"] = shown["notes"].replace("\n", line_break)
+
+        await _edit_as_shown(pool, trip_id, **shown)
+        assert await text(pool, trip_id) == (purpose, notes, "rule")
+        async with pool.connection() as conn:
+            refreshed = await (await conn.execute(
+                "SELECT updated_at > '2026-01-02T00:00:00Z' FROM trips WHERE id = %s", (trip_id,)
+            )).fetchone()
+        assert refreshed[0]
+
+        # Each field is compared on its own, and an edit is still trimmed.
+        await _edit_as_shown(pool, trip_id, **{**shown, "notes": " Edited "})
+        assert await text(pool, trip_id) == (purpose, "Edited", "rule")
+        await _edit_as_shown(pool, trip_id, purpose=" Edited too ", notes="")
+        assert await text(pool, trip_id) == ("Edited too", None, "human")
+        await _edit_as_shown(pool, trip_id, purpose="")
+        assert await text(pool, trip_id) == (None, None, "human")
+
+    asyncio.run(_with_manual_trip(scenario))

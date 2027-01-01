@@ -13,6 +13,8 @@ reproduced here.
 
 - Next on Review keeps a purpose or note you did not edit exactly as stored,
   instead of dropping its line breaks and outer spaces.
+- Saving a trip's edit form does the same, so it no longer marks the trip as
+  tagged by you when only spaces around its purpose differed.
 
 ## [1.10.0] - 2026-12-27
 
