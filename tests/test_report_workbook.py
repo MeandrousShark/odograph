@@ -4,7 +4,6 @@ from __future__ import annotations
 import io
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -13,7 +12,6 @@ from openpyxl import load_workbook
 import test_streamed_reports
 from app.expenses import build_expense_report
 from app.export import HEADERS, to_csv, to_range_report_xlsx, to_report_xlsx, to_xlsx
-from app.main import make_templates
 from app.rates import YearRate
 from app.report import build_annual_report, build_range_report
 from test_streamed_reports import normalize, populated
@@ -106,12 +104,20 @@ def test_range_summary_money_and_percentages_are_formatted_numbers():
     _assert_headline(book["Summary"], report)
 
 
+def _dashes(*cells) -> None:
+    for cell in cells:
+        assert (cell.value, cell.data_type, cell.number_format) == ("--", "s", "General"), cell.coordinate
+
+
 def test_summary_missing_figures_stay_dashes():
     ws = _annual([_trip(0, 10.0)], rates={})[2]["Summary"]
-    assert _row(ws, "Total deduction")[1].value == "--"
-    assert [cell.value for cell in _row(ws, "Jan")[3:5]] == ["--", "--"]
-    assert _row(ws, "Straße")[4].value == "--"
-    assert _row(_annual([])[2]["Summary"], "Business share")[1].value == "--"
+    vehicle, comparison = (row for row in ws.iter_rows() if row[0].value == "Straße" and row[1].value is not None)
+    _dashes(_row(ws, "Total deduction")[1], *_row(ws, "Jan")[3:5], vehicle[4], comparison[7])
+
+    # Expenses on a vehicle that drove nothing leave no share to work out.
+    ws = _annual([])[2]["Summary"]
+    comparison = _row(ws, "Straße")
+    _dashes(_row(ws, "Business share")[1], comparison[3], comparison[8])
 
 
 @pytest.mark.parametrize("build", [lambda: _annual()[::2], _range], ids=["annual", "range"])
