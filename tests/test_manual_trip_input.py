@@ -1,12 +1,15 @@
 from __future__ import annotations
 
-from datetime import timedelta
+import asyncio
+from datetime import datetime, timedelta
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
+from fastapi import HTTPException
 
 from app.rates import METERS_PER_MILE
-from app.ui import ManualTripValidationError, parse_manual_trip_input
+from app.ui import ManualTripValidationError, make_router, parse_manual_trip_input
 from app.ui.manual import manual_trip_ends_next_day, parse_manual_trip_times
 
 
@@ -67,6 +70,91 @@ def test_manual_times_refuse_an_overnight_end_past_the_last_date():
     with pytest.raises(ManualTripValidationError) as exc:
         parse_manual_trip_times("9999-12-31", "23:00", "01:00", ZoneInfo("UTC"))
     assert set(exc.value.errors) == {"end_time"}
+
+
+LONDON, TOKYO = ZoneInfo("Europe/London"), ZoneInfo("Asia/Tokyo")
+OUT_OF_RANGE = "That date is out of range."
+CLOCK_CHANGE = (
+    "That time does not exist on this date (clocks skip forward for daylight saving). "
+    "Enter a later time."
+)
+
+
+def _create_error(date_value, start, end, tz):
+    with pytest.raises(ManualTripValidationError) as exc:
+        parse_manual_trip_input(date_value, start, end, "1", tz)
+    return exc.value.errors
+
+
+def _edit_error(date_value, start, end, tz):
+    with pytest.raises(ManualTripValidationError) as exc:
+        parse_manual_trip_times(date_value, start, end, tz)
+    return exc.value.errors
+
+
+OUT_OF_RANGE_CASES = [
+    pytest.param("9999-12-31", "22:00", "23:00", TZ, {"date"}, id="last-start"),
+    pytest.param("9999-12-31", "09:00", "22:00", TZ, {"end_time"}, id="last-end"),
+    pytest.param("9999-12-30", "23:00", "22:00", TZ, {"end_time"}, id="last-end-overnight"),
+    pytest.param("9999-12-31", "09:00", "08:00", TZ, {"end_time"}, id="day-after-last-behind"),
+    pytest.param("9999-12-31", "23:00", "01:00", TOKYO, {"end_time"}, id="day-after-last-ahead"),
+    pytest.param("0001-01-01", "01:00", "12:00", TOKYO, {"date"}, id="first-start"),
+]
+
+
+@pytest.mark.parametrize(("date_value", "start", "end", "tz", "fields"), OUT_OF_RANGE_CASES)
+@pytest.mark.parametrize("error", [_create_error, _edit_error], ids=["create", "edit"])
+def test_manual_times_outside_the_calendar_are_field_errors(error, date_value, start, end, tz, fields):
+    assert error(date_value, start, end, tz) == dict.fromkeys(fields, OUT_OF_RANGE)
+
+
+@pytest.mark.parametrize(("date_value", "start", "end", "tz", "_fields"), OUT_OF_RANGE_CASES)
+def test_create_answers_a_time_outside_the_calendar_with_a_400(date_value, start, end, tz, _fields):
+    create = next(route.endpoint for route in make_router().routes
+                  if route.path == "/trips/manual" and "POST" in route.methods)
+    request = SimpleNamespace(state=SimpleNamespace(config=SimpleNamespace(display_tz=tz)))
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(create(request, date_value, start, end, "1", route_mode="none"))
+    assert (exc.value.status_code, exc.value.detail) == (400, "Invalid date/time")
+
+
+@pytest.mark.parametrize(("date_value", "start", "end", "tz"), [
+    ("9999-12-31", "09:00", "15:59", TZ),
+    ("9999-12-31", "09:00", "23:59", TOKYO),
+    ("9999-12-30", "23:00", "15:00", TZ),
+    ("0001-01-01", "00:00", "12:00", TZ),
+    ("0001-01-01", "12:00", "13:00", TOKYO),
+])
+def test_manual_times_at_the_ends_of_the_calendar_are_accepted(date_value, start, end, tz):
+    started, ended = parse_manual_trip_times(date_value, start, end, tz)
+    assert started.strftime("%H:%M") == start and ended.strftime("%H:%M") == end
+    assert started < ended
+
+
+@pytest.mark.parametrize("error", [_create_error, _edit_error], ids=["create", "edit"])
+@pytest.mark.parametrize(("date_value", "start", "end", "tz", "fields"), [
+    ("2026-03-08", "02:30", "04:00", TZ, {"start_time"}),
+    ("2026-03-08", "01:00", "02:30", TZ, {"end_time"}),
+    ("2026-03-08", "02:15", "02:45", TZ, {"start_time", "end_time"}),
+    # The end is on the next day, and only there is it skipped.
+    ("2026-03-07", "23:00", "02:30", TZ, {"end_time"}),
+    ("2026-03-28", "23:00", "01:30", LONDON, {"end_time"}),
+])
+def test_manual_times_skipped_by_a_clock_change_are_refused(error, date_value, start, end, tz, fields):
+    assert error(date_value, start, end, tz) == dict.fromkeys(fields, CLOCK_CHANGE)
+
+
+def test_an_overnight_end_is_read_on_the_next_day_after_a_clock_change():
+    started, ended = parse_manual_trip_times("2026-03-08", "23:00", "02:30", TZ)
+    assert (started, ended) == (
+        datetime(2026, 3, 8, 23, tzinfo=TZ), datetime(2026, 3, 9, 2, 30, tzinfo=TZ),
+    )
+
+
+@pytest.mark.parametrize(("start", "end"), [("09:00Z", "10:00"), ("09:00", "10:00+02:00"), ("09:00Z", "10:00Z")])
+def test_manual_times_with_an_offset_are_refused(start, end):
+    with pytest.raises(ManualTripValidationError):
+        parse_manual_trip_times("2026-07-14", start, end, TZ)
 
 
 def test_manual_input_rejects_spring_forward_gap_start_time():

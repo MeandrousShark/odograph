@@ -513,6 +513,21 @@ def test_manual_distance_edit_is_written_or_refused_without_touching_times():
     ))
 
 
+def test_manual_time_edit_outside_the_calendar_is_a_field_error():
+    async def scenario(pool, trip_id):
+        before = await _measures(pool, trip_id)
+        for edits, field in (
+            ({"date": "9999-12-31", "start_time": "22:00", "end_time": "23:00"}, "date"),
+            ({"date": "9999-12-30", "start_time": "23:00", "end_time": "22:00"}, "end_time"),
+        ):
+            refused = await _edit_as_shown(pool, trip_id, **edits)
+            assert refused.context["errors"] == {field: "That date is out of range."}
+            assert "That date is out of range.</span>" in refused.body.decode()
+            assert await _measures(pool, trip_id) == before
+
+    asyncio.run(_with_manual_trip(scenario))
+
+
 async def _insert_detected(conn):
     stream = await fixture_device(conn, "phone")
     await conn.execute(

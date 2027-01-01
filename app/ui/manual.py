@@ -43,6 +43,24 @@ log = logging.getLogger(__name__)
 MANUAL_ROUTE_UNAVAILABLE_NOTICE = "route_unavailable"
 
 
+_CLOCK_CHANGE_PROBLEM = (
+    "That time does not exist on this date (clocks skip forward for "
+    "daylight saving). Enter a later time."
+)
+_OUT_OF_RANGE_PROBLEM = "That date is out of range."
+
+
+def _in_range(naive: datetime, tz: ZoneInfo) -> bool:
+    """Whether this wall time is an instant the calendar holds. The first
+    hours of year 1 ahead of UTC and the last of year 9999 behind it are not.
+    """
+    try:
+        naive.replace(tzinfo=tz).astimezone(timezone.utc)
+    except OverflowError:
+        return False
+    return True
+
+
 def _local_time_is_real(naive: datetime, tz: ZoneInfo) -> bool:
     """A spring-forward gap wall time (e.g. 02:30 when clocks jump 02:00 to
     03:00) has no corresponding instant, so attaching a timezone to it and
@@ -70,8 +88,10 @@ def manual_trip_ends_next_day(start_time: str, end_time: str) -> bool:
 
 def _parse_manual_trip_clock(
     date_value: str, start_time: str, end_time: str, tz: ZoneInfo,
-) -> tuple[datetime, datetime]:
-    """Both times on the submitted date, before an overnight end moves on.
+) -> tuple[datetime, datetime | None]:
+    """The start, and the end on the day it falls on.
+
+    An end out of range is left for `_require_end_in_range`.
 
     The browser submits wall-clock values without an offset. Attaching the
     configured display timezone, rather than the server or browser timezone,
@@ -89,40 +109,44 @@ def _parse_manual_trip_clock(
         else:
             errors["date"] = "Enter a valid date and start time."
     else:
-        if not _local_time_is_real(naive_start, tz):
-            errors["start_time"] = (
-                "That time does not exist on this date (clocks skip forward for "
-                "daylight saving). Enter a later time."
-            )
-    started_at = naive_start.replace(tzinfo=tz) if naive_start is not None else None
+        if not _in_range(naive_start, tz):
+            errors["date"] = _OUT_OF_RANGE_PROBLEM
+        elif not _local_time_is_real(naive_start, tz):
+            errors["start_time"] = _CLOCK_CHANGE_PROBLEM
     try:
         naive_end = datetime.fromisoformat(f"{date_value}T{end_time}")
     except ValueError:
         naive_end = None
         errors["end_time"] = "Enter a valid end time."
-    else:
-        if not _local_time_is_real(naive_end, tz):
-            errors["end_time"] = (
-                "That time does not exist on this date (clocks skip forward for "
-                "daylight saving). Enter a later time."
-            )
-    ended_at = naive_end.replace(tzinfo=tz) if naive_end is not None else None
+    if naive_start is not None and naive_end is not None:
+        # Only the day the end really falls on says whether that time exists.
+        naive_end = _overnight_end(naive_start, naive_end)
+        if naive_end is not None and _in_range(naive_end, tz) \
+                and not _local_time_is_real(naive_end, tz):
+            errors["end_time"] = _CLOCK_CHANGE_PROBLEM
     if errors:
         raise ManualTripValidationError(errors)
-    assert started_at is not None and ended_at is not None
-    return started_at, ended_at
+    assert naive_start is not None
+    return (naive_start.replace(tzinfo=tz),
+            naive_end.replace(tzinfo=tz) if naive_end is not None else None)
 
 
-def _overnight_end(started_at: datetime, ended_at: datetime) -> datetime:
-    """An end at or before the start is on the next day."""
-    if ended_at > started_at:
-        return ended_at
+def _overnight_end(start: datetime, end: datetime) -> datetime | None:
+    """An end at or before the start is on the next day. None is a day after
+    the last date."""
+    # An offset typed into a time is refused later, not compared.
+    if end.replace(tzinfo=None) > start.replace(tzinfo=None):
+        return end
     try:
-        return ended_at + timedelta(days=1)
+        return end + timedelta(days=1)
     except OverflowError:
-        raise ManualTripValidationError(
-            {"end_time": "The next day is after the last supported date."}
-        ) from None
+        return None
+
+
+def _require_end_in_range(ended_at: datetime | None, tz: ZoneInfo) -> datetime:
+    if ended_at is None or not _in_range(ended_at, tz):
+        raise ManualTripValidationError({"end_time": _OUT_OF_RANGE_PROBLEM})
+    return ended_at
 
 
 def parse_manual_trip_times(
@@ -132,7 +156,7 @@ def parse_manual_trip_times(
     both instants depend on the date and the end's day depends on the start.
     """
     started_at, ended_at = _parse_manual_trip_clock(date_value, start_time, end_time, tz)
-    return started_at, _overnight_end(started_at, ended_at)
+    return started_at, _require_end_in_range(ended_at, tz)
 
 
 def parse_manual_trip_distance(distance: str) -> float:
@@ -183,8 +207,8 @@ def parse_manual_trip_input(
             errors.update(exc.errors)
     if errors:
         raise ManualTripValidationError(errors)
-    assert started_at is not None and ended_at is not None
-    return started_at, _overnight_end(started_at, ended_at), distance_m
+    assert started_at is not None
+    return started_at, _require_end_in_range(ended_at, tz), distance_m
 
 
 @dataclass(frozen=True)

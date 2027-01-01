@@ -46,6 +46,9 @@ reproduced here.
   so it cannot undo the action before it.
 - On Review, a press of Next or Skip always waits for a save in progress. One
   that the browser had stopped earlier could make the next press skip the wait.
+- A manual trip dated at the very start or end of the calendar gets an error
+  instead of a server error, and an overnight trip's end is checked for clock
+  changes on the day it falls on.
 
 ## [1.10.0] - 2026-12-27
 
