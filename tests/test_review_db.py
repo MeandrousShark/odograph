@@ -578,6 +578,32 @@ def test_review_skip_and_exclusion_keep_untouched_text_as_imported(action, purpo
     asyncio.run(_with_pool(scenario))
 
 
+@pytest.mark.parametrize(("purpose", "notes"), [
+    (" Client visit ", None), (" A & B\n", "\n Line one\r\nline two\n"), ("   ", "\n"),
+])
+def test_review_next_keeps_untouched_text_as_imported(purpose, notes):
+    async def scenario(pool):
+        async with pool.connection() as conn:
+            trip_id = await _insert_trip(conn, BASE)
+        await _store(pool, trip_id, purpose=purpose, notes=notes, tag_source="rule")
+        before = await _stored(pool, trip_id)
+        untouched = {name: await _posted_text(pool, name) for name in ("purpose", "notes")}
+        await _act(pool, "next", trip_id, **untouched)
+        after = await _stored(pool, trip_id)
+        assert after.pop("updated_at") > before.pop("updated_at")
+        assert after == {**before, "category": "business", "tag_source": "human"}
+
+        # Each field is compared on its own, and an edit is still trimmed.
+        await _act(pool, "next", trip_id, **{**untouched, "notes": " Edited "})
+        edited = await _stored(pool, trip_id)
+        assert (edited["purpose"], edited["notes"]) == (purpose, "Edited")
+        await _act(pool, "next", trip_id, purpose=" Edited too ", notes="")
+        edited = await _stored(pool, trip_id)
+        assert (edited["purpose"], edited["notes"]) == ("Edited too", None)
+
+    asyncio.run(_with_pool(scenario))
+
+
 @pytest.mark.parametrize("action", ["skip", "exclusion"])
 def test_review_skip_and_exclusion_refuse_bad_values_and_missing_trips(action):
     async def scenario(pool):

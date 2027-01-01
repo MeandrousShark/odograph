@@ -9,6 +9,11 @@ reproduced here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Next on Review keeps a purpose or note you did not edit exactly as stored,
+  instead of dropping its line breaks and outer spaces.
+
 ## [1.10.0] - 2026-12-27
 
 This release adds no migration and keeps 1.9.1's database image, so from
