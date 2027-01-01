@@ -158,7 +158,14 @@ def test_captures_cover_every_account_and_reuse_the_report(tmp_path):
         (41, 2024, str(TZ)), (41, 2025, str(TZ))]
     book = load_workbook(BytesIO(to_report_xlsx(
         data.report, data.trips, data.rates, data.tz, data.odometer_coverage, data.expense_report, data.expenses)))
-    expected = [[cell for cell in row if cell is not None] for row in book["Summary"].iter_rows(values_only=True)]
+    cells = [[cell for cell in row if cell is not None] for row in book["Summary"].iter_rows(values_only=True)]
+    # The headline figures and business-use shares are recorded as 1.x's text.
+    headline = {"Business share": f"{data.report.business_pct:.1f}%",
+                "Total deduction": f"${data.report.total_deduction:,.2f}"}
+    expected = [[row[0], headline[row[0]]] if row and row[0] in headline else row for row in cells]
+    for line in data.expense_report.comparisons:
+        row = next(row for row in expected if row[:1] == [line.vehicle_name] and len(row) > 5)
+        row[3] = f"{line.business_pct * 100:.1f}%"
     assert years[1]["summary"] == expected
     assert ["Business miles", 10.0] in expected
 
