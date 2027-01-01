@@ -310,7 +310,7 @@ def test_new_vehicle_name_is_capped_at_100_characters_after_trimming():
 def test_import_with_long_names_and_unlimited_radii_still_imports():
     async def run(pool, client):
         bundle = {
-            "format": "odograph-portable", "format_version": 2, "schema_version": 25,
+            "format": "odograph-portable", "format_version": 3, "schema_version": 52,
             "exported_at": "2026-08-05T00:00:00+00:00",
             "vehicles": [{
                 "$id": 1, "name": "V" * 150, "make": None, "model": None, "plate": None,

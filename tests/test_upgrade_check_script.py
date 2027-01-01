@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -54,6 +56,8 @@ def _install_repo(
     schema: int = 26,
     example_signup: str = "1",
     candidate_detector_version: int = 2,
+    base_migrations: tuple[int, ...] = (),
+    candidate_migrations: tuple[int, ...] = (),
 ) -> tuple[Path, str, str]:
     repo = tmp_path / "repo"
     scripts_dir = repo / "scripts"
@@ -99,7 +103,10 @@ def _install_repo(
     )
     _write_executable(
         scripts_dir / "backup_database.sh",
-        "#!/usr/bin/env bash\nexit 77",
+        "#!/usr/bin/env bash\n"
+        "printf 'child|own-backup|%s|%s|%s\\n' \"$PWD\" \"${COMPOSE_FILE:-}\" \"${COMPOSE_CMD:-}\" >> \"$FAKE_LOG\"\n"
+        "printf 'project|child|%s\\n' \"${COMPOSE_PROJECT_NAME-unset}\" >> \"$FAKE_LOG\"\n"
+        "[ \"$1\" = --output ] && printf 'made by the base release\\n' > \"$2\"",
     )
     _write_executable(scripts_dir / "restore_database.sh", "#!/usr/bin/env bash\nexit 78")
     (scripts_dir / "dev_seed.py").write_text("raise SystemExit(0)\n")
@@ -108,8 +115,15 @@ def _install_repo(
     runner = repo / "app" / "detector" / "runner.py"
     runner.parent.mkdir(parents=True)
     runner.write_text("DETECTOR_VERSION = 2  # v2: fixture\n")
+    (repo / "app" / "db.py").write_text("DETECTOR_ADVISORY_LOCK_KEY = 0x6D696C6531  # fixture\n")
+    (repo / "app" / "application_roles.py").write_text('SOURCES = ("bootstrap.sql", "001_base.sql")\n')
+    (scripts_dir / "sql").mkdir()
+    (scripts_dir / "sql" / "bootstrap.sql").write_text("SELECT 1;\n")
+    (scripts_dir / "trip_record.py").write_text(_FAKE_TRIP_RECORD)
     if owned_schema:
         for version in range(2, schema + 1):
+            (migrations_dir / f"{version:03d}_fixture.sql").write_text("SELECT 1;\n")
+        for version in base_migrations:
             (migrations_dir / f"{version:03d}_fixture.sql").write_text("SELECT 1;\n")
         (scripts_dir / "dev_seed.py").write_text(
             "import os, pathlib\n"
@@ -123,8 +137,11 @@ def _install_repo(
     _git(repo, "commit", "-qm", "base")
     base_ref = _git(repo, "rev-parse", "HEAD")
 
+    for version in candidate_migrations:
+        (migrations_dir / f"{version:03d}_fixture.sql").write_text("SELECT 1;\n")
     (repo / "compose.yaml").write_text(_compose_yaml(candidate_db_image, "candidate"))
     runner.write_text(f"DETECTOR_VERSION = {candidate_detector_version}  # fixture\n")
+    (repo / "app" / "release.py").write_text("RELEASE = 'candidate'\n")
     _write_executable(
         scripts_dir / "backup_database.sh",
         "#!/usr/bin/env bash\nset -u\n"
@@ -141,6 +158,10 @@ def _install_repo(
         "#!/usr/bin/env bash\n"
         "printf 'child|restore|%s|%s|%s\\n' \"$PWD\" \"${COMPOSE_FILE:-}\" \"${COMPOSE_CMD:-}\" >> \"$FAKE_LOG\"\n"
         "printf 'project|child|%s\\n' \"${COMPOSE_PROJECT_NAME-unset}\" >> \"$FAKE_LOG\"\n"
+        "for archive in \"$@\"; do :; done\n"
+        "[ ! -s \"$archive\" ] || printf 'restored|%s|%s\\n' \"$PWD\" \"$(cat \"$archive\")\" >> \"$FAKE_LOG\"\n"
+        # A database restored into the candidate has none of its later changes.
+        "case \"$PWD\" in */cand/*) rm -f \"$FAKE_STAGE\" \"$FAKE_ROTATED_PASSWORD\" \"$FAKE_LINK_MARKER\";; esac\n"
         "exit 0",
     )
     _write_executable(scripts_dir / "db_image_identity.sh", _FAKE_IDENTITY_PROBE)
@@ -151,6 +172,56 @@ def _install_repo(
     _git(repo, "commit", "-qm", "candidate")
     candidate_ref = _git(repo, "rev-parse", "HEAD")
     return repo, base_ref, candidate_ref
+
+
+# The seeded device's trips, one an hour, before the drill edits them. The
+# recorder shows them as edited, minus whatever FAKE_LOST_EDIT names once the
+# detector was replayed.
+_SEEDED_TRIPS = [
+    {"id": n, "started_at": f"2026-01-01T{n:02d}:00:00+00:00", "ended_at": f"2026-01-01T{n:02d}:30:00+00:00",
+     "distance_m": 1000.0} for n in range(1, 18)
+]
+_SEEDED_PLAN = json.dumps({
+    "trips": _SEEDED_TRIPS, "split_point": {"id": 900, "at": "2026-01-01T01:15:00+00:00"}})
+
+
+def _extract_last_line() -> str:
+    source = (UPGRADE_SCRIPT.parent / "trip_record.py").read_text()
+    [function] = re.findall(r"^def last_line\(.*?(?=^\S)", source, re.M | re.S)
+    return function
+
+
+# What the replay reports for each device the base release has points for.
+_ALL_REPLAYED = "replayed 1 1 200 QA-IPHONE\nreplayed 1 2 37 test\nreplayed 1 3 1 postrestore-check"
+
+# With the recorder's own last line, so that the two cannot drift apart.
+_FAKE_TRIP_RECORD = f"SEEDED = {_SEEDED_TRIPS!r}\n" + _extract_last_line() + r"""
+import json, os, pathlib, sys
+args = sys.argv[1:]
+assert args[:2] == ["trips", "--dir"] and args[3] == "--name" and args[5] == "--", args
+assert args[-8:] == ["exec", "-T", "db", "psql", "-U", "mileage", "-d", "mileage"], args
+directory, name = pathlib.Path(args[2]), args[4]
+if os.environ.get("FAKE_RECORD_EXIT"):
+    sys.exit(int(os.environ["FAKE_RECORD_EXIT"]))
+stage = pathlib.Path(os.environ["FAKE_STAGE"])
+lost = os.environ.get("FAKE_LOST_EDIT", "") if stage.exists() else ""
+trips = {t["id"]: {"trip_id": t["id"], "device": "QA-IPHONE", "expenses": [], "notes": None, "exclusion": None,
+                   "displayed_distance_m": t["distance_m"], **{k: t[k] for k in ("started_at", "ended_at", "distance_m")}}
+         for t in SEEDED}
+trips[1]["ended_at"] = "2026-01-01T01:15:00+00:00"
+trips[101] = {**trips[1], "trip_id": 101, "started_at": trips[1]["ended_at"], "ended_at": SEEDED[0]["ended_at"]}
+trips[3].update(ended_at=trips.pop(4)["ended_at"], notes="Drill: two legs, one visit")
+trips[2]["notes"] = "Drill: picked up supplies" if lost != "notes" else None
+trips[12]["exclusion"], trips[13]["exclusion"] = "not_my_vehicle", "not_deductible"
+trips[8]["displayed_distance_m"] = 1050.0
+trips[6]["expenses"] = [{"expense_id": 1, "category": "parking", "amount": 7.25}]
+reshapes = [{"kind": kind} for kind in ("discard", "suppress", "force") if kind != lost]
+rows = {"trip_record": [*trips.values()], "removed_or_reshaped": reshapes}
+directory.mkdir(exist_ok=True)
+(directory / (name + ".trips")).write_text("\n".join(
+    [line for name, section in rows.items() for line in (f"== {name} ==", *map(json.dumps, section))]
+    + [last_line(rows)]) + "\n")
+"""
 
 
 # The candidate's identity probe: the base image db:stable and every other
@@ -189,17 +260,31 @@ original="$*"
 printf 'compose|%s|%s\n' "$PWD" "$original" >> "$FAKE_LOG"
 printf 'project|compose|%s\n' "${COMPOSE_PROJECT_NAME-unset}" >> "$FAKE_LOG"
 
+published=
 while [ "${1-}" = "-f" ]; do
     [ "$#" -ge 2 ] || exit 90
+    case "$2" in compose.base-image.override.yml|compose.candidate-image.override.yml) published="$2" ;; esac
     if [ "$2" = "compose.candidate-image.override.yml" ]; then
         cp "$2" "$FAKE_OVERRIDE_CAPTURE"
     fi
     shift 2
 done
 
+# Both checkouts build one tag, so it holds whichever was built last.
+build_app_image() {
+    case "$PWD:${FAKE_FAILED_BUILD:-}" in */cand/*:candidate|*/base/*:rollback)
+        [ ! -s "$FAKE_APP_IMAGE" ] || return 0 ;;
+    esac
+    printf '%s\n' "$PWD" > "$FAKE_APP_IMAGE"
+}
+
 case "${1-}" in
     config)
         cat compose.yaml
+        ;;
+    build)
+        [ "$*" = "build app" ] && [ -z "$published" ] || exit 89
+        build_app_image
         ;;
     up)
         printf '%s\n' "${PWD##*/}" > "$FAKE_PROJECT_FILE"
@@ -226,6 +311,7 @@ case "${1-}" in
                     *) side=base ;;
                 esac
                 printf '%s\n' "$side" > "$FAKE_ACTIVE_APP"
+                case " $original " in *" --build "*) build_app_image ;; esac
                 if [ -n "${FAKE_INSTALL_CAPTURE:-}" ]; then
                     cat compose.yaml .env > "$FAKE_INSTALL_CAPTURE-$side"
                 fi
@@ -244,10 +330,45 @@ case "${1-}" in
         esac
         exit "${FAKE_UP_EXIT:-42}"
         ;;
-    down|stop)
+    down|stop|start)
+        ;;
+    run)
+        case "$original" in *" run --name ${COMPOSE_PROJECT_NAME}-image-check --no-deps -T app python -c "*odograph-app-files*)
+            image="$PWD"
+            [ -n "$published" ] || image="$(cat "$FAKE_APP_IMAGE")"
+            sed -n "s/^ *image: '\(.*\)'$/\1/p" ${published:+"$published"} /dev/null > "$FAKE_CHECKED_IMAGE"
+            cd "$image" && exec python3 -c "${!#}"
+        ;; esac
+        [ "$original" = "${original%% run *} run --rm --no-deps -T app python - QA-IPHONE test" ] || exit 95
+        cat > "$FAKE_STAGE.program"
+        echo replay > "$FAKE_STAGE"
+        printf '%s\n' "${FAKE_REPLAYED-$FAKE_ALL_REPLAYED}"
+        exit "${FAKE_REPLAY_EXIT:-0}"
         ;;
     exec)
         case "$original" in
+            *"SELECT pg_advisory_lock(469920146737)"*)
+                [ "${FAKE_LOCK_FAULT:-}" != refused ] || exit 3
+                echo "$$" > "$FAKE_LOCK_HOLDER"
+                for _ in $(seq 200); do
+                    [ -f "$FAKE_LOCK_HOLDER" ] || exit 0
+                    sleep 0.1
+                done
+                exit 0
+                ;;
+            *"SELECT a.pid AS detector_lock_holder"*)
+                [ "${FAKE_LOCK_FAULT:-}" != stalled-probe ] || sleep 60
+                if [ -f "$FAKE_LOCK_HOLDER" ] && { [ "${FAKE_LOCK_FAULT:-}" != lost ] || [ "$(cat "$FAKE_ACTIVE_APP")" = base ]; }; then
+                    echo 4242
+                fi
+                exit 0
+                ;;
+            *"AS detector_lock_released"*"a.application_name = 'odograph-upgrade-drill'"*"l.granted AND a.pid = 4242"*)
+                [ "${FAKE_LOCK_FAULT:-}" != stalled-release ] || sleep 60
+                rm -f "$FAKE_LOCK_HOLDER"; exit 0 ;;
+            *"AS points_to_replay"*) printf '%s\n' '1|1|200' '1|2|37' '1|3|1'; exit 0 ;;
+            *"AS seeded_edits"*) printf '%s\n' "$FAKE_SEEDED_PLAN"; exit 0 ;;
+            *"AS snapped_trips"*) printf '%s\n' 1; exit 0 ;;
             *pg_isready*) exit 0 ;;
             *"exec -T app python -")
                 cat > "$FAKE_ISSUANCE_SCRIPT"
@@ -260,8 +381,8 @@ case "${1-}" in
                 cat > "$FAKE_ISSUANCE_SCRIPT.api"
                 [ "${FAKE_AUTH_FAULT:-}" != api-issuance-failed ] || exit 96
                 # Tokens name the versions in force when they were issued.
-                printf 'Authorization: Bearer issued-at-%s\n' "$(cat "$FAKE_VERSION_READS")"
-                printf '{"refresh_token": "issued-at-%s"}\n' "$(cat "$FAKE_VERSION_READS")"
+                printf 'Authorization: Bearer issued-at-%s-new\n' "$(cat "$FAKE_VERSION_READS")"
+                printf '{"refresh_token": "issued-at-%s-%s"}\n' "$(cat "$FAKE_VERSION_READS")" "$$"
                 exit 0
                 ;;
             *"python -m app.application_roles verify"*) exit 0 ;;
@@ -274,6 +395,7 @@ case "${1-}" in
                 exit 0
                 ;;
             *"AS detector_reprocessed"*)
+                echo reprocess > "$FAKE_STAGE"
                 if [ "${FAKE_REPROCESS_PENDING:-}" = 1 ]; then printf '%s\n' f; else printf '%s\n' t; fi
                 exit 0
                 ;;
@@ -282,8 +404,13 @@ case "${1-}" in
             *"FROM trips t ORDER BY id"*|*"FROM stays t ORDER BY id"*)
                 case "$original" in *"FROM trips t"*) table=trips;; *) table=stays;; esac
                 case "$PWD" in */cand/*) side=cand;; *) side=base;; esac
+                # The candidate shows its own rows from this stage on.
+                case "${FAKE_ROWS_FROM:-start}:$(cat "$FAKE_STAGE" 2>/dev/null)" in
+                    start:*|replay:replay|*:reprocess) ;;
+                    *) side=base ;;
+                esac
                 rows="${FAKE_EXACT_ROWS_DIR:-/nonexistent}/$side-$table"
-                if [ -f "$rows" ]; then cat "$rows"; else printf '%s\n' row; fi
+                if [ -f "$rows" ]; then cat "$rows"; else printf '%s\n' '{"id": 1, "source": "manual"}'; fi
                 exit 0
                 ;;
             *"python -m app.manage_account list-accounts"*)
@@ -354,7 +481,7 @@ case "${1-}" in
                 case "$reads:${FAKE_AUTH_FAULT:-}" in
                     1:*) echo '7|1' ;;
                     *:small-step) echo '7|1000000000' ;;
-                    *:same-versions) echo '7|1000000001' ;;
+                    *:same-versions|[24]:same-candidate-versions) echo '7|1000000001' ;;
                     *:lost-account) echo '8|1000000001' ;;
                     *) echo "7|$((1000000000 + reads))" ;;
                 esac
@@ -371,14 +498,28 @@ case "${1-}" in
                 ;;
             *"count(*) FROM local_admin WHERE id = 1"*) printf '%s\n' 1; exit 0 ;;
             *"count(*) FROM ingest_credentials"*) printf '%s\n' 1; exit 0 ;;
-            *"find migrations"*) printf '%s\n' "${FAKE_SCHEMA_VERSION:-1}"; exit 0 ;;
+            *known_migrations*)
+                printf '%s\n' "${FAKE_IMAGE_MIGRATIONS-odograph-known-migrations $(seq -s ' ' "${FAKE_SCHEMA_VERSION:-1}") end}"
+                exit 0
+                ;;
             *"sh -c"*) printf '%s\n' 1; exit 0 ;;
             *"count(*) FROM trips"*) printf '%s\n' 1; exit 0 ;;
             *"count(*) FROM points"*)
                 if [ -f "$FAKE_INGEST_MARKER" ]; then cat "$FAKE_INGEST_MARKER"; else printf '%s\n' 0; fi
                 exit 0
                 ;;
-            *schema_migrations*) printf '%s\n' "${FAKE_SCHEMA_VERSION:-1}"; exit 0 ;;
+            *schema_migrations*)
+                ledger="$(seq -s ' ' "${FAKE_SCHEMA_VERSION:-1}")"
+                case "$PWD" in
+                    */cand/*) ledger="${FAKE_CANDIDATE_LEDGER-$ledger}" ;;
+                    *) ledger="${FAKE_BASE_LEDGER-$ledger}" ;;
+                esac
+                case "$original" in
+                    *"max(version)"*) printf '%s\n' "${ledger##* }" ;;
+                    *) printf '%s\n' "$ledger" | tr ' ' '\n' ;;
+                esac
+                exit 0
+                ;;
             *postgis_full_version*)
                 case "$PWD" in
                     */cand/*) printf '%s\n' "${FAKE_CANDIDATE_DB_VERSIONS:-PostgreSQL 16.15|POSTGIS=3.6.4}" ;;
@@ -412,6 +553,12 @@ if [ "${1-}" = ps ]; then
     printf '%s\n' db-container
     exit 0
 fi
+# A container and an image both answer with the identity of the image's name.
+case "$*" in
+    "inspect --format {{.Image}} "*-image-check) echo "${FAKE_RESOLVED_IMAGE:-id of $(cat "$FAKE_CHECKED_IMAGE")}"; exit 0 ;;
+    "image inspect --format {{.Id}} "*) echo "id of ${!#}"; exit 0 ;;
+    "rm -f "*-image-check) exit 0 ;;
+esac
 if [ "${1-}" = volume ] && [ "${FAKE_VOLUME_FAILURE:-}" = 1 ] && [ -f "$FAKE_DB_EVENTS" ]; then
     if [ "$(wc -l < "$FAKE_DB_EVENTS")" -ge 2 ]; then
         case "${2-}" in
@@ -498,6 +645,10 @@ def _run(
         "done\n"
         "if [ -n \"$outfile\" ] && [ \"$outfile\" != /dev/null ]; then\n"
         "  printf '%s\\n' '<input name=\"csrf_token\" value=\"fake-csrf\">' > \"$outfile\"\n"
+        "  case \"$url\" in\n"
+        "    */trips) printf '%s\\n' '<body hx-headers='\"'\"'{\"X-CSRF-Token\": \"page-csrf\"}'\"'\"'>' > \"$outfile\";;\n"
+        "    */trips/merge_selected) echo '{\"trip_id\": 3}' > \"$outfile\";;\n"
+        "  esac\n"
         "  if [ \"$url\" = 'http://127.0.0.1:8077/login' ]; then\n"
         "    active=$(cat \"$FAKE_ACTIVE_APP\" 2>/dev/null || true)\n"
         "    if { [ \"$active\" = base ] && [ \"${FAKE_MODERN_AUTH:-}\" != 1 ]; } || { [ \"$active\" = candidate ] && [ -f \"$FAKE_LINK_MARKER\" ] "
@@ -508,6 +659,7 @@ def _run(
         "  fi\n"
         "fi\n"
         "status=200\n"
+        "location=\"\"\n"
         "case \"$url\" in\n"
         "  */signup)\n"
         "    case \"$args\" in *--data-urlencode*) status=303; printf '%s' \"$password\" > \"$FAKE_ORIGINAL_PASSWORD\"; printf '%s' \"$email\" > \"$FAKE_SIGNUP_EMAIL\";; esac\n"
@@ -532,20 +684,51 @@ def _run(
         "      */session-*)\n"
         "        cmp -s \"$sent\" \"$FAKE_VERSION_READS\" || [ \"${FAKE_AUTH_FAULT:-}\" = session-survives ] || status=303\n"
         "        [ \"${FAKE_AUTH_FAULT:-}\" != page-error ] || status=500\n"
+        "        [ \"${FAKE_AUTH_FAULT:-}\" != session-ends-with-upgrade ] "
+        "|| [ \"$(cat \"$FAKE_ACTIVE_APP\")\" = base ] || status=303\n"
+        "        [ \"$status\" != 303 ] || location=http://127.0.0.1:8077/login\n"
+        "        [ \"$status:${FAKE_AUTH_FAULT:-}\" != 303:session-sent-elsewhere ] || location=http://127.0.0.1:8077/setup\n"
         "        ;;\n"
         "    esac\n"
         "    ;;\n"
+        "  */api/v1/capabilities)\n"
+        "    if [ \"${FAKE_AUTH_FAULT:-}\" = \"mobile-off-$(cat \"$FAKE_ACTIVE_APP\")\" ]; then echo '{\"mobile_signin_available\": false}'; "
+        "else echo '{\"mobile_signin_available\": true}'; fi\n"
+        "    ;;\n"
         "  */api/v1/*)\n"
-        "    kind=access; refused=401\n"
-        "    case \"$url\" in */auth/token) kind=refresh; refused=400;; esac\n"
+        "    kind=access; refused=401; code=invalid_token\n"
+        "    case \"$url\" in */auth/token) kind=refresh; refused=400; code=invalid_grant;; esac\n"
+        "    [ \"${FAKE_AUTH_FAULT:-}\" != \"api-$kind-other-code\" ] || code=invalid_request\n"
         "    tokens=$(printf '%s\\n' \"$args\" | sed -E 's/.*@([^ ]+\\.(header|json)).*/\\1/')\n"
-        "    grep -Eq \"issued-at-$(cat \"$FAKE_VERSION_READS\")(\\\"|\\$)\" \"$tokens\" "
+        "    grep -Eq \"issued-at-$(cat \"$FAKE_VERSION_READS\")-\" \"$tokens\" "
         "|| [ \"${FAKE_AUTH_FAULT:-}\" = \"api-$kind-survives\" ] "
         "|| [ \"${FAKE_AUTH_FAULT:-}\" = \"api-$kind-survives-$(cat \"$FAKE_VERSION_READS\")\" ] || status=$refused\n"
         "    [ \"${FAKE_AUTH_FAULT:-}\" != \"api-$kind-always-refused\" ] || status=$refused\n"
         # A refresh error starts after the first restore, past the control.
         "    if [ \"${FAKE_AUTH_FAULT:-}\" = \"api-$kind-error\" ] "
         "&& { [ \"$kind\" = access ] || [ \"$(cat \"$FAKE_VERSION_READS\")\" -gt 1 ]; }; then status=503; fi\n"
+        "    [ \"${FAKE_AUTH_FAULT:-}\" != \"api-$kind-ends-with-upgrade\" ] "
+        "|| [ \"$(cat \"$FAKE_ACTIVE_APP\")\" = base ] || status=$refused\n"
+        # A refresh token works once. Sending a spent one ends the grant.
+        "    if [ \"$kind\" = refresh ]; then\n"
+        "      if grep -qxFf \"$tokens\" \"$FAKE_SPENT_TOKENS\" 2>/dev/null; then echo reused-token >> \"$FAKE_LOG\"; status=$refused; fi\n"
+        "      [ \"$status\" != 200 ] || { cat \"$tokens\"; echo; } >> \"$FAKE_SPENT_TOKENS\"\n"
+        "    fi\n"
+        "    grant='\"grant-1\"'\n"
+        "    [ \"${FAKE_AUTH_FAULT:-}\" != no-grant ] || grant=null\n"
+        "    if [ \"${FAKE_AUTH_FAULT:-}\" = new-grant ]; then grant=\"\\\"grant-$(cat \"$FAKE_ACTIVE_APP\")\\\"\"; fi\n"
+        "    if [ \"$kind\" = refresh ]; then\n"
+        "      issued=\"issued-at-$(cat \"$FAKE_VERSION_READS\")-$$\"\n"
+        "      body=\"{\\\"access_token\\\": \\\"$issued\\\", \\\"refresh_token\\\": \\\"$issued\\\"}\"\n"
+        "    else body=\"{\\\"grant_id\\\": $grant}\"; fi\n"
+        "    [ \"$status\" = 200 ] || body=\"{\\\"error\\\": {\\\"code\\\": \\\"$code\\\"}}\"\n"
+        "    case \"$args\" in *' -f '*) [ \"$status\" = 200 ] || exit 22;; esac\n"
+        "    if [ -z \"$outfile\" ]; then echo \"$body\"; elif [ \"$outfile\" != /dev/null ]; then echo \"$body\" > \"$outfile\"; fi\n"
+        "    ;;\n"
+        "  */trips/*)\n"
+        "    case \"$args\" in *'X-CSRF-Token: page-csrf'*) status=204;; *) status=403;; esac\n"
+        "    printf 'edit|%s\\n' \"${args#*--data-urlencode }\" >> \"$FAKE_LOG\"\n"
+        "    [ \"${FAKE_AUTH_FAULT:-}\" != edit-refused ] || status=409\n"
         "    ;;\n"
         "  */setup)\n"
         "    case \"$args\" in *--data-urlencode*) status=303; printf '%s' \"$password\" > \"$FAKE_ORIGINAL_PASSWORD\";; esac\n"
@@ -559,7 +742,11 @@ def _run(
         "    echo $((count + 1)) > \"$FAKE_INGEST_MARKER\"\n"
         "    ;;\n"
         "esac\n"
-        "case \"$args\" in *'-w %'*|*\"-w %\"*) printf '%s' \"$status\";; esac",
+        "case \"$args\" in\n"
+        "  *'-w %{http_code} %{redirect_url} '*) printf '%s %s' \"$status\" \"$location\";;\n"
+        "  *'-w \\n%{http_code} '*) printf '\\n%s' \"$status\";;\n"
+        "  *'-w %'*) printf '%s' \"$status\";;\n"
+        "esac",
     )
     _write_executable(
         bin_dir / "python3",
@@ -612,12 +799,19 @@ def _run(
         "FAKE_DETECTOR_UNSETTLED": "1" if detector_unsettled else "",
         "FAKE_SIGNUP_EMAIL": str(tmp_path / "signup-email"),
         "FAKE_VERSION_READS": str(tmp_path / "version-reads"),
+        "FAKE_APP_IMAGE": str(tmp_path / "app-image"),
+        "FAKE_CHECKED_IMAGE": str(tmp_path / "checked-image"),
+        "FAKE_SPENT_TOKENS": str(tmp_path / "spent-tokens"),
         "FAKE_ISSUANCE_SCRIPT": str(tmp_path / "issuance.py"),
         "FAKE_DB_EVENTS": str(tmp_path / "db-events"),
         "FAKE_ACTIVE_DB": str(tmp_path / "active-db"),
         "FAKE_INSPECT_EVENTS": str(tmp_path / "inspect-events"),
         "FAKE_DB_UP_EXIT": db_up_failure,
         "FAKE_PROJECT_FILE": str(tmp_path / "project-name"),
+        "FAKE_STAGE": str(tmp_path / "stage"),
+        "FAKE_LOCK_HOLDER": str(tmp_path / "lock-holder"),
+        "FAKE_SEEDED_PLAN": _SEEDED_PLAN,
+        "FAKE_ALL_REPLAYED": _ALL_REPLAYED,
         "FAKE_VOLUME_FAILURE": "1" if volume_failure else "",
         "FAKE_UP_EXIT": "42" if fail_up else "0",
         "TMPDIR": str(scratch_root),
@@ -757,9 +951,12 @@ def test_candidate_image_uses_app_only_override_without_build_and_tears_down(
     assert "compose.candidate-image.override.yml" in config_lines[1]
     up_lines = [line for line in lines if " up " in f" {line} "]
     candidate_up = [line for line in up_lines if "compose.candidate-image.override.yml" in line]
-    assert len(candidate_up) == 1
-    assert candidate_up[0].endswith(" up -d --no-build app")
-    assert "--build" not in candidate_up[0]
+    # Once in place, and once on a new volume for the restored archive.
+    for db_up, app_up in (candidate_up[:2], candidate_up[2:]):
+        assert db_up.endswith(" up -d db")
+        assert app_up.endswith(" up -d --no-build --no-deps app")
+        assert "--build" not in app_up
+    assert not any(line.endswith(" build app") and "compose.candidate-image" in line for line in lines)
     assert any(line.endswith(" down") for line in lines)
     assert "auth|oidc-link|candidate" in lines
     assert "auth|password-reset|candidate" in lines
@@ -1046,22 +1243,22 @@ EXACT_ROW_TABLES = (
 )
 
 
-def _defaulted_additions_block(source: str) -> str:
+def _intended_differences_block(source: str) -> str:
     match = re.search(
-        r"^EXACT_ROW_ADDITIONS_AFTER_SCHEMA=\d+\nEXACT_ROW_DEFAULTED_ADDITIONS=\(\n.*?^\)$",
+        r"^EXACT_ROW_ADDITIONS_AFTER_SCHEMA=\d+\nINTENDED_DIFFERENCES=\(\n.*?^\)$",
         source, re.MULTILINE | re.DOTALL,
     )
-    assert match, "upgrade_check.sh must define the defaulted-addition list"
+    assert match, "upgrade_check.sh must define the list of intended differences"
     return match.group(0)
 
 
 def _defaulted_additions() -> tuple[int, list[tuple[str, str, str, int]]]:
-    block = _defaulted_additions_block(UPGRADE_SCRIPT.read_text())
+    block = _intended_differences_block(UPGRADE_SCRIPT.read_text())
     floor = int(re.search(r"EXACT_ROW_ADDITIONS_AFTER_SCHEMA=(\d+)", block).group(1))
     entries = [
         (table, column, default, int(since))
-        for table, column, default, since in re.findall(
-            r'^\s+"(\w+) (\w+) (\S+) (\d+)"$', block, re.MULTILINE
+        for table, column, since, default in re.findall(
+            r'^\s+"[^"|]+\|(\w+)\.(\w+)\|new-default\|(\d+)\|([^"|]+)"$', block, re.MULTILINE
         )
     ]
     return floor, entries
@@ -1136,8 +1333,8 @@ def test_every_later_not_null_defaulted_exact_row_addition_is_listed():
 
     assert not missing, (
         "migrations add NOT NULL defaulted columns to upgrade drill exact-row tables; "
-        "add each to EXACT_ROW_DEFAULTED_ADDITIONS in scripts/upgrade_check.sh as "
-        f"'table column default since-schema': {missing}"
+        "add each to INTENDED_DIFFERENCES in scripts/upgrade_check.sh as "
+        f"'area|table.column|new-default|migration|default': {missing}"
     )
 
 
@@ -1152,10 +1349,12 @@ def test_defaulted_addition_floor_is_shared_by_every_drill_base():
         )
         if listing.returncode != 0:
             pytest.skip(f"release tag {base} is not available in this checkout")
-        schemas[base] = sum(name.endswith(".sql") for name in listing.stdout.splitlines())
+        schemas[base] = {int(Path(name).name.split("_", 1)[0])
+                         for name in listing.stdout.splitlines() if name.endswith(".sql")}
 
-    # A base older than the floor could miss columns added in between.
-    assert all(schema >= floor for schema in schemas.values()), (floor, schemas)
+    # A base without every migration up to the floor could miss columns.
+    missing = {base: set(range(1, floor + 1)) - schema for base, schema in schemas.items()}
+    assert not any(missing.values()), (floor, missing)
 
 
 def test_current_defaulted_additions_are_the_trip_geocode_and_snap_columns():
@@ -1172,7 +1371,7 @@ def _bash_with_functions(tmp_path: Path, name: str, functions: tuple[str, ...], 
     script = tmp_path / name
     script.write_text(
         "#!/usr/bin/env bash\nset -euo pipefail\n"
-        f"{_defaulted_additions_block(source)}\n\n"
+        f"{_intended_differences_block(source)}\n\n"
         + "\n\n".join(_extract_function(source, function) for function in functions)
         + f"\n\n{body}\n"
     )
@@ -1250,6 +1449,7 @@ def _compare_exact_trip_rows(
         ),
         'SCRATCH="$1"\nBASE_SCHEMA_VERSION=25\n'
         f'db_query() {{ {sys.executable!r} {str(fake_db)!r} "$1" "$2" {str(fixture)!r}; }}\n'
+        'append_trip_record() { :; }\n'
         'capture_manifest base "$SCRATCH/base.txt"\n'
         'capture_manifest candidate "$SCRATCH/candidate.txt"\n'
         'assert_data_manifests_equal "$SCRATCH/base.txt" "$SCRATCH/candidate.txt" exact-rows',
@@ -1421,6 +1621,7 @@ def test_database_image_migration_rebuilds_db_and_rolls_back_to_original_image(
         "base",
         "candidate",
         "base",
+        "candidate",
     ]
     inspect_events = (tmp_path / "inspect-events").read_text().splitlines()
     assert "base-image-id" in inspect_events
@@ -1435,7 +1636,7 @@ def test_database_image_migration_rebuilds_db_and_rolls_back_to_original_image(
         for index, line in enumerate(compose_lines)
         if "/cand/" in line and " up " in f" {line} " and " db" in line
     ]
-    assert len(candidate_db_up) == 1
+    assert len(candidate_db_up) == 2
     assert any(
         index < candidate_db_up[0]
         and "/base/" in line
@@ -1598,14 +1799,16 @@ def test_image_only_keeps_the_base_install_and_changes_only_the_app_image(
     candidate_up = [
         line for line in lines if "/cand/" in line and " up " in f" {line} "
     ]
-    assert len(candidate_up) == 1
-    if candidate_image:
-        assert "compose.candidate-image.override.yml" in candidate_up[0]
-        assert candidate_up[0].endswith(" up -d --no-build app")
-        assert f"image: '{candidate_image}'" in override_capture.read_text()
-    else:
-        assert "compose.build.override.yml" in candidate_up[0]
-        assert candidate_up[0].endswith(" up -d --build app")
+    # Once in place, and once on a new volume for the restored archive.
+    for db_up, app_up in (candidate_up[:2], candidate_up[2:]):
+        assert db_up.endswith(" up -d db")
+        if candidate_image:
+            assert "compose.candidate-image.override.yml" in app_up
+            assert app_up.endswith(" up -d --no-build --no-deps app")
+            assert f"image: '{candidate_image}'" in override_capture.read_text()
+        else:
+            assert "compose.build.override.yml" in app_up
+            assert app_up.endswith(" up -d --build --no-deps app")
     assert list(scratch_root.glob("upgrade_check.*")) == []
 
 
@@ -1714,9 +1917,10 @@ def test_database_image_swap_upgrades_and_rolls_back_on_the_same_volume(
     first_up = next(i for i, line in enumerate(lines) if " up " in f" {line} ")
     assert all(i < first_up for i, line in enumerate(lines) if line.startswith("identity|"))
     # Base install, fresh restore, candidate on the same volume, base back on
-    # that volume, then the standard fresh-volume rollback.
+    # that volume, then the standard fresh-volume rollback and the restore into
+    # a fresh candidate install.
     assert (tmp_path / "db-events").read_text().splitlines() == [
-        "base", "base", "candidate", "base", "base",
+        "base", "base", "candidate", "base", "base", "candidate",
     ]
     assert (tmp_path / "inspect-events").read_text().splitlines() == [
         "base-image-id", "candidate-image-id", "base-image-id", "base-image-id",
@@ -1746,11 +1950,11 @@ def test_database_image_swap_upgrades_and_rolls_back_on_the_same_volume(
         for line in lines[swap_back_up:fresh_rollback_up]
     )
     app_up = [i for i, line in enumerate(lines) if "/cand/" in line and " up " in f" {line} " and line.endswith(" app")]
-    assert len(app_up) == 1 and candidate_db_up < app_up[0] < swap_back_up
+    assert len(app_up) == 2 and candidate_db_up < app_up[0] < swap_back_up < db_ups[5] < app_up[1]
     if candidate_image:
-        assert lines[app_up[0]].endswith(" up -d --no-build app")
+        assert lines[app_up[0]].endswith(" up -d --no-build --no-deps app")
     children = [line for line in lines if line.startswith("child|")]
-    assert len(children) == 6
+    assert len(children) == 8
     assert "same database identity (postgresql=16.15" in result.stdout
     assert "step 7a: candidate db image on the existing volume serves the same data" in result.stdout
     assert "step 8: db on the existing volume uses the original base image again" in result.stdout
@@ -1856,6 +2060,54 @@ def test_published_base_image_is_used_without_build_for_restore_and_rollback(tmp
     assert any("--no-build app" in line for line in base_up)
 
 
+def test_drill_fails_when_compose_resolves_another_image_than_the_published_one(tmp_path):
+    repo, base_ref, candidate_ref = _install_repo(tmp_path, modern_auth=True)
+    result, log, _, _ = _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref,
+               "--base-image", "registry.example.test/odograph@sha256:" + "a" * 64],
+        tmp_path, fail_up=False, modern_auth=True, extra_env={"FAKE_RESOLVED_IMAGE": "id of another image"},
+    )
+    assert result.returncode != 0
+    assert "[FAIL] step 5: the app image the restore would use is not the published base release image" in result.stderr
+    # Only the check of the archive ran, not the restore.
+    assert len([line for line in log.read_text().splitlines() if line.startswith("child|restore|")]) == 1
+
+
+def _app_files_program() -> str:
+    [program] = re.findall(r"^APP_FILES_DIGEST='(.*?)'$", UPGRADE_SCRIPT.read_text(), re.M | re.S)
+    return program
+
+
+def test_app_image_digest_covers_every_file_a_restore_runs(tmp_path):
+    root = UPGRADE_SCRIPT.parents[1]
+    copied = {path for line in (root / "Dockerfile").read_text().replace("\\\n", " ").splitlines()
+              if line.startswith("COPY ") for path in line.split()[1:-1]}
+    # The trial's seed script is in the image, but no restore runs it.
+    assert {"app/", "scripts/sql/account_bootstrap.sql", "scripts/dev_seed.py"} <= copied
+    files = sorted(path for path in copied - {"scripts/dev_seed.py"} if not path.endswith("/"))
+    for path in files:
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_bytes((root / path).read_bytes())
+    for path in ("app/db.py", "app/application_roles.py", "migrations/001_init.sql", "static/app.css"):
+        (tmp_path / path).parent.mkdir(exist_ok=True)
+        (tmp_path / path).write_text((root / "app/application_roles.py").read_text())
+        files.append(path)
+
+    def digest() -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-c", _app_files_program()], cwd=tmp_path,
+                              capture_output=True, text=True, timeout=20)
+
+    whole = digest()
+    assert whole.returncode == 0 and re.fullmatch(r"odograph-app-files [0-9a-f]{64}\n", whole.stdout), whole.stderr
+    for path in files:
+        content = (tmp_path / path).read_bytes()
+        (tmp_path / path).write_bytes(content + b"# changed\n")
+        assert digest().stdout != whole.stdout, path
+        (tmp_path / path).write_bytes(content)
+    (tmp_path / "scripts/sql/oidc_methods.sql").unlink()
+    assert digest().returncode != 0
+
+
 @pytest.mark.parametrize("frontend", ["docker", "podman"])
 @pytest.mark.parametrize("published", [False, True])
 def test_backup_restore_children_use_the_parent_compose_file_set(tmp_path, frontend, published):
@@ -1870,7 +2122,7 @@ def test_backup_restore_children_use_the_parent_compose_file_set(tmp_path, front
     config = {line.split("|")[1]: re.findall(r"-f (\S+)", line)
               for line in lines if line.startswith("compose|") and line.endswith(" config")}
     children = [line.split("|") for line in lines if line.startswith("child|")]
-    assert len(children) == 7
+    assert len(children) == 9
     assert {"/base/" in child[2] for child in children} == {False, True}
     for _, _, directory, files, command in children:
         assert files.split(":") == config[directory]
@@ -1896,22 +2148,27 @@ def test_drill_pins_the_project_name_for_compose_calls_and_children(tmp_path, fr
     first = next(i for i, line in enumerate(lines) if line.startswith("compose|"))
     assert lines[first + 1] == f"project|compose|{stamped}"
     assert re.fullmatch(r"mtdrill\d+", stamped)
-    assert compose_names and len(child_names) == 7
+    assert compose_names and len(child_names) == 9
     assert set(compose_names) == set(child_names) == {stamped}
     assert "unrelated" not in log.read_text()
 
 
 def test_drill_requires_each_restore_to_end_every_earlier_session(tmp_path):
     repo, base_ref, candidate_ref = _install_repo(tmp_path, modern_auth=True, owned_schema=True)
-    result, _, _, _ = _run(
+    result, log, _, _ = _run(
         repo, ["--base", base_ref, "--candidate", candidate_ref], tmp_path,
         fail_up=False, modern_auth=True, owned_schema=True,
     )
 
     assert result.returncode == 0, result.stderr
-    assert (tmp_path / "version-reads").read_text() == "3\n"
+    assert (tmp_path / "version-reads").read_text() == "4\n"
     assert "step 6: the restore advanced every account version" in result.stdout
+    assert "step 7: the session signed in before the upgrade still works" in result.stdout
     assert "step 8: the second restore gave every account another version" in result.stdout
+    assert "step 9: every earlier sign-in is refused" in result.stdout
+    # Only the last restore loads the base release's own archive, in the candidate.
+    [restored] = [line for line in log.read_text().splitlines() if line.startswith("restored|")]
+    assert "/cand/" in restored and restored.endswith("|made by the base release")
 
 
 @pytest.mark.parametrize(
@@ -1921,7 +2178,10 @@ def test_drill_requires_each_restore_to_end_every_earlier_session(tmp_path):
         ("small-step", "step 5: the restore did not advance every account version"),
         ("lost-account", "step 5: the restore did not advance every account version"),
         ("session-survives", "step 6: a session from before the backup was not refused"),
+        ("session-sent-elsewhere", "step 6: a session from before the backup was not refused"),
+        ("session-ends-with-upgrade", "step 7: the session signed in before the upgrade does not work after it"),
         ("same-versions", "step 8: two restores of one archive gave an account the same version"),
+        ("same-candidate-versions", "step 9: two restores of one archive gave an account the same version"),
     ],
 )
 def test_drill_fails_when_a_restore_leaves_an_earlier_session_usable(tmp_path, fault, message):
@@ -1952,8 +2212,18 @@ def test_drill_requires_each_restore_to_end_every_earlier_api_credential(tmp_pat
     assert "step 6: the restore ended the API credentials from before the backup" in result.stdout
     assert "step 8: the second restore ended all earlier API credentials" in result.stdout
     requests = [line for line in log.read_text().splitlines() if "/api/v1/" in line]
-    me, token = "http|http://127.0.0.1:8077/api/v1/me", "http|http://127.0.0.1:8077/api/v1/auth/token"
-    assert requests == [me, token, me, token, me, me, token, me, token]
+    me, token, offer = [f"http|http://127.0.0.1:8077/api/v1/{path}" for path in ("me", "auth/token", "capabilities")]
+    refused = [me, token]
+    working = [token, me, me]  # refreshed, accepted, and its grant read
+    assert requests == [
+        offer, *working,  # before the backup
+        *refused, *working,  # between the restores
+        offer, token, me, *working,  # refreshed after the upgrade, and a new one
+        *refused * 3, *working,  # after the rollback
+        *refused * 4,  # after the restore into the candidate
+    ]
+    # A spent refresh token would be refused whatever the restore did.
+    assert "reused-token" not in log.read_text()
     assert "issued-at-" not in result.stdout + result.stderr + log.read_text()
 
 
@@ -1974,12 +2244,110 @@ def test_drill_skips_api_credentials_for_a_base_without_them(tmp_path):
         ("api-access-survives", "step 6: an API access token from before the backup was not refused"),
         ("api-refresh-survives", "step 6: an API refresh token from before the backup was not refused"),
         ("api-refresh-error", "step 6: an API refresh token from before the backup was not refused"),
+        ("api-access-other-code", "step 6: an API access token from before the backup was not refused"),
+        ("api-refresh-other-code", "step 6: an API refresh token from before the backup was not refused"),
+        ("no-grant", "step 3: could not read the grant of the API credentials issued before the backup"),
+        ("mobile-off-candidate", "step 7: the candidate does not offer mobile sign-in"),
+        ("api-refresh-ends-with-upgrade", "step 7: the API credentials issued before the upgrade could not be refreshed"),
+        ("new-grant", "step 7: the refreshed API credentials do not read the account under their grant"),
         ("api-access-survives-3", "step 8: the api-before-backup access token was not refused"),
         ("api-refresh-survives-3", "step 8: the api-before-backup refresh token was not refused"),
+        ("api-refresh-survives-4", "step 9: the api-before-backup refresh token was not refused"),
     ],
 )
 def test_drill_fails_when_a_restore_leaves_an_api_credential_usable(tmp_path, fault, message):
     result, _, _, _ = _run_with_api_credentials(tmp_path, fault=fault)
+
+    assert result.returncode != 0
+    assert f"[FAIL] {message}" in result.stderr
+
+
+def _run_database_image_migration(tmp_path, **options):
+    repo, base_ref, candidate_ref = _install_repo(
+        tmp_path, candidate_db_image="db:native", modern_auth=True, owned_schema=True, schema=48)
+    return _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref, "--database-image-migration"], tmp_path,
+        fail_up=False, modern_auth=True, owned_schema=True,
+        extra_env={"FAKE_SCHEMA_VERSION": "48", **options.pop("extra_env", {})}, **options)
+
+
+def test_database_image_migration_ends_every_earlier_sign_in(tmp_path):
+    result, _, _, _ = _run_database_image_migration(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "step 7: the restore into the new database image ended every earlier sign-in" in result.stdout
+    assert "still works" not in result.stdout
+
+
+def test_database_image_migration_fails_when_a_sign_in_survives_it(tmp_path):
+    result, _, _, _ = _run_database_image_migration(tmp_path, auth_fault="api-refresh-survives-3")
+
+    assert result.returncode != 0
+    assert ("[FAIL] step 7: the api-before-backup refresh token was not refused after the database image migration"
+            in result.stderr)
+
+
+# Both checkouts build one tag, so a build that did not happen leaves the other
+# side's image there for the restore to run.
+@pytest.mark.parametrize(("failed", "message"), [
+    ("candidate", "step 7: the app image the restore would use is not the candidate's"),
+    ("rollback", "step 8: the app image the restore would use is not the base release's"),
+])
+def test_drill_fails_when_a_restore_would_run_the_other_app_image(tmp_path, failed, message):
+    result, log, _, _ = _run_database_image_migration(tmp_path, extra_env={"FAKE_FAILED_BUILD": failed})
+
+    assert result.returncode != 0
+    assert f"[FAIL] {message}" in result.stderr
+    restores = [line for line in log.read_text().splitlines() if line.startswith("child|restore|")]
+    # What ran: the checks of archives and the restores before this one.
+    assert len(restores) == {"candidate": 3, "rollback": 4}[failed]
+
+
+_BASE_WITH_GAP = " ".join(map(str, [*range(1, 53), 54]))
+
+
+def _run_with_numbering_gap(tmp_path, *, published: bool = False, **ledgers: str):
+    repo, base_ref, candidate_ref = _install_repo(
+        tmp_path, modern_auth=True, owned_schema=True, schema=52,
+        base_migrations=(54,), candidate_migrations=(100,))
+    args = ["--base", base_ref, "--candidate", candidate_ref]
+    if published:
+        args += ["--candidate-image", "registry.example.test/odograph:v9.9.9"]
+    result, _, _, _ = _run(
+        repo, args, tmp_path, fail_up=False, modern_auth=True, owned_schema=True,
+        extra_env={
+            "FAKE_BASE_LEDGER": _BASE_WITH_GAP,
+            "FAKE_CANDIDATE_LEDGER": f"{_BASE_WITH_GAP} 100",
+            "FAKE_IMAGE_MIGRATIONS": f"odograph-known-migrations {_BASE_WITH_GAP} 100 end",
+            **ledgers,
+        },
+    )
+    return result
+
+
+@pytest.mark.parametrize("published", [False, True], ids=["source", "published-image"])
+def test_drill_accepts_migration_numbers_with_a_gap(tmp_path, published):
+    result = _run_with_numbering_gap(tmp_path, published=published)
+
+    assert result.returncode == 0, result.stderr
+    assert "step 7a: candidate healthy, schema_version=100, every known migration applied" in result.stdout
+    assert "all drill steps passed" in result.stdout
+
+
+# Each wrong ledger keeps the expected length and newest number.
+@pytest.mark.parametrize(("ledgers", "published", "message"), [
+    ({"FAKE_CANDIDATE_LEDGER": f"{_BASE_WITH_GAP} 100".replace(" 52 ", " 53 ")}, False,
+     "step 7: the applied migrations"),
+    ({"FAKE_BASE_LEDGER": _BASE_WITH_GAP.replace(" 52 ", " 53 ")}, False,
+     "step 8: the applied migrations"),
+    ({"FAKE_CANDIDATE_LEDGER": ""}, False, "step 7: could not read the applied migrations"),
+    ({"FAKE_IMAGE_MIGRATIONS": f"odograph-known-migrations {_BASE_WITH_GAP} 100"}, True,
+     "step 7: could not read the migrations the candidate knows"),
+    ({"FAKE_IMAGE_MIGRATIONS": "odograph-known-migrations end"}, True,
+     "step 7: could not read the migrations the candidate knows"),
+], ids=["candidate-ledger", "base-ledger", "unreadable-ledger", "cut-off-image-set", "empty-image-set"])
+def test_drill_fails_on_a_ledger_that_is_not_the_expected_set(tmp_path, ledgers, published, message):
+    result = _run_with_numbering_gap(tmp_path, published=published, **ledgers)
 
     assert result.returncode != 0
     assert f"[FAIL] {message}" in result.stderr
@@ -2079,7 +2447,6 @@ def _drill_workflow_refs(tmp_path: Path, base_db: str, candidate_db: str):
 
 def _run_drill_workflow_step(
     repo: Path, base: str, revision: str, tmp_path: Path, candidate_image="", identities=None,
-    mode="standard",
 ):
     script = _write_executable(tmp_path / "drill-step.sh", "#!/usr/bin/env bash\n" + _drill_workflow_run_script())
     args_file = tmp_path / "drill-args"
@@ -2089,7 +2456,7 @@ def _run_drill_workflow_step(
     }
     result = subprocess.run(
         ["bash", str(script)], cwd=repo, capture_output=True, text=True, timeout=30,
-        env={**os.environ, **identity_env, "BASE": base, "MODE": mode, "REVISION": revision,
+        env={**os.environ, **identity_env, "BASE": base, "REVISION": revision,
              "CANDIDATE_IMAGE": candidate_image, "ARGS_FILE": str(args_file),
              "PROBE_LOG": str(tmp_path / "probe-log"),
              # The workflow's setup-python provides `python` with PyYAML; here
@@ -2156,25 +2523,6 @@ def test_drill_workflow_fails_closed_when_a_ref_has_no_db_image(tmp_path, side, 
     assert not args_file.exists()
 
 
-@pytest.mark.parametrize("candidate_image", ["", "registry.example.test/odograph@sha256:" + "a" * 64])
-def test_drill_workflow_image_only_entry_skips_db_mode_selection(tmp_path, candidate_image):
-    # A candidate without a readable db image proves no db probe runs.
-    repo, base, revision = _drill_workflow_refs(tmp_path, "db:one", "!no-image")
-    result, args_file = _run_drill_workflow_step(
-        repo, base, revision, tmp_path, candidate_image, mode="image-only"
-    )
-    assert result.returncode == 0, result.stderr
-    args, compose_cmd = args_file.read_text().splitlines()
-    assert compose_cmd == "compose_cmd=docker compose"
-    expected = f"--base {base} --candidate {revision}"
-    if candidate_image:
-        expected += f" --candidate-image {candidate_image}"
-    assert args == expected + " --image-only"
-    assert not (tmp_path / "probe-log").exists()
-    evidence = tmp_path / "workflow-repo" / "evidence"
-    assert [path.name for path in evidence.iterdir()] == [f"upgrade-drill-{base}-image-only.txt"]
-
-
 @pytest.mark.parametrize("issuance_fails", [False, True])
 def test_schema26_base_uses_the_seed_account_and_issued_device_logins(tmp_path, issuance_fails):
     repo, base_ref, candidate_ref = _install_repo(tmp_path, modern_auth=True, owned_schema=True)
@@ -2192,7 +2540,8 @@ def test_schema26_base_uses_the_seed_account_and_issued_device_logins(tmp_path, 
         assert "tracking-issued-login" not in lines
     else:
         assert "tracking-issued-login" in lines
-        assert lines.count("ingest-issued-login") == 2
+        # After each of the three restores and after the upgrade.
+        assert lines.count("ingest-issued-login") == 4
         assert any("c.kind = 'device'" in line and "odograph_restore" in line for line in lines)
         assert "all drill steps passed" in result.stdout
     for secret in ("synthetic-track-secret", "synthetic-restore-secret"):
@@ -2321,10 +2670,10 @@ def _compare_rate_rows(
         (
             "step_pass", "step_fail", "assert_manifests_equal", "strip_schema_version_section",
             "assert_data_manifests_equal", "strip_reprocess_fields",
-            "assert_reprocessed_data_manifests_equal", "expect_2026_rate_correction",
+            "assert_reprocessed_data_manifests_equal", "apply_intended_differences",
         ),
         'SCRATCH="$1"\nBASE_SCHEMA_VERSION="$2"\n'
-        'expect_2026_rate_correction "$SCRATCH/base.txt" "$SCRATCH/candidate.txt" "$3"'
+        'apply_intended_differences "$SCRATCH/base.txt" "$SCRATCH/candidate.txt" "$3"'
         ' "$SCRATCH/expected.txt" "$SCRATCH/upgraded.txt"\n'
         '"$4" "$SCRATCH/expected.txt" "$SCRATCH/upgraded.txt" rates',
     )
@@ -2386,7 +2735,7 @@ def test_step_7a_applies_the_rate_correction_in_both_branches(
     tmp_path, candidate_detector, candidate_row, success,
 ):
     step = _extract_function(UPGRADE_SCRIPT.read_text(), "step7_upgrade")
-    step_7a, later_steps, _ = step.partition("    verify_defaulted_additions ")
+    step_7a, later_steps, _ = step.partition("    verify_ownership_upgrade ")
     assert later_steps
     header = "== schema_version ==\n{}\n== exact_mileage_rates ==\n{}\n"
     (tmp_path / "manifest-after-ingest.txt").write_text(header.format(51, _rate_row()))
@@ -2396,13 +2745,17 @@ def test_step_7a_applies_the_rate_correction_in_both_branches(
         (
             "step_pass", "step_fail", "assert_manifests_equal", "strip_schema_version_section",
             "assert_data_manifests_equal", "strip_reprocess_fields",
-            "assert_reprocessed_data_manifests_equal", "expect_2026_rate_correction",
+            "assert_reprocessed_data_manifests_equal", "apply_intended_differences",
+            "compare_with_upgraded", "step7_replay",
         ),
         'SCRATCH="$1"; BASE_SCHEMA_VERSION=51; BASE_DETECTOR_VERSION=2; CANDIDATE_DETECTOR_VERSION="$2"\n'
         'DATABASE_IMAGE_MODE=""; IMAGE_ONLY=0; CANDIDATE_IMAGE=""; CAND_DIR=candidate\n'
         "compose_base() { :; }; compose_cand() { :; }; wait_for_healthz() { :; }\n"
-        "schema_version() { echo 52; }; migration_count() { echo 52; }\n"
-        "verify_detector_reprocess() { :; }\n"
+        "schema_version() { echo 52; }; candidate_versions() { echo 52; }; assert_ledger_is() { :; }\n"
+        "verify_detector_reprocess() { :; }; verify_defaulted_additions() { :; }; wait_for_pg_ready() { :; }\n"
+        "detector_lock_key_of() { echo 1; }; hold_detector_lock() { :; }; detector_lock_is_held() { :; }\n"
+        "release_detector_lock() { :; }; replay_detector() { :; }; assert_seeded_edits() { :; }\n"
+        "start_candidate_app() { :; }; step7_sign_ins() { :; }; assert_replay_covered() { :; }\n"
         'capture_manifest() { cp "$SCRATCH/candidate-rows.txt" "$2"; }\n'
         f"{step_7a}}}\nstep7_upgrade",
     )
@@ -2411,7 +2764,9 @@ def test_step_7a_applies_the_rate_correction_in_both_branches(
         capture_output=True, text=True, timeout=20,
     )
     assert (result.returncode == 0) is success, result.stdout + result.stderr
-    assert ("[PASS] step 7a" in result.stdout) is success
+    # The strict comparison, the one after the replay, and the reprocess's own.
+    passes = {2: 2, 3: 3}[candidate_detector] if success else 0
+    assert result.stdout.count("[PASS] step 7a") == passes
 
 
 _DETECTED_TRIP_V2 = (
@@ -2452,7 +2807,7 @@ def _reprocessed_rows(**changes: tuple[str, str]) -> dict[str, str]:
 
 def _run_detector_change(
     tmp_path: Path, rows: dict[str, str], *, candidate_version: int = 3,
-    owned_schema: bool = False, extra_env: dict[str, str] | None = None,
+    owned_schema: bool = False, rows_from: str = "start", extra_env: dict[str, str] | None = None,
 ):
     repo, base_ref, candidate_ref = _install_repo(
         tmp_path, modern_auth=owned_schema, owned_schema=owned_schema,
@@ -2465,7 +2820,7 @@ def _run_detector_change(
     return _run(
         repo, ["--base", base_ref, "--candidate", candidate_ref], tmp_path,
         fail_up=False, modern_auth=owned_schema, owned_schema=owned_schema,
-        extra_env={"FAKE_EXACT_ROWS_DIR": str(rows_dir), **(extra_env or {})},
+        extra_env={"FAKE_EXACT_ROWS_DIR": str(rows_dir), "FAKE_ROWS_FROM": rows_from, **(extra_env or {})},
     )
 
 
@@ -2484,7 +2839,7 @@ def test_detector_version_change_waits_for_the_reprocess_and_ignores_its_fields(
     tmp_path, owned_schema
 ):
     result, log, _, _ = _run_detector_change(
-        tmp_path, _reprocessed_rows(), owned_schema=owned_schema
+        tmp_path, _reprocessed_rows(), owned_schema=owned_schema, rows_from="replay"
     )
     assert result.returncode == 0, result.stderr
     assert _REPROCESS_PASS in result.stdout
@@ -2503,9 +2858,9 @@ def test_detector_version_change_waits_for_the_reprocess_and_ignores_its_fields(
         assert "WHERE s.id = 1" in lines[waits[0]]
     stale = next(i for i, line in enumerate(lines)
                  if "source = 'detected' AND detector_version <> 3" in line)
-    candidate_rows = next(i for i, line in enumerate(lines)
-                          if "/cand/" in line and "FROM trips t ORDER BY id" in line)
-    assert waits[0] < stale < candidate_rows
+    strict, replayed, reprocessed, restored = [i for i, line in enumerate(lines)
+                                     if "/cand/" in line and "FROM trips t ORDER BY id" in line]
+    assert strict < replayed < waits[0] < stale < reprocessed < restored
     assert result.stdout.index(_REPROCESS_PASS) < result.stdout.index(_REPROCESSED_DATA_DESC)
 
 
@@ -2531,11 +2886,11 @@ def test_detector_version_change_waits_for_the_reprocess_and_ignores_its_fields(
     ],
 )
 def test_detector_version_change_still_fails_on_real_data_changes(tmp_path, changes, shown):
-    result, _, _, _ = _run_detector_change(tmp_path, _reprocessed_rows(**changes))
+    result, _, _, _ = _run_detector_change(tmp_path, _reprocessed_rows(**changes), rows_from="reprocess")
     assert result.returncode != 0
     assert _REPROCESS_PASS in result.stdout
     assert (
-        "[FAIL] step 7a: candidate healthy, schema_version=1 matches migration count, "
+        "[FAIL] step 7a: candidate healthy, schema_version=1, every known migration applied, "
         + _REPROCESSED_DATA_DESC
     ) in result.stderr
     assert shown in result.stderr
@@ -2562,7 +2917,7 @@ def test_unchanged_detector_version_compares_reprocess_fields_exactly(
     result, log, _, _ = _run_detector_change(tmp_path, rows, candidate_version=2)
     assert result.returncode != 0
     assert (
-        "[FAIL] step 7a: candidate healthy, schema_version=1 matches migration count, data unchanged\n"
+        "[FAIL] step 7a: candidate healthy, schema_version=1, every known migration applied, data unchanged\n"
     ) in result.stderr
     assert "reprocess" not in result.stdout + result.stderr
     assert "AS detector_reprocessed" not in log.read_text()
@@ -2575,7 +2930,7 @@ def test_unchanged_detector_version_passes_identical_rows_without_a_reprocess_wa
     result, log, _, _ = _run_detector_change(tmp_path, rows, candidate_version=2)
     assert result.returncode == 0, result.stderr
     assert (
-        "[PASS] step 7a: candidate healthy, schema_version=1 matches migration count, data unchanged\n"
+        "[PASS] step 7a: candidate healthy, schema_version=1, every known migration applied, data unchanged\n"
     ) in result.stdout
     assert "DETECTOR_VERSION" not in result.stdout
     assert "AS detector_reprocessed" not in log.read_text()
@@ -2583,26 +2938,247 @@ def test_unchanged_detector_version_passes_identical_rows_without_a_reprocess_wa
 
 def test_detector_reprocess_timeout_fails_step_7a_before_the_manifest(tmp_path):
     result, log, _, _ = _run_detector_change(
-        tmp_path, _reprocessed_rows(), extra_env={"FAKE_REPROCESS_PENDING": "1"}
+        tmp_path, _reprocessed_rows(), rows_from="reprocess", extra_env={"FAKE_REPROCESS_PENDING": "1"}
     )
     assert result.returncode != 0
     assert (
         "[FAIL] step 7a: DETECTOR_VERSION 2 -> 3 reprocess did not finish on every"
         " eligible device within 240 s"
     ) in result.stderr
-    assert not any("/cand/" in line and "FROM trips t ORDER BY id" in line
-                   for line in log.read_text().splitlines())
+    lines = log.read_text().splitlines()
+    wait = next(i for i, line in enumerate(lines) if "AS detector_reprocessed" in line)
+    assert not any("/cand/" in line and "FROM trips t ORDER BY id" in line for line in lines[wait:])
 
 
 def test_stale_detected_trips_fail_step_7a_after_the_reprocess(tmp_path):
     result, _, _, _ = _run_detector_change(
-        tmp_path, _reprocessed_rows(), extra_env={"FAKE_STALE_DETECTED_TRIPS": "2"}
+        tmp_path, _reprocessed_rows(), rows_from="reprocess", extra_env={"FAKE_STALE_DETECTED_TRIPS": "2"}
     )
     assert result.returncode != 0
     assert (
         "[FAIL] step 7a: 2 detected trip(s) do not carry DETECTOR_VERSION 3 after the reprocess"
     ) in result.stderr
     assert _REPROCESS_PASS not in result.stdout
+
+
+def test_drill_replays_the_detector_between_two_comparisons_with_background_passes_held_out(tmp_path):
+    repo, base_ref, candidate_ref = _install_repo(tmp_path)
+    result, log, _, _ = _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref], tmp_path, fail_up=False)
+    assert result.returncode == 0, result.stderr
+    lines = [line for line in log.read_text().splitlines() if line.startswith("compose|") and "/cand/" in line]
+
+    def first(text, after=0):
+        return next(i for i in range(after, len(lines)) if text in lines[i])
+
+    order = [first(" up -d db"), first("pg_advisory_lock("), first("AS detector_lock_holder")]
+    order.append(first(" app", first(" up -d", order[-1])))
+    for text in ("FROM trips t ORDER BY id", "AS detector_lock_holder", " stop app", "AS detector_lock_released",
+                 " run --rm --no-deps -T app python - QA-IPHONE test", "FROM trips t ORDER BY id", " start app",
+                 "reset-password"):
+        order.append(first(text, order[-1] + 1))
+    assert order == sorted(order)
+
+    edits = [line for line in log.read_text().splitlines() if line.startswith(("http|http://127.0.0.1:8077/trips/", "edit|"))]
+    routes = [line.rsplit("8077", 1)[1] for line in edits if line.startswith("http|")]
+    assert routes == ["/trips/1/split", "/trips/merge_selected", "/trips/2/notes", "/trips/12/exclusion",
+                      "/trips/13/exclusion", "/trips/6/expenses"]
+    assert "distance_snapped_m = 1050.0" in log.read_text()
+
+
+@pytest.mark.parametrize("fault,message", [
+    ({"FAKE_LOCK_FAULT": "refused"}, "step 7: could not hold the detector lock before the candidate starts"),
+    ({"FAKE_LOCK_FAULT": "lost"}, "step 7: the detector lock was lost before the first comparison"),
+    ({"FAKE_REPLAY_EXIT": "1"}, "step 7: the full reprocess did not cover every seeded device"),
+    ({"FAKE_LOST_EDIT": "notes"}, "step 7a: a full reprocess of every device changed nothing but its own fields"),
+    ({"FAKE_LOST_EDIT": "suppress"}, "step 7a: a full reprocess of every device changed nothing but its own fields"),
+    ({"FAKE_RECORD_EXIT": "2"}, "could not capture the trip record for manifest-before.txt"),
+    ({"FAKE_AUTH_FAULT": "edit-refused"}, "step 2: could not add the merge, split, notes"),
+], ids=["lock-refused", "lock-lost", "replay-failed", "lost-notes", "lost-merge", "no-record", "edit-refused"])
+def test_drill_fails_when_an_edit_is_lost_or_cannot_be_checked(tmp_path, fault, message):
+    repo, base_ref, candidate_ref = _install_repo(tmp_path)
+    result, _, _, _ = _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref], tmp_path, fail_up=False, extra_env=fault)
+    assert result.returncode != 0
+    assert f"[FAIL] {message}" in result.stderr
+    # Whatever failed, the session that holds the lock is gone.
+    assert not (tmp_path / "lock-holder").exists()
+
+
+@pytest.mark.parametrize("replayed,shown", [
+    (_ALL_REPLAYED.rsplit("\n", 1)[0], "account 1, device 3: 1 points before the upgrade, replayed none"),
+    (_ALL_REPLAYED.replace("2 37", "2 36"), "account 1, device 2: 37 points before the upgrade, replayed 36"),
+], ids=["missing-device", "missing-point"])
+def test_drill_fails_when_the_replay_leaves_out_a_device_or_point(tmp_path, replayed, shown):
+    repo, base_ref, candidate_ref = _install_repo(tmp_path, modern_auth=True, owned_schema=True)
+    result, _, _, _ = _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref], tmp_path, fail_up=False,
+        modern_auth=True, owned_schema=True, extra_env={"FAKE_REPLAYED": replayed})
+    assert result.returncode != 0
+    assert shown in result.stderr
+    assert "[FAIL] step 7: the full reprocess did not cover every device and point" in result.stderr
+
+
+@pytest.mark.parametrize("fault,message", [
+    ("stalled-probe", "step 7: could not hold the detector lock before the candidate starts"),
+    ("stalled-release", "step 7: the drill's detector lock session did not end"),
+])
+def test_a_stalled_lock_call_is_cut_off_and_cleanup_still_finishes(tmp_path, fault, message):
+    repo, base_ref, candidate_ref = _install_repo(tmp_path)
+    script = repo / "scripts" / "upgrade_check.sh"
+    source = script.read_text()
+    for name, usual, short in (("WAIT", 90, 3), ("RELEASE", 20, 3), ("PROBE", 15, 2)):
+        assert f"\nDETECTOR_LOCK_{name}_S={usual}\n" in source
+        source = source.replace(f"DETECTOR_LOCK_{name}_S={usual}", f"DETECTOR_LOCK_{name}_S={short}")
+    script.write_text(source)
+    # The stalled call would last a minute, longer than _run waits.
+    result, log, _, scratch = _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref], tmp_path, fail_up=False,
+        extra_env={"FAKE_LOCK_FAULT": fault})
+    assert result.returncode != 0
+    assert f"[FAIL] {message}" in result.stderr
+    assert log.read_text().splitlines()[-1].startswith("runtime|podman|image ls")
+    assert list(scratch.glob("upgrade_check.*")) == []
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((tmp_path / "lock-holder").read_text()), 0)
+
+
+def _run_groups(tmp_path: Path, body: str) -> subprocess.CompletedProcess:
+    script = _bash_with_functions(
+        tmp_path, "groups.sh", ("supervise", "start_group", "group_command_runs", "end_group", "bounded"),
+        f'SCRATCH="$1"\n{body}')
+    return subprocess.run([str(script), str(tmp_path)], capture_output=True, text=True, timeout=20)
+
+
+def _assert_gone(pid: int) -> None:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    pytest.fail(f"process {pid} is still there")
+
+
+@pytest.mark.parametrize("child", ["sleep 30", "trap '' TERM; sleep 30"], ids=["plain", "ignores-term"])
+def test_a_bound_holds_when_the_command_leaves_a_child_on_its_output(tmp_path, child):
+    started = time.monotonic()
+    result = _run_groups(tmp_path, f'''
+leaves_a_child() {{ ({child}) & echo "$!" > "$SCRATCH/child"; echo answer; return "$1"; }}
+for status in 0 7; do
+    code=0
+    answer="$(bounded 5 leaves_a_child "$status")" || code=$?
+    echo "$answer $code"
+done''')
+    # Well before the bound: the command's own end is what counts.
+    assert time.monotonic() - started < 5
+    assert (result.returncode, result.stdout, result.stderr) == (0, "answer 0\nanswer 7\n", "")
+    _assert_gone(int((tmp_path / "child").read_text()))
+
+
+def test_a_bound_ends_the_whole_group_of_a_command_that_runs_on(tmp_path):
+    started = time.monotonic()
+    result = _run_groups(tmp_path, '''
+runs_on() { (trap '' TERM; sleep 30) & echo "$!" > "$SCRATCH/child"; echo partial; sleep 30; }
+if answer="$(bounded 1 runs_on)"; then exit 9; fi
+echo ended''')
+    assert time.monotonic() - started < 8
+    assert (result.returncode, result.stdout, result.stderr) == (0, "ended\n", "")
+    _assert_gone(int((tmp_path / "child").read_text()))
+
+
+def test_a_group_id_stays_the_drills_after_its_command_ended(tmp_path):
+    result = _run_groups(tmp_path, '''
+start_group "$SCRATCH/status" true
+while group_command_runs "$GROUP_PID" "$SCRATCH/status"; do sleep 0.05; done
+kill -0 -- "-$GROUP_PID" && echo reserved
+end_group "$GROUP_PID" "$SCRATCH/status"
+for _ in {1..100}; do kill -0 -- "-$GROUP_PID" 2>/dev/null || break; sleep 0.05; done
+kill -0 -- "-$GROUP_PID" 2>/dev/null || echo released
+# Without its leader, a saved id may name a group the drill never started.
+kill() { [ "$1" = -0 ] || echo "signalled $*"; [ "$1" != -0 ]; }
+end_group "$GROUP_PID" "$SCRATCH/status"''')
+    assert (result.returncode, result.stdout, result.stderr) == (0, "reserved\nreleased\n", "")
+
+
+@pytest.mark.parametrize("before", ["", 'kill -TERM -- "-$GROUP_PID"; sleep 0.2'], ids=["running", "being-ended"])
+def test_a_running_command_ends_when_the_drill_is_killed(tmp_path, before):
+    result = _run_groups(tmp_path, f'''
+runs_on() {{ trap '' TERM; echo "$BASHPID" > "$SCRATCH/child"; sleep 30; }}
+start_group "$SCRATCH/status" runs_on
+until [ -s "$SCRATCH/child" ]; do sleep 0.05; done
+{before}
+kill -KILL "$$"''')
+    assert result.returncode == -signal.SIGKILL
+    _assert_gone(int((tmp_path / "child").read_text()))
+
+
+def test_a_bound_that_cannot_open_its_output_ends_no_other_group(tmp_path):
+    result = _run_groups(tmp_path, '''
+start_group "$SCRATCH/status" sleep 30
+other="$GROUP_PID"
+mktemp() { mkdir "$SCRATCH/bounded.out"; : > "$SCRATCH/bounded"; echo "$SCRATCH/bounded"; }
+bounded 1 true 2>/dev/null || echo failed
+kill -0 "$other" && echo kept
+end_group "$other" "$SCRATCH/status"''')
+    assert (result.returncode, result.stdout, result.stderr) == (0, "failed\nkept\n", "")
+
+
+def test_manifest_comparison_ends_lines_at_newlines_only(tmp_path):
+    # PostgreSQL leaves these two separators unescaped in JSON, and Python's
+    # splitlines() would break a row at them.
+    script = _bash_with_functions(
+        tmp_path, "separators.sh",
+        ("step_pass", "step_fail", "assert_manifests_equal", "strip_schema_version_section",
+         "assert_data_manifests_equal", "strip_reprocess_fields", "assert_reprocessed_data_manifests_equal",
+         "apply_intended_differences", "compare_with_upgraded"),
+        'SCRATCH="$1"; BASE_SCHEMA_VERSION=51\ncompare_with_upgraded candidate "$2" 52 "step 7a: same"')
+
+    def manifest(notes: str) -> str:
+        row = json.dumps({"id": 1, "notes": notes, "source": "manual"}, ensure_ascii=False)
+        return f"== schema_version ==\n52\n== exact_trips ==\n{row}\n== exact_mileage_rates ==\n{_rate_row()}\n"
+
+    for comparison in ("assert_data_manifests_equal", "assert_reprocessed_data_manifests_equal"):
+        for before, after, same in (
+            ("a\u2028b\u2029c", "a\u2028b\u2029c", True), ("a\u2028b", "a\u2029b", False),
+        ):
+            (tmp_path / "manifest-after-ingest.txt").write_text(manifest(before), encoding="utf-8")
+            (tmp_path / "candidate.txt").write_text(
+                manifest(after).replace(_rate_row(), _CORRECTED), encoding="utf-8")
+            result = subprocess.run(
+                [str(script), str(tmp_path), comparison], capture_output=True, text=True, timeout=20)
+            assert (result.returncode == 0) is same, result.stdout + result.stderr
+            assert "Traceback" not in result.stderr
+            # Rewriting the rate rows leaves every other line as it was.
+            assert manifest(after).split("\n")[3] in (tmp_path / "candidate-found.txt").read_text(
+                encoding="utf-8").split("\n")
+
+
+def test_a_difference_is_allowed_only_while_it_is_listed(tmp_path):
+    header = "== exact_reference_mileage_rates ==\n{}\n"
+    base_row = '{"year": 2026, "rate_per_mi": 0.7250, "h2_start_month": null, "rate_h2_per_mi": null}'
+    (tmp_path / "manifest-after-ingest.txt").write_text(header.format(base_row))
+    (tmp_path / "after.txt").write_text(header.format(
+        '{"year": 2026, "rate_per_mi": 0.7250, "h2_start_month": 7, "rate_h2_per_mi": 0.7600}'))
+    script = _bash_with_functions(
+        tmp_path, "listed.sh",
+        ("step_pass", "step_fail", "assert_manifests_equal", "strip_schema_version_section",
+         "assert_data_manifests_equal", "apply_intended_differences", "compare_with_upgraded"),
+        'SCRATCH="$1"; BASE_SCHEMA_VERSION=51\n'
+        'compare_with_upgraded after assert_data_manifests_equal 52 rates')
+    listed = script.read_text()
+    entry = '    "mileage rates|reference_mileage_rates.rate_h2_per_mi|july-2026-rate|52|0.7600"\n'
+    assert entry in listed
+    outcomes = {}
+    for name, text in (("listed", listed), ("unlisted", listed.replace(entry, "")),
+                       ("unknown-rule", listed.replace(entry, entry.replace("july-2026-rate", "anything")))):
+        script.write_text(text)
+        outcomes[name] = subprocess.run([str(script), str(tmp_path)], capture_output=True, text=True, timeout=20)
+    assert outcomes["listed"].returncode == 0, outcomes["listed"].stderr
+    assert outcomes["unlisted"].returncode != 0
+    assert "manifest mismatch (rates)" in outcomes["unlisted"].stderr
+    assert "unknown rule in the intended differences" in outcomes["unknown-rule"].stderr
 
 
 @pytest.mark.parametrize("side", ["base", "candidate"])

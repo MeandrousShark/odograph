@@ -296,8 +296,10 @@ opening a CSV there.
 
 **Import** loads a bundle into an account that is still empty: no trips,
 points, places, expenses or odometer readings, and only the default vehicle,
-rules and rates. Import before connecting a phone. Older supported bundle
-versions are accepted. **Dry run** checks the file, including the storage
+rules and rates. Import before connecting a phone. Exports from Odograph 1.9.1
+or later are accepted. To use an older one, import it into an empty account on
+the newest 1.x release, export it again there, and import the new file here.
+An export from a newer release than yours needs an update first. **Dry run** checks the file, including the storage
 allowance, without writing. A failed import changes nothing. A busy account
 answers that the import is busy; submit it again yourself, as it is never
 retried.

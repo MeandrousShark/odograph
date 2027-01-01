@@ -121,8 +121,8 @@ def test_the_recorded_run_is_checked_against_its_own_base_list():
     )
 
 
-@pytest.mark.parametrize("label", [*BASES, "v1.0.0 (image only)"])
-def test_every_base_and_the_image_only_drill_are_required_by_name(label):
+@pytest.mark.parametrize("label", BASES)
+def test_every_base_is_required_by_name(label):
     run, jobs = recorded("full_push")
     name = f"source-upgrade-drill / Drill from {label}"
     without = [job for job in jobs if job["name"] != name]
@@ -145,18 +145,14 @@ def test_a_malformed_base_list_is_refused(text):
         gate.parse_drill_bases(text)
 
 
-def test_the_shipped_base_list_and_image_only_job_match_the_drill_workflow():
+def test_the_shipped_base_list_matches_the_drill_workflow():
     text = (ROOT / gate.DRILL_BASES_FILE).read_text()
     workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "upgrade-drill.yml").read_text())
     drill = workflow["jobs"]["drill"]
-    [extra] = drill["strategy"]["matrix"]["include"]
 
     assert gate.parse_drill_bases(text) == json.loads(text)
-    assert drill["name"].startswith("Drill from ${{ matrix.base }}")
-    assert extra == {"base": "v1.0.0", "mode": "image-only"}
-    assert gate.DRILL_IMAGE_ONLY_JOB == (
-        f"{gate.DRILL_PREFIX}Drill from {extra['base']} (image only)"
-    )
+    assert drill["name"] == "Drill from ${{ matrix.base }}"
+    assert set(drill["strategy"]["matrix"]) == {"base"}
 
 
 @pytest.mark.parametrize("platform", ["linux/amd64", "linux/arm64"])

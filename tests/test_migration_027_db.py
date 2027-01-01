@@ -16,6 +16,7 @@ from psycopg.types.json import Jsonb
 import app.db as db_module
 from app.db import MIGRATIONS_DIR, make_pool, run_migrations
 from conftest import LATEST_SCHEMA_VERSION, drop_and_recreate_schema
+from tests.historical_schema import run_historical_migrations
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
 pytestmark = [pytest.mark.skipif(not TEST_DB, reason="requires disposable PostGIS"),
@@ -69,7 +70,7 @@ def test_027_deletes_only_dump_and_configuration_rows(tmp_path, monkeypatch):
         await pool.open(wait=True)
         try:
             before = await _migrate_through_026_with_messages(pool, tmp_path, monkeypatch)
-            await run_migrations(pool)
+            await run_historical_migrations(pool)
             async with pool.connection() as conn:
                 cur = await conn.execute("SELECT id, payload FROM raw_messages ORDER BY id")
                 after = await cur.fetchall()

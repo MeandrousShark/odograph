@@ -18,7 +18,7 @@ from psycopg import sql
 from psycopg_pool import AsyncConnectionPool
 
 from app.account_context import CONTROL_ROLE, MIGRATE_ROLE, RUNTIME_ROLE, check_runtime_privileges
-from app.db import ROLE_SETUP_ADVISORY_LOCK_KEY, SchemaTooNewError, check_schema_ceiling
+from app.db import ROLE_SETUP_ADVISORY_LOCK_KEY, SchemaRefusedError, check_database_schema
 from app.role_setup import (
     ALL_ROLES, BOOTSTRAP_ROLE, ManagedRoleState, RolePools, RoleSetupError,
     _SafeConnection, _identities, disable_session_jit, _policy_expression, role_conninfo,
@@ -1207,114 +1207,130 @@ def _function_body(source: str, signature: str) -> str:
     raise _ContractMismatch("application database security contract mismatch: function source " + signature)
 
 
-async def prepare_application_roles(database_url: str, *, restoring: bool = False,
-                                    storage_config=None) -> ManagedRoleState:
+@asynccontextmanager
+async def role_setup_connection(database_url: str):
+    """One transaction that may set up roles, alone among all processes."""
     try:
         async with await _SafeConnection.connect(database_url) as conn:
             await conn.execute("SELECT pg_advisory_xact_lock(%s)", (ROLE_SETUP_ADVISORY_LOCK_KEY,))
-            # Before any contract check or write: a newer release may have
-            # changed what those checks expect.
-            schema_version = await _installed_schema_version(conn)
-            check_schema_ceiling(schema_version)
-            cur = await conn.execute("SELECT security_contract_version FROM public.instance_state WHERE id=1")
-            _require_contract(await cur.fetchone() == (CONTRACT_VERSION,), "security contract version")
-            cur = await conn.execute("SELECT to_regclass('odograph_service.managed_role_state')")
-            new = (await cur.fetchone())[0] is None
-            if new or restoring:
-                await _check_role_database_ownership(conn)
-            if new:
-                _require(not restoring)
-                await conn.execute("CREATE SCHEMA odograph_service")
-                await conn.execute(
-                    "CREATE TABLE odograph_service.managed_role_state (id smallint PRIMARY KEY CHECK(id=1),"
-                    "contract_version text NOT NULL,owner_role text NOT NULL,installation_id uuid NOT NULL,"
-                    "runtime_password text NOT NULL,control_password text NOT NULL);"
-                    "CREATE TABLE odograph_service.recovery_metadata (id smallint PRIMARY KEY CHECK(id=1),"
-                    "contract_version text NOT NULL,owner_role text NOT NULL,installation_id uuid NOT NULL)")
-                installation = uuid4()
-                await conn.execute("INSERT INTO odograph_service.managed_role_state VALUES(1,%s,%s,%s,%s,%s)",
-                    (CONTRACT_VERSION, MIGRATE_ROLE, installation, secrets.token_urlsafe(32), secrets.token_urlsafe(32)))
-                await conn.execute("INSERT INTO odograph_service.recovery_metadata VALUES(1,%s,%s,%s)",
-                    (CONTRACT_VERSION, MIGRATE_ROLE, installation))
-            state = await _load_state(conn)
-            if new or restoring:
-                await _identities(conn)
-                # ALTER ROLE locks shared catalog rows. Recheck after any
-                # concurrent setup commits, before changing its credentials.
-                await _check_role_database_ownership(conn)
-                if restoring:
-                    await _check_contract_functions_exist(
-                        conn, (spec.signature for spec in FUNCTION_SPECS
-                               if spec.signature in FUNCTIONS and spec.source not in FUNCTION_FILES
-                               and (schema_version >= 50 or spec.signature not in API_GRANT_LIST_FUNCTIONS)
-                               and (schema_version >= 49 or spec.signature not in MOBILE_AUTHORIZATION_FUNCTIONS)
-                               and (schema_version >= 48 or spec.signature not in API_GRANT_FUNCTIONS)
-                               and (schema_version >= 47 or spec.signature not in LIMIT_EDITOR_FUNCTIONS)
-                               and (schema_version >= 44 or spec.signature not in WARNING_ACK_FUNCTIONS)
-                               and (schema_version >= 42 or spec.signature not in S2_FUNCTIONS)
-                               and (schema_version >= 41 or spec.signature not in GEOCODE_FUNCTIONS)))
-                for role, password in ((CONTROL_ROLE, state.control_password), (RUNTIME_ROLE, state.runtime_password)):
-                    verifier = conn.pgconn.encrypt_password(password.encode(), role.encode(), b"scram-sha-256").decode()
-                    await conn.execute(sql.SQL("ALTER ROLE {} LOGIN PASSWORD {}").format(sql.Identifier(role), sql.Literal(verifier)))
-                await _provision(conn)
-            if restoring:
-                await _revoke_restored_security_state(conn)
-            await validate_application_contract(conn, state)
-            if "public.storage_usage_consistent()" in FUNCTIONS:
-                if restoring:
-                    await conn.execute("SELECT public.reconcile_storage_usage()")
-                cur = await conn.execute("SELECT public.storage_usage_consistent()")
-                _require_contract(await cur.fetchone() == (True,), "storage accounting data")
-            if schema_version >= 42:
-                await _check_storage_grants(conn)
-            if schema_version >= 46:
-                cur = await conn.execute(
-                    "SELECT NOT EXISTS(SELECT 1 FROM public.accounts a JOIN public.storage_grants g "
-                    "ON g.account_id=a.id WHERE a.is_admin AND g.limit_mode<>'unlimited')")
-                _require_contract(await cur.fetchone() == (True,), "administrator storage grant")
-            if storage_config is not None and schema_version >= 42:
-                await conn.execute(
-                    "SELECT public.storage_configure_limits(%s,%s,%s,%s,%s)",
-                    (storage_config.storage_account_limit_bytes,
-                     storage_config.storage_raw_limit_bytes,
-                     storage_config.storage_enhancement_limit_bytes,
-                     storage_config.storage_instance_budget_bytes,
-                     storage_config.storage_instance_reserve_bytes),
-                )
-            if schema_version >= 46:
-                # After any configured change, so a new default never refuses startup.
-                await _check_storage_grants(conn)
-                cur = await conn.execute(
-                    "SELECT NOT EXISTS(SELECT 1 FROM public.storage_grants g "
-                    "CROSS JOIN public.storage_policy p WHERE p.id=1 AND g.limit_mode='default' "
-                    "AND (g.account_limit_bytes IS DISTINCT FROM p.account_default_bytes "
-                    "OR g.raw_limit_bytes IS DISTINCT FROM p.raw_default_bytes "
-                    "OR g.enhancement_limit_bytes IS DISTINCT FROM p.enhancement_default_bytes))")
-                _require_contract(await cur.fetchone() == (True,), "default storage grant policy")
-            if schema_version >= 47:
-                # Custom sub-limits follow the policy, clamped to the custom limit.
-                cur = await conn.execute(
-                    "SELECT NOT EXISTS(SELECT 1 FROM public.storage_grants g "
-                    "CROSS JOIN public.storage_policy p WHERE p.id=1 AND g.limit_mode='custom' "
-                    "AND (g.raw_limit_bytes IS DISTINCT FROM CASE WHEN p.raw_default_bytes IS NULL "
-                    "THEN NULL ELSE LEAST(p.raw_default_bytes,g.account_limit_bytes) END "
-                    "OR g.enhancement_limit_bytes IS DISTINCT FROM CASE WHEN p.enhancement_default_bytes "
-                    "IS NULL THEN NULL ELSE LEAST(p.enhancement_default_bytes,g.account_limit_bytes) END))")
-                _require_contract(await cur.fetchone() == (True,), "custom storage grant policy")
-            return state
-    except _RolesUsedElsewhere:
-        raise
-    except _ContractMismatch:
-        raise
-    except SchemaTooNewError:
+            yield conn
+    except (_RolesUsedElsewhere, _ContractMismatch, SchemaRefusedError):
         raise
     except Exception:
         raise RoleSetupError("application database setup failed") from None
 
 
+async def apply_application_roles(conn, *, restoring: bool = False,
+                                  storage_config=None) -> ManagedRoleState:
+    """The plain step behind prepare_application_roles, which first refuses a
+    database this release does not support."""
+    schema_version = await _installed_schema_version(conn)
+    cur = await conn.execute("SELECT security_contract_version FROM public.instance_state WHERE id=1")
+    _require_contract(await cur.fetchone() == (CONTRACT_VERSION,), "security contract version")
+    cur = await conn.execute("SELECT to_regclass('odograph_service.managed_role_state')")
+    new = (await cur.fetchone())[0] is None
+    if new or restoring:
+        await _check_role_database_ownership(conn)
+    if new:
+        _require(not restoring)
+        await conn.execute("CREATE SCHEMA odograph_service")
+        await conn.execute(
+            "CREATE TABLE odograph_service.managed_role_state (id smallint PRIMARY KEY CHECK(id=1),"
+            "contract_version text NOT NULL,owner_role text NOT NULL,installation_id uuid NOT NULL,"
+            "runtime_password text NOT NULL,control_password text NOT NULL);"
+            "CREATE TABLE odograph_service.recovery_metadata (id smallint PRIMARY KEY CHECK(id=1),"
+            "contract_version text NOT NULL,owner_role text NOT NULL,installation_id uuid NOT NULL)")
+        installation = uuid4()
+        await conn.execute("INSERT INTO odograph_service.managed_role_state VALUES(1,%s,%s,%s,%s,%s)",
+            (CONTRACT_VERSION, MIGRATE_ROLE, installation, secrets.token_urlsafe(32), secrets.token_urlsafe(32)))
+        await conn.execute("INSERT INTO odograph_service.recovery_metadata VALUES(1,%s,%s,%s)",
+            (CONTRACT_VERSION, MIGRATE_ROLE, installation))
+    state = await _load_state(conn)
+    if new or restoring:
+        await _identities(conn)
+        # ALTER ROLE locks shared catalog rows. Recheck after any
+        # concurrent setup commits, before changing its credentials.
+        await _check_role_database_ownership(conn)
+        if restoring:
+            await _check_contract_functions_exist(
+                conn, (spec.signature for spec in FUNCTION_SPECS
+                       if spec.signature in FUNCTIONS and spec.source not in FUNCTION_FILES
+                       and (schema_version >= 50 or spec.signature not in API_GRANT_LIST_FUNCTIONS)
+                       and (schema_version >= 49 or spec.signature not in MOBILE_AUTHORIZATION_FUNCTIONS)
+                       and (schema_version >= 48 or spec.signature not in API_GRANT_FUNCTIONS)
+                       and (schema_version >= 47 or spec.signature not in LIMIT_EDITOR_FUNCTIONS)
+                       and (schema_version >= 44 or spec.signature not in WARNING_ACK_FUNCTIONS)
+                       and (schema_version >= 42 or spec.signature not in S2_FUNCTIONS)
+                       and (schema_version >= 41 or spec.signature not in GEOCODE_FUNCTIONS)))
+        for role, password in ((CONTROL_ROLE, state.control_password), (RUNTIME_ROLE, state.runtime_password)):
+            verifier = conn.pgconn.encrypt_password(password.encode(), role.encode(), b"scram-sha-256").decode()
+            await conn.execute(sql.SQL("ALTER ROLE {} LOGIN PASSWORD {}").format(sql.Identifier(role), sql.Literal(verifier)))
+        await _provision(conn)
+    if restoring:
+        await _revoke_restored_security_state(conn)
+    await validate_application_contract(conn, state)
+    if "public.storage_usage_consistent()" in FUNCTIONS:
+        if restoring:
+            await conn.execute("SELECT public.reconcile_storage_usage()")
+        cur = await conn.execute("SELECT public.storage_usage_consistent()")
+        _require_contract(await cur.fetchone() == (True,), "storage accounting data")
+    if schema_version >= 42:
+        await _check_storage_grants(conn)
+    if schema_version >= 46:
+        cur = await conn.execute(
+            "SELECT NOT EXISTS(SELECT 1 FROM public.accounts a JOIN public.storage_grants g "
+            "ON g.account_id=a.id WHERE a.is_admin AND g.limit_mode<>'unlimited')")
+        _require_contract(await cur.fetchone() == (True,), "administrator storage grant")
+    if storage_config is not None and schema_version >= 42:
+        await conn.execute(
+            "SELECT public.storage_configure_limits(%s,%s,%s,%s,%s)",
+            (storage_config.storage_account_limit_bytes,
+             storage_config.storage_raw_limit_bytes,
+             storage_config.storage_enhancement_limit_bytes,
+             storage_config.storage_instance_budget_bytes,
+             storage_config.storage_instance_reserve_bytes),
+        )
+    if schema_version >= 46:
+        # After any configured change, so a new default never refuses startup.
+        await _check_storage_grants(conn)
+        cur = await conn.execute(
+            "SELECT NOT EXISTS(SELECT 1 FROM public.storage_grants g "
+            "CROSS JOIN public.storage_policy p WHERE p.id=1 AND g.limit_mode='default' "
+            "AND (g.account_limit_bytes IS DISTINCT FROM p.account_default_bytes "
+            "OR g.raw_limit_bytes IS DISTINCT FROM p.raw_default_bytes "
+            "OR g.enhancement_limit_bytes IS DISTINCT FROM p.enhancement_default_bytes))")
+        _require_contract(await cur.fetchone() == (True,), "default storage grant policy")
+    if schema_version >= 47:
+        # Custom sub-limits follow the policy, clamped to the custom limit.
+        cur = await conn.execute(
+            "SELECT NOT EXISTS(SELECT 1 FROM public.storage_grants g "
+            "CROSS JOIN public.storage_policy p WHERE p.id=1 AND g.limit_mode='custom' "
+            "AND (g.raw_limit_bytes IS DISTINCT FROM CASE WHEN p.raw_default_bytes IS NULL "
+            "THEN NULL ELSE LEAST(p.raw_default_bytes,g.account_limit_bytes) END "
+            "OR g.enhancement_limit_bytes IS DISTINCT FROM CASE WHEN p.enhancement_default_bytes "
+            "IS NULL THEN NULL ELSE LEAST(p.enhancement_default_bytes,g.account_limit_bytes) END))")
+        _require_contract(await cur.fetchone() == (True,), "custom storage grant policy")
+    return state
+
+
+async def prepare_application_roles(database_url: str, *, restoring: bool = False,
+                                    storage_config=None) -> ManagedRoleState:
+    async with role_setup_connection(database_url) as conn:
+        # Before any contract check or write: another release may have changed
+        # what those checks expect.
+        await check_database_schema(conn)
+        return await apply_application_roles(conn, restoring=restoring, storage_config=storage_config)
+
+
 @asynccontextmanager
 async def application_role_pools(database_url: str, *, storage_config=None):
     state = await prepare_application_roles(database_url, storage_config=storage_config)
+    async with open_role_pools(database_url, state) as pools:
+        yield pools
+
+
+@asynccontextmanager
+async def open_role_pools(database_url: str, state: ManagedRoleState):
     pools = []
     try:
         for role in (CONTROL_ROLE, RUNTIME_ROLE):
@@ -1385,7 +1401,7 @@ def main():
                 pass
     try:
         asyncio.run(run())
-    except (RoleSetupError, SchemaTooNewError) as exc:
+    except (RoleSetupError, SchemaRefusedError) as exc:
         parser.exit(1, str(exc) + "\n")
 
 

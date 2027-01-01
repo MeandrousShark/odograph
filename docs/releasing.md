@@ -296,15 +296,12 @@ and at the revision and selects one of three modes:
   identity for both images: `--database-image-swap`;
 - the lines differ and the identities differ: `--database-image-migration`.
 
-One more job, fixed at `v1.0.0`, runs `--image-only`: it keeps that
-release's own `compose.yaml` and `.env` and changes only the app image,
-which tests the [`v1` promise](#move-the-floating-major-tag).
-
 A probe that fails stops the drill. The comparison reads the literal image
 line, so keep the `db` image a literal reference. Besides both
-preflight modes, it runs on pull requests that change migrations, the drill
-script, the identity probe, the bases file, the backup or restore scripts, or
-the workflow itself.
+preflight modes, it runs on pull requests that change the app, migrations, the
+Compose files, the Dockerfile, the drill script, the identity probe, the seed
+and trip record scripts, `scripts/sql/`, the bases file, the backup or restore
+scripts, or the workflow itself.
 To drill any branch or tag on demand:
 
 ```sh
@@ -313,11 +310,9 @@ gh workflow run upgrade-drill.yml --ref "$REF"
 
 When the supported base releases change, update the bases file.
 
-The bases file lists v1.0.0. From the first release after v1.0.0, the bases
-are v1.0.0 and the previous release on the same line: a 1.x patch published
-after 2.0.0 is drilled from the 1.x release before it, never from 2.x. The first
-2.0 release and its candidates have none, so they use the newest 1.x release.
-The bases are updated in the release commit.
+On `main` the bases are v1.9.1, the oldest release 2.0 upgrades, and each later
+1.x release. Add a new 1.x release to them once it is published. `release/1.x`
+keeps its own list and rules, and is never drilled from 2.x.
 
 After an immutable release has been published, dispatch the verification mode
 from a ref that resolves to the published tag's exact commit. The tag ref is
@@ -582,10 +577,9 @@ Every release is drilled from each base tag in
 runs this drill with Docker Compose for every base, through
 `.github/workflows/upgrade-drill.yml`: against the candidate source in
 `preflight` mode and against the published image in `verify-published` mode.
-The bases are v1.0.0 and, from the first release after it, the previous
-release on the same line, or the newest 1.x release for the first 2.0 release
-and its candidates. In addition, run the drill manually with Podman Compose from the
-newest base. When the candidate's `db` image differs from the base's, add the
+The bases are described under
+[the release preflight](#run-the-nonpublishing-release-preflight). In addition, run the drill
+manually with Podman Compose from every base. When the candidate's `db` image differs from the base's, add the
 [database image swap drill](#database-image-swap-drill) option if both images
 report the same identity, or the [database image migration
 drill](#database-image-migration-drill) option otherwise, as the workflow does;
@@ -607,7 +601,9 @@ COMPOSE_CMD=podman-compose scripts/upgrade_check.sh \
 `--candidate-image` must be an exact release tag (`vX.Y.Z`) or full digest,
 not a floating alias. The drill creates a fresh backup, verifies it, restores
 into a fresh volume, upgrades, checks the candidate schema and data, then rolls
-back to the base release and pre-upgrade data. Drill images are pulled without
+back to the base release and pre-upgrade data. Last, it restores an archive
+made by the base release's own backup script into a fresh candidate install and
+checks the same data there. Drill images are pulled without
 signature verification because the drill project is disposable. Run it with both supported Compose frontends. Base and
 candidate app definitions may differ, but their rendered database service must
 remain identical; a database-service operational change needs a release-specific
@@ -775,7 +771,7 @@ tag, and it is a supported way to run Odograph
 Every 1.x release keeps the `v1` promise, and a release that cannot is a 2.0:
 
 - The new image runs a working 1.x install with its existing `compose.yaml`
-  and `.env`, with no manual step. Release preflight drills it from
+  and `.env`, with no manual step. Release preflight on `release/1.x` drills it from
   v1.0.0's files with only the app image changed (`--image-only`).
 - Anything the release does on its own (a reprocess, a changed default, a
   migration that rewrites data) is listed at the top of its changelog

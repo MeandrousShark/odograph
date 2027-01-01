@@ -9,8 +9,26 @@ reproduced here.
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/trip_record.py` compares trips with their linked expenses, and the
+  yearly report totals of enabled accounts, before and after an upgrade.
+  `scripts/rehearse_upgrade.sh` uses it to report how many trips an upgrade
+  would change; it does not compare report totals.
+
 ### Changed
 
+- **Upgrading to this release needs 1.9.1 or later.** An older database is
+  refused at startup, and an older backup by `scripts/restore_database.sh`,
+  before anything changes. Upgrade to the newest 1.x release first; see
+  [Upgrading to 2.0](docs/upgrading.md#upgrading-to-20).
+- A database or backup is also refused when it has a migration this release
+  does not know, a damaged record of migrations, or data but no such record.
+  The message says which, and what to do.
+- **Portable JSON exports must come from 1.9.1 or later.** To use an older
+  one, import it into an empty account on the newest 1.x release and export it
+  again there. An export from a newer release is refused with the advice to
+  update, instead of being called malformed.
 - The trip archive's filters take two rows on a desktop instead of three and
   fill the width on a phone. Dropdowns show their label inside and are
   highlighted while they filter. Progress and success messages are announced

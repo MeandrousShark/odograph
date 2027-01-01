@@ -351,7 +351,7 @@ def load_drill_workflow(uses: str) -> dict:
 
 
 def test_drill_bases_are_the_supported_releases():
-    assert json.loads(DRILL_BASES.read_text()) == ["v1.0.0", "v1.1.0", "v1.2.0", "v1.3.0", "v1.3.1", "v1.4.0", "v1.4.1", "v1.4.2", "v1.5.0", "v1.5.1", "v1.6.0", "v1.7.0", "v1.8.0", "v1.8.2", "v1.9.0", "v1.9.1"]
+    assert json.loads(DRILL_BASES.read_text()) == ["v1.9.1", "v1.10.0"]
 
 
 def test_preflight_and_published_drills_call_the_base_matrix_with_exact_candidate():
@@ -409,7 +409,15 @@ def test_upgrade_drill_workflow_runs_every_base_and_selects_migration_mode():
     assert "workflow_dispatch" in triggers
     paths = triggers["pull_request"]["paths"]
     assert paths == [
+        "app/**",
         "migrations/**",
+        "compose.yaml",
+        "compose.build.override.yml",
+        "compose.try.yaml",
+        "Dockerfile",
+        "scripts/sql/**",
+        "scripts/dev_seed.py",
+        "scripts/trip_record.py",
         "scripts/upgrade_check.sh",
         "scripts/db_image_identity.sh",
         "scripts/upgrade_drill_bases.json",
@@ -417,7 +425,8 @@ def test_upgrade_drill_workflow_runs_every_base_and_selects_migration_mode():
         "scripts/restore_database.sh",
         ".github/workflows/upgrade-drill.yml",
     ]
-    assert "compose.yaml" not in paths
+    for path in paths:
+        assert any(ROOT.glob(path)), path
 
     bases = drill_workflow["jobs"]["bases"]
     read = steps_by_name(bases)["Read drill bases"]["run"]
@@ -430,12 +439,8 @@ def test_upgrade_drill_workflow_runs_every_base_and_selects_migration_mode():
     assert drill["strategy"]["fail-fast"] == "false"
     assert drill["strategy"]["matrix"] == {
         "base": "${{ fromJSON(needs.bases.outputs.bases) }}",
-        "mode": ["standard"],
-        "include": [{"base": "v1.0.0", "mode": "image-only"}],
     }
-    assert drill["name"] == (
-        "Drill from ${{ matrix.base }}${{ matrix.mode == 'image-only' && ' (image only)' || '' }}"
-    )
+    assert drill["name"] == "Drill from ${{ matrix.base }}"
     checkout = drill["steps"][0]
     assert is_pinned(checkout["uses"], "actions/checkout")
     assert checkout["with"] == {
@@ -458,7 +463,6 @@ def test_upgrade_drill_workflow_runs_every_base_and_selects_migration_mode():
     run_step = steps["Run upgrade and rollback drill"]
     assert run_step["env"] == {
         "BASE": "${{ matrix.base }}",
-        "MODE": "${{ matrix.mode }}",
         "CANDIDATE_IMAGE": "${{ inputs.candidate-image }}",
         "REVISION": "${{ inputs.revision || github.sha }}",
     }
@@ -473,14 +477,12 @@ def test_upgrade_drill_workflow_runs_every_base_and_selects_migration_mode():
     assert 'CONTAINER_RUNTIME=docker scripts/db_image_identity.sh "$candidate_db"' in run
     assert 'COMPOSE_CMD="docker compose" scripts/upgrade_check.sh' in run
     assert 'tee "evidence/upgrade-drill-${BASE}.txt"' in run
-    assert '"${args[@]}" --image-only' in run
-    assert 'tee "evidence/upgrade-drill-${BASE}-image-only.txt"' in run
+    assert "--image-only" not in run
 
     upload = steps["Upload upgrade drill evidence"]
     assert upload["if"] == "always()"
     assert upload["with"]["name"] == (
         "${{ inputs.evidence-name || 'upgrade-drill' }}-${{ matrix.base }}"
-        "${{ matrix.mode == 'image-only' && '-image-only' || '' }}"
     )
 
 

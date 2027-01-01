@@ -15,6 +15,9 @@ from app.application_roles import (
     finalize_application_restore, prepare_application_restore, prepare_application_roles,
 )
 from app.db import MIGRATIONS_DIR, make_pool, run_migrations
+from tests.historical_schema import (
+    finalize_historical_restore, prepare_historical_roles, run_historical_migrations,
+)
 from tests.test_account_context_archive import (
     _Clusters, _assert_pg16_clients, _dump_archive, _restore_archive,
 )
@@ -25,12 +28,16 @@ FLAT = (Decimal("0.7250"), None, None)
 SPLIT = (Decimal("0.7250"), Decimal("0.7600"), 7)
 
 
-async def _migrate(database_url, *, create=False):
+async def _migrate(database_url, *, create=False, historical=True):
     pool = make_pool(database_url)
     await pool.open(wait=True)
     try:
-        await run_migrations(pool)
-        await prepare_application_roles(database_url)
+        if historical:
+            await run_historical_migrations(pool)
+            await prepare_historical_roles(database_url)
+        else:
+            await run_migrations(pool)
+            await prepare_application_roles(database_url)
         if create:
             async with pool.connection() as conn:
                 await create_admin(conn, "owner@example.invalid", "unused-test-hash")
@@ -50,13 +57,14 @@ def _dump(cluster, archive):
     assert result.returncode == 0, result.stderr.decode(errors="replace")
 
 
-def _restore(cluster, archive):
+def _restore(cluster, archive, *, historical):
     with psycopg.connect(cluster.database_url) as conn:
         conn.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
     asyncio.run(prepare_application_restore(cluster.database_url))
     result = _restore_archive(cluster, archive)
     assert result.returncode == 0, result.stderr.decode(errors="replace")
-    asyncio.run(finalize_application_restore(cluster.database_url))
+    finalize = finalize_historical_restore if historical else finalize_application_restore
+    asyncio.run(finalize(cluster.database_url))
 
 
 def test_archives_from_before_and_after_the_rate_correction(tmp_path, monkeypatch):
@@ -82,12 +90,12 @@ def test_archives_from_before_and_after_the_rate_correction(tmp_path, monkeypatc
                 "UPDATE mileage_rates SET rate_h2_per_mi=NULL,h2_start_month=NULL WHERE year=2026")
         _dump(source, tmp_path / "after.dump")
 
-        for target, archive, expected in (
-            (before_target, "before.dump", SPLIT), (after_target, "after.dump", FLAT),
+        for target, archive, expected, historical in (
+            (before_target, "before.dump", SPLIT, True), (after_target, "after.dump", FLAT, False),
         ):
-            _restore(target, tmp_path / archive)
+            _restore(target, tmp_path / archive, historical=historical)
             assert _rate(target.database_url) == FLAT
-            asyncio.run(_migrate(target.database_url))
+            asyncio.run(_migrate(target.database_url, historical=historical))
             assert _rate(target.database_url) == expected
     finally:
         clusters.close()

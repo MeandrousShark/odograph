@@ -104,8 +104,7 @@ from a release. Without cosign, the `docker pull` is not signature-checked.
 Every 1.x release keeps these promises, and a release that cannot is a 2.0:
 
 - Pulling a newer `v1` image into a working 1.x install, with its existing
-  `compose.yaml` and `.env`, keeps it working with no manual step. Release
-  preflight drills this from v1.0.0's files.
+  `compose.yaml` and `.env`, keeps it working with no manual step.
 - Anything the release does on its own, such as reprocessing trips or
   changing a default, is listed at the top of its release notes.
 - The database image never changes by pulling the app. It stays pinned in
@@ -129,7 +128,8 @@ the tag and checks its signature with
 [cosign](https://docs.sigstore.dev/cosign/system_config/installation/).
 
 1. Read the notes of every release between yours and the target. Any 1.x
-   release upgrades directly to any later one.
+   release upgrades directly to any later 1.x release. For 2.0, see
+   [Upgrading to 2.0](#upgrading-to-20) first.
 2. Back up and record the running image as [above](#before-any-upgrade).
 3. Check out the target release:
 
@@ -166,15 +166,55 @@ upgrades by downloading the new release's `compose.yaml` asset instead, as
 [its guide](install-compose.md#upgrading) describes, with no
 `verify_image.sh`.
 
+## Upgrading to 2.0
+
+2.0 upgrades an install that runs 1.9.1 or any later 1.x release. From
+anything older, first upgrade to the newest 1.x release, start it once and
+check that it is healthy, then take a new backup and upgrade that to 2.0.
+
+Then follow [Pin an exact release](#pin-an-exact-release) for the 2.0
+release. An install that follows `v1` stops following it first, since `v1`
+never points at 2.x: after the backup, remove the `image:` and `pull_policy:`
+lines for `app` from `compose.override.yaml`. From then on it is a pinned
+install, also where [Database image changes](#database-image-changes) asks
+which kind you have, so leave out `--track v1`.
+
+The same limit applies to what you bring to a 2.0 install:
+
+- **Database backups** must come from 1.9.1 or later. The restore script
+  refuses an older one before it changes anything. Restore it with the
+  newest 1.x release, start that once, and back up again.
+- **Portable JSON exports** must come from 1.9.1 or later. See
+  [Taking data out](usage.md#taking-data-out) for converting an older one.
+
+An upgrade in place keeps you signed in. Restoring a backup signs out every
+browser and app, as [always](backups.md#restoring). That includes an upgrade
+that [restores into a fresh database](#upgrading-the-postgis-database-image).
+
+To see whether an upgrade would change any of your trips, run
+`scripts/rehearse_upgrade.sh` on a backup first. It compares every trip and
+its linked expenses before and after, and reports how many differ in each
+field. Pass `--keep` to keep the details. It leaves the whole rehearsal behind,
+with a running copy of your database and raw logs, so remove it when you are
+done.
+
+The rehearsal does not compare yearly report totals.
+`scripts/trip_record.py --help` explains how to capture those yourself, for
+every enabled account and each year with a trip, and how to compare trips on
+an install the rehearsal cannot run on.
+
 ## What happens on its own
 
 - **Migrations** run at startup in one transaction. A failed migration rolls
   back completely, so the database is unchanged: read the error, fix the
   cause, and start again or go back to the previous image. A migration that
   commits is permanent; there are no down migrations.
-- **Newer databases are refused.** Since 1.0, an image refuses to start
-  against a database a newer release has migrated, naming both schema
-  versions.
+- **Databases a release does not support are refused** before anything
+  changes. Since 1.0, an image refuses to start against a database a newer
+  release has migrated. 2.0 also refuses one older than 1.9.1, one with a
+  migration it does not know, one whose record of migrations is damaged, and
+  one that holds data but no such record. The message names what was found and
+  what to do.
 - **Detector version changes**, below.
 
 ## Detector version changes
@@ -415,6 +455,7 @@ The latest 1.x release is supported, best effort, by one maintainer (see
 [SECURITY.md](../SECURITY.md)). Fixes ship as new releases, not backports.
 Each 1.x release is drilled from v1.0.0 and from the previous release, and
 from v1.0.0's own `compose.yaml` and `.env` with only the app image changed.
+2.0 is drilled from v1.9.1 and from each later 1.x release.
 After 2.0 ships, 1.x gets critical security fixes for 6 months.
 
 Upgrading from 0.x, or from an install older than the account ownership

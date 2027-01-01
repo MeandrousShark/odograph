@@ -5,7 +5,8 @@
 # already be running (it supplies the pinned pg_restore/psql build); a
 # full restore additionally refuses to run while the app service is up,
 # and refuses any target database that already holds application data. It
-# also refuses an archive newer than the app image, before changing anything.
+# also refuses an archive the app image does not support, before changing
+# anything.
 # After the load it signs every account out by moving its auth_version past
 # any value a session could hold.
 #
@@ -161,8 +162,9 @@ toc_has() {
 }
 
 # Prints the highest version in the archive's own migration ledger, 0 for an
-# empty one. Fails on anything but one complete table of whole numbers.
-read_archive_version() {
+# empty one, then every version. Fails on anything but one complete table of
+# whole numbers.
+read_archive_ledger() {
     local output
     # shellcheck disable=SC2016 # Expanded by the container's shell.
     output="$($compose_cmd exec -T db sh -c 'pg_restore --file=- --data-only --schema=public --table=schema_migrations && cat > /dev/null && echo "$1"' sh "$COMPLETE_MARKER" < "$ARCHIVE")" || return 1
@@ -181,23 +183,31 @@ read_archive_version() {
         copying && $0 == "\\." { copying = 0; ended = 1; next }
         copying {
             if (!column || $column !~ /^[0-9]+$/ || length($column) > 9) bad = 1
-            else if ($column + 0 > newest) newest = $column + 0
+            else {
+                versions = versions " " ($column + 0)
+                if ($column + 0 > newest) newest = $column + 0
+            }
         }
         END {
             if (!complete || tables != 1 || !ended || !column || bad) exit 1
-            print newest + 0
+            print (newest + 0) versions
         }
     ' <<< "$output"
 }
 
-# Sets archive_version, empty when the archive predates the migration ledger.
+# Sets archive_version, empty when the archive has no migration ledger, and
+# archive_versions, every version in it.
 load_archive_version() {
+    local ledger
     archive_version=""
+    archive_versions=""
     toc_has table:schema_migrations || return 0
-    if ! archive_version="$(read_archive_version)"; then
+    if ! ledger="$(read_archive_ledger)"; then
         echo "error: could not read the schema version from $ARCHIVE; nothing was changed. The archive may be damaged." >&2
         exit 1
     fi
+    archive_version="${ledger%% *}"
+    archive_versions="${ledger#"$archive_version"}"
 }
 
 if [ "$VERIFY_ONLY" -eq 1 ]; then
@@ -567,8 +577,102 @@ read_image_version() {
     ' <<< "$output"
 }
 
+# Prints "none" for an image from before the schema policy, else the oldest
+# schema it upgrades and then every migration it knows. A policy that cannot be
+# read whole is an error, never "none": the closing word shows that nothing was
+# cut off, and an image with only part of a policy fails in Python.
+read_image_policy() {
+    local output
+    output="$($compose_cmd run --rm --no-deps -T app python -c 'from app import db
+if hasattr(db, "SCHEMA_FLOOR") or hasattr(db, "known_migrations"):
+    print("odograph-schema-policy", db.SCHEMA_FLOOR, *sorted(db.known_migrations()), "end")
+else:
+    print("odograph-schema-policy", "none", "end")')" || return 1
+    awk '
+        $1 == "odograph-schema-policy" {
+            answers++
+            if ($NF != "end") bad = 1
+            if (NF == 3 && $2 == "none") { policy = "none"; next }
+            if (NF < 4) bad = 1
+            for (i = 2; i < NF; i++) {
+                if ($i !~ /^[0-9]+$/ || length($i) > 9) bad = 1
+                if (i > 3 && $i + 0 <= $(i - 1) + 0) bad = 1
+                if (i > 2) known[$i + 0] = 1
+                policy = policy (i > 2 ? " " : "") ($i + 0)
+            }
+            if ($2 + 0 < 1) bad = 1
+            for (i = 1; !bad && i <= $2 + 0; i++) if (!(i in known)) bad = 1
+        }
+        END { if (answers != 1 || bad) exit 1; print policy }
+    ' <<< "$output"
+}
+
+# Prints the archive's state under an image's policy, as check_ledger in
+# app/db.py decides it: "supported", "unversioned", or "unknown", "old" or
+# "damaged" and the migration that shows it.
+classify_archive() {
+    awk -v policy="$1" -v ledger="$archive_versions" '
+        BEGIN {
+            count = split(policy, words, " ")
+            floor = words[1] + 0
+            for (i = 2; i <= count; i++) known[words[i] + 0] = 1
+            total = split(ledger, rows, " ")
+            for (i = 1; i <= total; i++) {
+                version = rows[i] + 0
+                applied[version] = 1
+                if (version > newest) newest = version
+                if (!(version in known) && (!unknown || version > highest)) { unknown = 1; highest = version }
+            }
+            for (gap = 1; gap <= floor && (gap in applied); gap++);
+            if (!total) print "unversioned"
+            else if (unknown) print "unknown " highest
+            else if (gap > floor) print "supported"
+            else if (gap > newest) print "old " newest
+            else print "damaged " gap
+        }
+    '
+}
+
 load_archive_version
-if [ -n "$archive_version" ]; then
+if ! image_policy="$(read_image_policy)"; then
+    echo "error: could not read from the app image which schema versions it supports; nothing was changed. Check that the image is present and not damaged." >&2
+    exit 1
+fi
+if [ "$image_policy" != "none" ]; then
+    image_floor="${image_policy%% *}"
+    image_version="${image_policy##* }"
+    archive_state="$(classify_archive "$image_policy")" || archive_state=""
+    case "$archive_state" in
+        supported)
+            echo "Archive schema version $archive_version is supported by the app image (newest $image_version)."
+            ;;
+        unversioned)
+            echo "error: this archive has no record of applied migrations, so it is not a backup of a versioned Odograph database. Nothing was changed." >&2
+            exit 1
+            ;;
+        "unknown "*)
+            unknown_version="${archive_state#* }"
+            if [ "$unknown_version" -gt "$image_version" ]; then
+                echo "error: this archive has schema version $archive_version, but the installed release only knows versions up to $image_version. Nothing was changed. Use the release that made the backup, or a later one." >&2
+            else
+                echo "error: this archive has migration $unknown_version, which the installed release does not know. Nothing was changed. Use a newer release that knows it." >&2
+            fi
+            exit 1
+            ;;
+        "old "*)
+            echo "error: this archive has schema version $archive_version, but the oldest the installed release can upgrade is $image_floor. Nothing was changed. Restore it with the latest 1.x release, start that release once, then upgrade." >&2
+            exit 1
+            ;;
+        "damaged "*)
+            echo "error: this archive's record of applied migrations is damaged: migration ${archive_state#* } is missing although a later one is recorded. Nothing was changed. Restore the last good backup, and do not start any release on a database with this record." >&2
+            exit 1
+            ;;
+        *)
+            echo "error: could not check the archive's schema version against the app image; nothing was changed." >&2
+            exit 1
+            ;;
+    esac
+elif [ -n "$archive_version" ]; then
     if ! image_version="$(read_image_version)"; then
         echo "error: could not read the newest migration from the app image; nothing was changed. Check that the image is present." >&2
         exit 1

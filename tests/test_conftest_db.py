@@ -12,7 +12,7 @@ import os
 
 import pytest
 
-from app.db import MIGRATIONS_DIR, make_pool
+from app.db import MIGRATIONS_DIR, known_migrations, make_pool, read_ledger
 from conftest import (
     _reset_target_tables,
     _restore_seed_snapshot,
@@ -161,21 +161,14 @@ async def _recovers_from_a_dirty_container_scenario() -> None:
         # The fix: establishing canonical state means dropping first, not
         # assuming, so this must succeed regardless of what was there.
         await full_schema_reset(pool)
-        expected_version = len(list(MIGRATIONS_DIR.glob("*.sql")))
         async with pool.connection() as conn:
-            cur = await conn.execute(
-                "SELECT COALESCE(max(version), 0) FROM schema_migrations"
-            )
-            assert (await cur.fetchone())[0] == expected_version
+            assert await read_ledger(conn) == known_migrations()
 
         # A following reset_db must also work cleanly against that
-        # established state: still at the expected version, and queryable.
+        # established state: still fully migrated, and queryable.
         await reset_db(pool)
         async with pool.connection() as conn:
-            cur = await conn.execute(
-                "SELECT COALESCE(max(version), 0) FROM schema_migrations"
-            )
-            assert (await cur.fetchone())[0] == expected_version
+            assert await read_ledger(conn) == known_migrations()
             cur = await conn.execute("SELECT name FROM vehicles")
             assert await cur.fetchall() == []  # defaults are created atomically at account setup
     finally:

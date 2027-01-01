@@ -44,7 +44,7 @@ def _bundle(**overrides):
             "odometer_m": 160934.4, "note": None,
         }],
         settings={"auto_assign_default_vehicle": True, "display_tz": "Asia/Tokyo"},
-        schema_version=18,
+        schema_version=52,
         exported_at=datetime(2026, 8, 5, 12, 0, tzinfo=TZ),
     )
     kwargs.update(overrides)
@@ -55,7 +55,7 @@ def test_top_level_shape():
     bundle = _bundle()
     assert bundle["format"] == FORMAT
     assert bundle["format_version"] == FORMAT_VERSION
-    assert bundle["schema_version"] == 18
+    assert bundle["schema_version"] == 52
     assert bundle["exported_at"] == "2026-08-05T12:00:00+00:00"
     for table in (
         "vehicles", "places", "tag_rules", "mileage_rates", "trips", "expenses",

@@ -30,6 +30,19 @@ eval "$(scripts/test_db.sh start contributor)"
 scripts/test_db.sh cleanup contributor
 ```
 
+`scripts/devsite.sh` runs a local site with synthetic data, and keeps its
+database between runs. `main` refuses a database older than schema 52, or one
+with a migration it does not know, for example from another branch. Recreate
+the site's database, which deletes the data in it:
+
+```sh
+scripts/devsite.sh down
+podman rm odograph-devsite-db
+podman volume rm odograph-devsite-dbdata
+scripts/devsite.sh up
+scripts/devsite.sh reseed
+```
+
 CI splits the suite into parallel jobs, each with its own database. A first
 job collects the suite and plans whole test files into shards of about 225
 model-seconds, using the per-case costs in `tests/suite_cost.py`, up to its

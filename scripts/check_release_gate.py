@@ -29,10 +29,8 @@ MAINTENANCE_BRANCH_RE = re.compile(r"^release/[0-9]")
 REMOTE = "origin"
 DRILL_PREFIX = "source-upgrade-drill / "
 DRILL_BASES_JOB = "source-upgrade-drill / bases"
-# upgrade-drill.yml runs one job for each base in this file, and one that
-# changes only the app image on the oldest 1.x install.
+# upgrade-drill.yml runs one job for each base in this file.
 DRILL_BASES_FILE = "scripts/upgrade_drill_bases.json"
-DRILL_IMAGE_ONLY_JOB = "source-upgrade-drill / Drill from v1.0.0 (image only)"
 STABLE_TAG_RE = re.compile(r"v([0-9]+)\.([0-9]+)\.([0-9]+)")
 BASE_TAG_RE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?")
 NATIVE_PREFIX = "native-images ("
@@ -154,7 +152,7 @@ def run_failures(
         problems.append(f"no {DRILL_BASES_JOB!r} job")
     if not any(job.get("name") != DRILL_BASES_JOB for job in drill):
         problems.append("no source upgrade drill ran from a base release")
-    for name in [f"{DRILL_PREFIX}Drill from {base}" for base in bases] + [DRILL_IMAGE_ONLY_JOB]:
+    for name in [f"{DRILL_PREFIX}Drill from {base}" for base in bases]:
         found = sum(job.get("name") == name for job in drill)
         if found != 1:
             problems.append(f"expected one {name!r} job, found {found}")

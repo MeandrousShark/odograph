@@ -45,6 +45,28 @@ fi
 """
 
 
+# Stands in for scripts/trip_record.py, which has tests of its own. A capture
+# exits with FAKE_RECORD_EXIT, the one after startup with FAKE_AFTER_EXIT, and
+# the comparison finds FAKE_RECORD_CHANGES or exits with FAKE_COMPARE_EXIT.
+_FAKE_TRIP_RECORD = r"""
+import os, pathlib, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_LOG"], "a") as log:
+    print("record", *args, os.environ.get("COMPOSE_FILE", ""), sep="|", file=log)
+directory = pathlib.Path(args[2])
+changed = os.environ.get("FAKE_RECORD_CHANGES")
+if args[0] == "compare":
+    print("trips: 40 before, 40 after, 0 only before, 0 only after,", "2 changed\n  notes: 2" if changed else "0 changed")
+    print("details:", directory / "before-to-after.differences")
+    sys.exit(int(os.environ.get("FAKE_COMPARE_EXIT") or (1 if changed else 0)))
+status = os.environ.get("FAKE_AFTER_EXIT" if args[4] == "after" else "FAKE_RECORD_EXIT")
+if status:
+    sys.exit(int(status))
+directory.mkdir(exist_ok=True)
+(directory / (args[4] + ".trips")).write_text(os.environ["FAKE_SENTINEL"])
+"""
+
+
 def _install_repo(tmp_path: Path, *, build_override: bool = True) -> tuple[Path, str]:
     repo = tmp_path / "repo"
     scripts_dir = repo / "scripts"
@@ -53,6 +75,7 @@ def _install_repo(tmp_path: Path, *, build_override: bool = True) -> tuple[Path,
     _write_executable(scripts_dir / "generate_env.sh", (REPO_ROOT / "scripts" / "generate_env.sh").read_text())
     shutil.copy(REPO_ROOT / ".env.example", repo / ".env.example")
     _write_executable(scripts_dir / "restore_database.sh", _FAKE_RESTORE)
+    (scripts_dir / "trip_record.py").write_text(_FAKE_TRIP_RECORD)
     (repo / "compose.yaml").write_text("services:\n  db:\n    image: db:candidate\n  app:\n    image: app:pinned\n")
     if build_override:
         (repo / "compose.build.override.yml").write_text("services:\n  app:\n    build: .\n")
@@ -119,7 +142,7 @@ case "${1-}" in
                 echo "compose frontend noise"
                 for table in $FAKE_TABLES; do echo "REHEARSAL table $table"; done
                 lines_of "${FAKE_DROPS:-}" | while IFS= read -r drop; do echo "REHEARSAL drop $drop"; done
-                echo "REHEARSAL latest ${FAKE_LATEST:-45}"
+                echo "${FAKE_KNOWN-REHEARSAL known $(seq -s ' ' 45) end}"
                 exit 0
                 ;;
         esac
@@ -137,8 +160,9 @@ case "${1-}" in
                 exit "${FAKE_VERIFY_ROLE_EXIT:-0}"
                 ;;
             *"to_regclass('public.schema_migrations')"*) echo t; exit 0 ;;
-            *"max(version)"*)
-                if after_state; then echo "${FAKE_SCHEMA_AFTER:-45}"; else echo "${FAKE_SCHEMA_BEFORE:-25}"; fi
+            *"SELECT version FROM schema_migrations"*)
+                if after_state; then ledger="${FAKE_LEDGER_AFTER-$(seq -s ' ' 45)}"; else ledger="${FAKE_LEDGER_BEFORE-$(seq -s ' ' 25)}"; fi
+                printf '%s\n' "$ledger" | tr ' ' '\n'
                 exit 0
                 ;;
             *query_to_xml*)
@@ -760,7 +784,7 @@ def test_unknown_relations_are_reported_and_startup_is_still_attempted(tmp_path)
     assert "after startup, unknown: operator_notes\n" in summary
     assert any(line.endswith(" up -d --no-build app") for line in run.compose_lines)
     assert "startup: failed (app exited with code 3)\n" in summary
-    assert (run.state / "contract-arg").read_text().strip() == "25"
+    assert (run.state / "contract-arg").read_text().split() == [str(v) for v in range(1, 26)]
 
 
 def test_relation_comparison_matches_the_startup_contract_check():
@@ -781,6 +805,7 @@ def test_successful_rehearsal_reports_counts_timings_and_identities(tmp_path):
     assert "schema before: 25\n" in summary
     assert "schema after: 45\n" in summary
     assert "candidate latest migration: 45\n" in summary
+    assert "pending migrations: " + ", ".join(f"{v:03d}" for v in range(26, 46)) + "\n" in summary
     assert "startup: healthy\n" in summary
     assert "role contract verify: pass\n" in summary
     assert "candidate app image: source build of the candidate commit\n" in summary
@@ -834,6 +859,64 @@ def test_migration_timings_are_parsed_from_timestamped_logs(tmp_path, logs, expe
     section = run.summary.split("migrations (seconds, from container log timestamps):\n", 1)[1]
     section = section.split("\n\n", 1)[0].splitlines()
     assert section == ([f"  {line}" for line in expected] or ["  none recorded"])
+
+
+_THROUGH_52 = " ".join(map(str, range(1, 53)))
+
+
+@pytest.mark.parametrize(("after", "finding"), [
+    (f"{_THROUGH_52} 53 100", None),
+    (f"{_THROUGH_52} 54 100", "missing 053, unknown 054"),
+    (f"{_THROUGH_52} 100", "missing 053, unknown none"),
+])
+def test_ledgers_are_compared_as_sets_across_a_numbering_gap(tmp_path, after, finding):
+    run = _run(
+        tmp_path, FAKE_KNOWN=f"REHEARSAL known {_THROUGH_52} 53 100 end",
+        FAKE_LEDGER_BEFORE=f"{_THROUGH_52} 100", FAKE_LEDGER_AFTER=after,
+    )
+
+    assert "schema before: 100\n" in run.summary
+    # Below the restored maximum, and still pending.
+    assert "pending migrations: 053\n" in run.summary
+    assert (run.result.returncode == 0) is (finding is None), run.result.stderr
+    if finding:
+        assert f"FAIL: migrations after startup are not the candidate's: {finding}\n" in run.summary
+
+
+@pytest.mark.parametrize(("fake", "message"), [
+    ({"FAKE_KNOWN": "REHEARSAL known 1 2"}, "could not read the candidate contract table list"),
+    ({"FAKE_LEDGER_BEFORE": "1 2 x"}, "could not read the restored migrations"),
+])
+def test_an_unreadable_migration_set_stops_the_rehearsal(tmp_path, fake, message):
+    run = _run(tmp_path, **fake)
+
+    assert run.result.returncode != 0
+    assert message in run.result.stderr
+
+
+@pytest.mark.parametrize("fake,code,shown", [
+    ({}, 0, "trip record before and after startup: no difference\n  trips: 40 before"),
+    ({"FAKE_RECORD_CHANGES": "1"}, 0, "trip record before and after startup: different\n  trips: 40 before"),
+    ({"FAKE_RECORD_EXIT": "3"}, 0, "trip record before and after startup: not compared (the archive is older"),
+    ({"FAKE_RECORD_EXIT": "2"}, 1, "stopped at: step 5: could not capture the restored trip record"),
+    ({"FAKE_AFTER_EXIT": "2"}, 1, "stopped at: step 7: could not capture and compare the trip record"),
+    ({"FAKE_AFTER_EXIT": "3"}, 1, "stopped at: step 7: could not capture and compare the trip record"),
+    ({"FAKE_COMPARE_EXIT": "2"}, 1, "stopped at: step 7: could not capture and compare the trip record"),
+], ids=["same", "changed", "old-archive", "failed", "after-failed", "after-too-old", "not-comparable"])
+def test_the_summary_counts_trip_record_differences_by_field(tmp_path, fake, code, shown):
+    run = _run(tmp_path, **fake)
+
+    assert run.result.returncode == code, run.result.stderr
+    assert shown in run.summary
+    assert ("  notes: 2\n" in run.summary) is ("FAKE_RECORD_CHANGES" in fake)
+    assert ("NOTE: the trip record changed during startup" in run.summary) is ("FAKE_RECORD_CHANGES" in fake)
+    assert "details:" not in run.summary and SENTINEL not in run.summary
+    records = [line.split("|") for line in run.lines if line.startswith("record|")]
+    if code == 0 and "FAKE_RECORD_EXIT" not in fake:
+        assert [record[1] for record in records] == ["trips", "trips", "compare"]
+        assert records[1][-1].endswith(":compose.rehearsal.override.yml")
+        stopped = next(i for i, line in enumerate(run.lines) if line.endswith(" stop app"))
+        assert run.lines.index("|".join(records[1])) > stopped
 
 
 def test_role_contract_failure_is_a_failed_rehearsal(tmp_path):

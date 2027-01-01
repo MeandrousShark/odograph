@@ -1,4 +1,4 @@
-"""Maintenance commands surface the schema ceiling message without a database."""
+"""Maintenance commands surface every schema refusal without a database."""
 from __future__ import annotations
 
 import asyncio
@@ -11,36 +11,28 @@ import app.application_roles as application_roles
 import app.diagnose as diagnose
 import app.manage_account as manage_account
 import app.reprocess_detector as reprocess_detector
-from app.db import SchemaTooNewError, check_schema_ceiling
+import app.resnap as resnap
+from app.db import (
+    EMPTY_DATABASE_SQL,
+    SchemaDamagedError, SchemaTooNewError, SchemaTooOldError, SchemaUnversionedError,
+)
 from app.role_setup import RoleSetupError
 
-MESSAGE = str(SchemaTooNewError(45, 44))
+REFUSALS = [SchemaTooNewError(53, 52), SchemaTooOldError(51), SchemaDamagedError(30), SchemaUnversionedError()]
 
 
-async def _too_new(*args, **kwargs):
-    raise SchemaTooNewError(45, 44)
+def _refusing(refusal):
+    async def refuse(*args, **kwargs):
+        raise refusal
+    return refuse
 
 
-@asynccontextmanager
-async def _too_new_pools(*args, **kwargs):
-    raise SchemaTooNewError(45, 44)
-    yield  # pragma: no cover
-
-
-def test_check_schema_ceiling_allows_equal_and_older_and_refuses_newer():
-    check_schema_ceiling(44, 44)
-    check_schema_ceiling(0, 44)
-    with pytest.raises(SchemaTooNewError) as failure:
-        check_schema_ceiling(45, 44)
-    assert str(failure.value) == MESSAGE
-
-
-def test_check_schema_ceiling_defaults_to_the_shipped_migrations():
-    from app.db import MIGRATIONS_DIR, newest_migration_version
-    newest = newest_migration_version(MIGRATIONS_DIR.glob("*.sql"))
-    check_schema_ceiling(newest)
-    with pytest.raises(SchemaTooNewError, match=f"newest migration {newest},"):
-        check_schema_ceiling(newest + 1)
+def _refusing_pools(refusal):
+    @asynccontextmanager
+    async def pools(*args, **kwargs):
+        raise refusal
+        yield  # pragma: no cover
+    return pools
 
 
 class _FakeConnection:
@@ -59,23 +51,30 @@ class _FakeConnection:
 
     async def execute(self, statement, params=None):
         self.statements.append(statement)
+        return self
+
+    async def fetchone(self):
+        return (True,)
+
+    async def fetchall(self):
+        return [(10_000,)]
 
 
 def test_prepare_application_roles_passes_the_refusal_through_unwrapped(monkeypatch):
     conn = _FakeConnection()
     _FakeConnection._instance = conn
 
-    async def installed(_conn):
-        return 10_000
-
     monkeypatch.setattr(application_roles, "_SafeConnection", _FakeConnection)
-    monkeypatch.setattr(application_roles, "_installed_schema_version", installed)
 
     with pytest.raises(SchemaTooNewError) as failure:
         asyncio.run(application_roles.prepare_application_roles("postgresql://unused"))
     assert not isinstance(failure.value, RoleSetupError)
-    # Only the advisory lock ran: no contract check and no write.
-    assert len(conn.statements) == 1 and "pg_advisory_xact_lock" in conn.statements[0]
+    # Only the lock and the ledger read ran: no contract check and no write.
+    assert "pg_advisory_xact_lock" in conn.statements[0]
+    assert conn.statements[1] == EMPTY_DATABASE_SQL
+    assert len(conn.statements) == 4
+    assert all(statement.startswith("SELECT") and "schema_migrations" in statement
+               for statement in conn.statements[2:])
 
 
 @pytest.mark.parametrize("command,target", [
@@ -85,12 +84,13 @@ def test_prepare_application_roles_passes_the_refusal_through_unwrapped(monkeypa
 def test_application_roles_command_prints_the_message(monkeypatch, capsys, command, target):
     monkeypatch.setenv("DATABASE_URL", "postgresql://unused")
     monkeypatch.setattr(sys, "argv", ["app.application_roles", command])
-    monkeypatch.setattr(application_roles, target,
-                        _too_new_pools if target == "application_role_pools" else _too_new)
-    with pytest.raises(SystemExit) as exit_info:
-        application_roles.main()
-    assert exit_info.value.code == 1
-    assert capsys.readouterr().err == MESSAGE + "\n"
+    refusing = _refusing_pools if target == "application_role_pools" else _refusing
+    for refusal in REFUSALS:
+        monkeypatch.setattr(application_roles, target, refusing(refusal))
+        with pytest.raises(SystemExit) as exit_info:
+            application_roles.main()
+        assert exit_info.value.code == 1
+        assert capsys.readouterr().err == f"{refusal}\n"
 
 
 def test_application_roles_command_keeps_role_setup_errors(monkeypatch, capsys):
@@ -113,11 +113,12 @@ def test_application_roles_command_keeps_role_setup_errors(monkeypatch, capsys):
 ])
 def test_manage_account_prints_the_message(monkeypatch, capsys, argv, target):
     monkeypatch.setenv("DATABASE_URL", "postgresql://unused")
-    monkeypatch.setattr(manage_account, target, _too_new)
-    assert manage_account.main(argv) == 1
-    captured = capsys.readouterr()
-    assert captured.err == f"error: {MESSAGE}\n"
-    assert captured.out == ""
+    for refusal in REFUSALS:
+        monkeypatch.setattr(manage_account, target, _refusing(refusal))
+        assert manage_account.main(argv) == 1
+        captured = capsys.readouterr()
+        assert captured.err == f"error: {refusal}\n"
+        assert captured.out == ""
 
 
 def test_manage_account_keeps_other_failures_generic(monkeypatch, capsys):
@@ -130,12 +131,18 @@ def test_manage_account_keeps_other_failures_generic(monkeypatch, capsys):
     assert capsys.readouterr().err == "error: account operation failed\n"
 
 
-def test_reprocess_detector_prints_the_message(monkeypatch, capsys):
+@pytest.mark.parametrize("command,argv,target", [
+    (reprocess_detector, ["--account", "1"], "_reprocess"),
+    (resnap, ["--account", "1", "--device", "1"], "_resnap"),
+    (resnap, ["--account", "1", "--declined"], "_clear_declined"),
+], ids=["reprocess", "resnap", "resnap-declined"])
+def test_reprocess_and_resnap_print_the_message(monkeypatch, capsys, command, argv, target):
     monkeypatch.setenv("DATABASE_URL", "postgresql://unused")
     monkeypatch.setenv("SESSION_SECRET", "test-session-secret-long-enough-for-config")
-    monkeypatch.setattr(reprocess_detector, "_reprocess", _too_new)
-    assert reprocess_detector.main(["--account", "1"]) == 1
-    assert capsys.readouterr().err == f"error: {MESSAGE}\n"
+    for refusal in REFUSALS:
+        monkeypatch.setattr(command, target, _refusing(refusal))
+        assert command.main(argv) == 1
+        assert capsys.readouterr().err == f"error: {refusal}\n"
 
 
 def test_reprocess_detector_keeps_other_failures_to_the_type(monkeypatch, capsys):
@@ -150,10 +157,10 @@ def test_reprocess_detector_keeps_other_failures_to_the_type(monkeypatch, capsys
 
 
 @pytest.mark.parametrize("error,finding", [
-    (SchemaTooNewError(45, 44), True),
+    *((refusal, True) for refusal in REFUSALS),
     (RuntimeError("postgresql://secret@host"), False),
 ])
-def test_diagnose_reports_a_newer_schema_as_a_finding(monkeypatch, capsys, error, finding):
+def test_diagnose_reports_a_refused_schema_as_a_finding(monkeypatch, capsys, error, finding):
     @asynccontextmanager
     async def pools(*args, **kwargs):
         raise error
@@ -162,12 +169,44 @@ def test_diagnose_reports_a_newer_schema_as_a_finding(monkeypatch, capsys, error
     async def no_connectivity(*args, **kwargs):
         return []
 
+    async def no_ledger(database_url):
+        return None
+
     monkeypatch.setenv("DATABASE_URL", "postgresql://unused")
     monkeypatch.setenv("SESSION_SECRET", "test-session-secret-long-enough-for-config")
     monkeypatch.setattr(diagnose, "application_role_pools", pools)
     monkeypatch.setattr(diagnose, "run_connectivity_checks", no_connectivity)
+    monkeypatch.setattr(diagnose, "_installed_ledger", no_ledger)
     asyncio.run(diagnose._main())
     captured = capsys.readouterr()
     assert f"database: FAILED ({type(error).__name__})" in captured.out
-    assert captured.err == (f"error: {MESSAGE}\n" if finding else "")
+    assert captured.err == (f"error: {error}\n" if finding else "")
     assert "secret" not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("applied,status", [
+    (set(range(1, 53)) | {10_000}, "unknown_migration"),
+    (set(range(1, 52)), "too_old"),
+    (set(range(1, 53)) - {30}, "damaged"),
+    (set(), "unversioned"),
+])
+def test_diagnose_reads_the_ledger_before_role_setup(monkeypatch, capsys, applied, status):
+    def role_setup_reached(*args, **kwargs):
+        raise AssertionError("diagnose reached role setup")
+
+    async def no_connectivity(*args, **kwargs):
+        return []
+
+    async def ledger(database_url):
+        return applied
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://unused")
+    monkeypatch.setenv("SESSION_SECRET", "test-session-secret-long-enough-for-config")
+    monkeypatch.setattr(diagnose, "application_role_pools", role_setup_reached)
+    monkeypatch.setattr(diagnose, "run_connectivity_checks", no_connectivity)
+    monkeypatch.setattr(diagnose, "_installed_ledger", ledger)
+    asyncio.run(diagnose._main())
+    captured = capsys.readouterr()
+    assert f"migrations: {status}\n" in captured.out
+    assert f"  applied: {sorted(applied)}\n" in captured.out
+    assert captured.err.startswith("error: ")

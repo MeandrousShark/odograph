@@ -19,6 +19,7 @@ from app.invitations import issue_invitation, redeem_invitation
 from app.local_auth import verify_password
 from app.ownership import OwnershipMigrationError, import_legacy_configuration
 from conftest import LATEST_SCHEMA_VERSION, drop_and_recreate_schema, provisioned_role_pools
+from tests.historical_schema import run_historical_migrations
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
 pytestmark = [pytest.mark.skipif(not TEST_DB, reason="set TEST_DATABASE_URL for disposable DB tests"),
@@ -60,7 +61,7 @@ async def _fetch(pool, query, params=()):
 
 async def _fresh_bootstrap():
     async with _legacy_database() as pool:
-        await run_migrations(pool, _legacy_config(email_to="must-not-inherit@example.test"))
+        await run_historical_migrations(pool, _legacy_config(email_to="must-not-inherit@example.test"))
         assert await _fetch(pool, "SELECT count(*) FROM vehicles") == [(0,)]
         assert await _fetch(pool, "SELECT count(*) FROM mileage_rates") == [(0,)]
         assert await _fetch(pool, "SELECT count(*) FROM ingest_credentials") == [(0,)]
@@ -92,7 +93,7 @@ async def _legacy_upgrade_admits_member():
         async with pool.connection() as conn:
             await conn.execute(
                 "INSERT INTO accounts(id,email,password_hash) VALUES(42,'legacy@example.test','hash')")
-        await run_migrations(pool, _legacy_config())
+        await run_historical_migrations(pool, _legacy_config())
         assert await _fetch(pool, "SELECT max(version) FROM schema_migrations") == [(LATEST_SCHEMA_VERSION,)]
         assert await _fetch(
             pool,
@@ -120,7 +121,7 @@ async def _valued_without_account(table, insert):
             await conn.execute(insert)
         before = await _fetch(pool, f"SELECT count(*) FROM {table}")
         with pytest.raises(OwnershipMigrationError):
-            await run_migrations(pool, _legacy_config())
+            await run_historical_migrations(pool, _legacy_config())
         assert await _fetch(pool, f"SELECT count(*) FROM {table}") == before
         assert await _fetch(pool, "SELECT max(version) FROM schema_migrations") == [(25,)]
         assert await _fetch(pool, "SELECT to_regclass('tracking_devices')") == [(None,)]
@@ -161,7 +162,7 @@ async def _migrated_account(monkeypatch):
             await conn.execute("INSERT INTO raw_messages(payload) VALUES('{\"_type\":\"transition\"}')")
             await conn.execute("INSERT INTO email_deliveries(kind,period_end,sent) VALUES('weekly_nudge','2024-01-01Z',true)")
         cfg = _legacy_config(email_to="legacy@example.test", ntfy_topic="old-topic", email_monthly_summary=True)
-        await run_migrations(pool, cfg)
+        await run_historical_migrations(pool, cfg)
         assert await _fetch(pool, "SELECT account_id,id,device,distance_m,category::text,tag_source::text,notes,exclusion::text FROM trips") == [(42,88,"phone",1000,"business","human","kept","not_deductible")]
         assert await _fetch(pool, "SELECT account_id,id,trip_id,ST_AsText(geom::geometry) FROM points ORDER BY id") == [
             (42,76,88,"POINT(20 10)"), (42,77,88,"POINT(20 10)"),
@@ -201,7 +202,7 @@ def test_schema_25_upgrade_corrects_a_flat_2026_rate(monkeypatch, override):
             async with pool.connection() as conn:
                 await conn.execute(
                     "INSERT INTO accounts(id,email,password_hash) VALUES(42,'legacy@example.test','hash')")
-            await run_migrations(pool, _legacy_config())
+            await run_historical_migrations(pool, _legacy_config())
             assert await _fetch(
                 pool, "SELECT year,rate_per_mi,rate_h2_per_mi,h2_start_month FROM mileage_rates "
                 "WHERE account_id=42 ORDER BY year",
@@ -212,7 +213,7 @@ def test_schema_25_upgrade_corrects_a_flat_2026_rate(monkeypatch, override):
 
 async def _bootstrap_rollback():
     async with _legacy_database() as pool:
-        await run_migrations(pool)
+        await run_historical_migrations(pool)
         async with pool.connection() as conn:
             await conn.execute(BOOTSTRAP_SQL.read_text())
         with pytest.raises(RuntimeError, match="abort"):
@@ -238,7 +239,7 @@ async def _bad_relationship():
             await conn.execute("INSERT INTO trips(device,started_at,ended_at,distance_m) VALUES('other',now(),now(),1)")
             await conn.execute("INSERT INTO points(device,recorded_at,geom,trip_id) VALUES('phone',now(),ST_SetSRID(ST_MakePoint(20,10),4326)::geography,1)")
         with pytest.raises(OwnershipMigrationError, match="relationships"):
-            await run_migrations(pool)
+            await run_historical_migrations(pool)
         assert await _fetch(pool, "SELECT max(version) FROM schema_migrations") == [(25,)]
 
 
@@ -248,7 +249,7 @@ def test_cross_device_legacy_relationship_refuses_migration():
 
 async def _owned_constraints():
     async with _legacy_database() as pool:
-        await run_migrations(pool)
+        await run_historical_migrations(pool)
         async with pool.connection() as conn:
             await conn.execute(BOOTSTRAP_SQL.read_text())
             first = (await create_admin(conn, "a@example.test", "hash"))["id"]
@@ -288,12 +289,12 @@ async def _interrupted_migration(monkeypatch):
             raise RuntimeError("interrupted migration")
         monkeypatch.setattr(ownership_module, "import_legacy_configuration", interrupted)
         with pytest.raises(RuntimeError, match="interrupted migration"):
-            await run_migrations(pool, _legacy_config())
+            await run_historical_migrations(pool, _legacy_config())
         assert await _fetch(pool, "SELECT max(version) FROM schema_migrations") == [(25,)]
         assert await _fetch(pool, "SELECT to_regclass('tracking_devices')") == [(None,)]
         assert await _fetch(pool, "SELECT count(*) FROM app_settings") == [(1,)]
         monkeypatch.setattr(ownership_module, "import_legacy_configuration", original)
-        await run_migrations(pool, _legacy_config())
+        await run_historical_migrations(pool, _legacy_config())
         assert await _fetch(pool, "SELECT count(*) FROM ingest_credentials") == [(1,)]
         assert await _fetch(pool, "SELECT account_id FROM vehicles") == [(42,)]
 
@@ -304,7 +305,7 @@ def test_interrupted_config_import_rolls_back_schema_backfill_marker_and_credent
 
 async def _concurrent_bootstrap():
     async with _legacy_database() as pool:
-        await run_migrations(pool)
+        await run_historical_migrations(pool)
         async with pool.connection() as conn:
             await conn.execute(BOOTSTRAP_SQL.read_text())
         started = asyncio.Event()
@@ -350,7 +351,7 @@ async def _unexpected_multiple_accounts():
             await conn.execute("DROP INDEX accounts_singleton_idx")
             await conn.execute("INSERT INTO accounts(email,password_hash) VALUES('a@example.test','hash'),('b@example.test','hash')")
         with pytest.raises(OwnershipMigrationError, match="at most one"):
-            await run_migrations(pool)
+            await run_historical_migrations(pool)
         assert await _fetch(pool, "SELECT max(version) FROM schema_migrations") == [(25,)]
         assert await _fetch(pool, "SELECT count(*) FROM accounts") == [(2,)]
 
@@ -371,7 +372,7 @@ async def _drifted_singleton_index(definition, has_account):
             await conn.execute(definition)
         before = await _fetch(pool, "SELECT id,email,password_hash FROM accounts")
         with pytest.raises(OwnershipMigrationError, match="account guards are inconsistent"):
-            await run_migrations(pool, _legacy_config())
+            await run_historical_migrations(pool, _legacy_config())
         assert await _fetch(pool, "SELECT max(version) FROM schema_migrations") == [(25,)]
         assert await _fetch(pool, "SELECT to_regclass('tracking_devices')") == [(None,)]
         assert await _fetch(pool, "SELECT id,email,password_hash FROM accounts") == before

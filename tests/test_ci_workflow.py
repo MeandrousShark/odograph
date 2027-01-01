@@ -473,7 +473,8 @@ def test_ci_shards_partition_the_real_collection():
     (lambda plan: {**plan, "count": 0, "matrix": {"include": []}}, "count 0"),
     (lambda plan: {**plan, "count": SHARD_CAP + 1}, f"count {SHARD_CAP + 1}"),
     (lambda plan: {**plan, "count": str(plan["count"])}, "count"),
-    (lambda plan: {**plan, "count": plan["count"] + 1}, "matrix"),
+    # Another count the cap allows, also when the plan is at the cap.
+    (lambda plan: {**plan, "count": plan["count"] % SHARD_CAP + 1}, "matrix"),
     (lambda plan: {**plan, "matrix": {"include": [
         {**row, "spec": row["spec"].replace("/", "-")} for row in plan["matrix"]["include"]]}},
      "matrix"),

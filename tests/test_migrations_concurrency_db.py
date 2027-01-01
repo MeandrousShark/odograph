@@ -11,7 +11,7 @@ import os
 
 import pytest
 
-from app.db import MIGRATIONS_DIR, make_pool, run_migrations
+from app.db import known_migrations, make_pool, run_migrations
 from conftest import drop_and_recreate_schema
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
@@ -37,12 +37,8 @@ async def _scenario() -> None:
         await asyncio.gather(run_migrations(pool_a), run_migrations(pool_b))
 
         async with pool_a.connection() as conn:
-            cur = await conn.execute("SELECT count(*), count(DISTINCT version) FROM schema_migrations")
-            total, distinct = await cur.fetchone()
-            assert total == distinct
-
-            expected = len(list(MIGRATIONS_DIR.glob("*.sql")))
-            assert total == expected
+            cur = await conn.execute("SELECT version FROM schema_migrations ORDER BY version")
+            assert [row[0] for row in await cur.fetchall()] == sorted(known_migrations())
     finally:
         await pool_a.close()
         await pool_b.close()

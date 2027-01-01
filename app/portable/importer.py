@@ -12,151 +12,21 @@ from psycopg import errors
 from psycopg.rows import dict_row
 from app.account_context import account_id
 
-from app.db import _fetch_schema_version
+from app.db import SCHEMA_FLOOR, known_migrations, read_ledger
 from app.detector.lock import lock_detector
-from app.portable.format import SEEDED_TAG_RULES, SEEDED_VEHICLE
+from app.portable.format import FORMAT, SEEDED_TAG_RULES, SEEDED_VEHICLE
+from app.portable.normalize import SUPPORTED_FORMAT_VERSIONS
 
 log = logging.getLogger(__name__)
 
-# Schemas 22 and 23 only add nullable fields. A format-1 schema-21 bundle has
-# no value for either field; format-2 schema-22 predates expense trip links,
-# while schema-23 carries them. Schema 24 adds avatar_bytes/avatar_mime/
-# avatar_updated_at to accounts, a table the portable bundle format never
-# carries at all, so each listed transition is lossless. Schema 25 adds
-# nullable trips.start_label and trips.end_label; a bundle from any older
-# schema simply has no value for either, so both default to null on import.
-# Schemas 27 through 43 change no column a bundle carries: 27 deletes stored
-# configuration dumps, 28 enforces row-level security, 29 adds invitations,
-# 30 adds email challenges, 31 adds password reset challenges, 32 adds
-# OIDC-only account methods and protected OIDC attempts, and 33 adds an
-# account-scoped sign-out function and protected-proof cleanup. Schema 34 adds
-# invitation metadata, 35 adds administrator recovery functions, and 36 adds
-# account administration and audit state; 37 adds deletion lifecycle state.
-# Schema 38 adds internal snap retry state, 39 adds import admission, and
-# 40 adds protected logical storage accounting; 41 adds internal durable
-# geocode retry and discovery state; 42 adds protected storage limits and raw
-# replay receipts. Schema 43 adds accounts.display_name, a column of a table
-# the bundle never carries. Schema 44 adds trip warning acknowledgements,
-# which the bundle deliberately omits. Schema 45 only removes the
-# single-account guard on accounts. Schema 46 makes protected storage limits
-# optional and adds grant modes. Schema 47 adds the administrator storage
-# limit editor functions. Schema 48 adds API grants, authentication state the
-# bundle never carries. Schema 49 adds mobile authorization requests and
-# codes, which it never carries either. Schema 50 adds the signed-in apps
-# list function. Schema 51 adds create idempotency keys on trips and
-# expenses, which the bundle leaves out.
-# None changes the portable bundle.
-# Keep the tuples explicit so a future migration never becomes cross-schema
-# compatible merely because its version is adjacent.
-_COMPATIBLE_SCHEMA_TRANSITIONS = {
-    (1, 21, 29), (2, 22, 29), (2, 23, 29), (2, 24, 29), (2, 25, 29), (3, 26, 29),
-    (3, 27, 29), (3, 28, 29), (3, 29, 29),
-    (1, 21, 30), (2, 22, 30), (2, 23, 30), (2, 24, 30), (2, 25, 30),
-    (3, 26, 30), (3, 27, 30), (3, 28, 30), (3, 29, 30), (3, 30, 30),
-    (1, 21, 31), (2, 22, 31), (2, 23, 31), (2, 24, 31), (2, 25, 31),
-    (3, 26, 31), (3, 27, 31), (3, 28, 31), (3, 29, 31), (3, 30, 31), (3, 31, 31),
-    (1, 21, 32), (2, 22, 32), (2, 23, 32), (2, 24, 32), (2, 25, 32),
-    (3, 26, 32), (3, 27, 32), (3, 28, 32), (3, 29, 32), (3, 30, 32),
-    (3, 31, 32), (3, 32, 32),
-    (1, 21, 33), (2, 22, 33), (2, 23, 33), (2, 24, 33), (2, 25, 33),
-    (3, 26, 33), (3, 27, 33), (3, 28, 33), (3, 29, 33), (3, 30, 33),
-    (3, 31, 33), (3, 32, 33), (3, 33, 33),
-    (1, 21, 34), (2, 22, 34), (2, 23, 34), (2, 24, 34), (2, 25, 34),
-    (3, 26, 34), (3, 27, 34), (3, 28, 34), (3, 29, 34), (3, 30, 34),
-    (3, 31, 34), (3, 32, 34), (3, 33, 34), (3, 34, 34),
-    (1, 21, 35), (2, 22, 35), (2, 23, 35), (2, 24, 35), (2, 25, 35),
-    (3, 26, 35), (3, 27, 35), (3, 28, 35), (3, 29, 35), (3, 30, 35),
-    (3, 31, 35), (3, 32, 35), (3, 33, 35), (3, 34, 35), (3, 35, 35),
-    (1, 21, 36), (2, 22, 36), (2, 23, 36), (2, 24, 36), (2, 25, 36),
-    (3, 26, 36), (3, 27, 36), (3, 28, 36), (3, 29, 36), (3, 30, 36),
-    (3, 31, 36), (3, 32, 36), (3, 33, 36), (3, 34, 36), (3, 35, 36),
-    (3, 36, 36),
-    (1, 21, 37), (2, 22, 37), (2, 23, 37), (2, 24, 37), (2, 25, 37),
-    (3, 26, 37), (3, 27, 37), (3, 28, 37), (3, 29, 37), (3, 30, 37),
-    (3, 31, 37), (3, 32, 37), (3, 33, 37), (3, 34, 37), (3, 35, 37),
-    (3, 36, 37), (3, 37, 37),
-    (1, 21, 38), (2, 22, 38), (2, 23, 38), (2, 24, 38), (2, 25, 38),
-    (3, 26, 38), (3, 27, 38), (3, 28, 38), (3, 29, 38), (3, 30, 38),
-    (3, 31, 38), (3, 32, 38), (3, 33, 38), (3, 34, 38), (3, 35, 38),
-    (3, 36, 38), (3, 37, 38), (3, 38, 38),
-    (1, 21, 39), (2, 22, 39), (2, 23, 39), (2, 24, 39), (2, 25, 39),
-    (3, 26, 39), (3, 27, 39), (3, 28, 39), (3, 29, 39), (3, 30, 39),
-    (3, 31, 39), (3, 32, 39), (3, 33, 39), (3, 34, 39), (3, 35, 39),
-    (3, 36, 39), (3, 37, 39), (3, 38, 39), (3, 39, 39),
-    (1, 21, 40), (2, 22, 40), (2, 23, 40), (2, 24, 40), (2, 25, 40),
-    (3, 26, 40), (3, 27, 40), (3, 28, 40), (3, 29, 40), (3, 30, 40),
-    (3, 31, 40), (3, 32, 40), (3, 33, 40), (3, 34, 40), (3, 35, 40),
-    (3, 36, 40), (3, 37, 40), (3, 38, 40), (3, 39, 40), (3, 40, 40),
-    (1, 21, 41), (2, 22, 41), (2, 23, 41), (2, 24, 41), (2, 25, 41),
-    (3, 26, 41), (3, 27, 41), (3, 28, 41), (3, 29, 41), (3, 30, 41),
-    (3, 31, 41), (3, 32, 41), (3, 33, 41), (3, 34, 41), (3, 35, 41),
-    (3, 36, 41), (3, 37, 41), (3, 38, 41), (3, 39, 41), (3, 40, 41),
-    (3, 41, 41),
-    (1, 21, 42), (2, 22, 42), (2, 23, 42), (2, 24, 42), (2, 25, 42),
-    (3, 26, 42), (3, 27, 42), (3, 28, 42), (3, 29, 42), (3, 30, 42),
-    (3, 31, 42), (3, 32, 42), (3, 33, 42), (3, 34, 42), (3, 35, 42),
-    (3, 36, 42), (3, 37, 42), (3, 38, 42), (3, 39, 42), (3, 40, 42),
-    (3, 41, 42), (3, 42, 42),
-    (1, 21, 43), (2, 22, 43), (2, 23, 43), (2, 24, 43), (2, 25, 43),
-    (3, 26, 43), (3, 27, 43), (3, 28, 43), (3, 29, 43), (3, 30, 43),
-    (3, 31, 43), (3, 32, 43), (3, 33, 43), (3, 34, 43), (3, 35, 43),
-    (3, 36, 43), (3, 37, 43), (3, 38, 43), (3, 39, 43), (3, 40, 43),
-    (3, 41, 43), (3, 42, 43), (3, 43, 43),
-    (1, 21, 44), (2, 22, 44), (2, 23, 44), (2, 24, 44), (2, 25, 44),
-    (3, 26, 44), (3, 27, 44), (3, 28, 44), (3, 29, 44), (3, 30, 44),
-    (3, 31, 44), (3, 32, 44), (3, 33, 44), (3, 34, 44), (3, 35, 44),
-    (3, 36, 44), (3, 37, 44), (3, 38, 44), (3, 39, 44), (3, 40, 44),
-    (3, 41, 44), (3, 42, 44), (3, 43, 44), (3, 44, 44),
-    (1, 21, 45), (2, 22, 45), (2, 23, 45), (2, 24, 45), (2, 25, 45),
-    (3, 26, 45), (3, 27, 45), (3, 28, 45), (3, 29, 45), (3, 30, 45),
-    (3, 31, 45), (3, 32, 45), (3, 33, 45), (3, 34, 45), (3, 35, 45),
-    (3, 36, 45), (3, 37, 45), (3, 38, 45), (3, 39, 45), (3, 40, 45),
-    (3, 41, 45), (3, 42, 45), (3, 43, 45), (3, 44, 45), (3, 45, 45),
-    (1, 21, 46), (2, 22, 46), (2, 23, 46), (2, 24, 46), (2, 25, 46),
-    (3, 26, 46), (3, 27, 46), (3, 28, 46), (3, 29, 46), (3, 30, 46),
-    (3, 31, 46), (3, 32, 46), (3, 33, 46), (3, 34, 46), (3, 35, 46),
-    (3, 36, 46), (3, 37, 46), (3, 38, 46), (3, 39, 46), (3, 40, 46),
-    (3, 41, 46), (3, 42, 46), (3, 43, 46), (3, 44, 46), (3, 45, 46),
-    (3, 46, 46),
-    (1, 21, 47), (2, 22, 47), (2, 23, 47), (2, 24, 47), (2, 25, 47),
-    (3, 26, 47), (3, 27, 47), (3, 28, 47), (3, 29, 47), (3, 30, 47),
-    (3, 31, 47), (3, 32, 47), (3, 33, 47), (3, 34, 47), (3, 35, 47),
-    (3, 36, 47), (3, 37, 47), (3, 38, 47), (3, 39, 47), (3, 40, 47),
-    (3, 41, 47), (3, 42, 47), (3, 43, 47), (3, 44, 47), (3, 45, 47),
-    (3, 46, 47), (3, 47, 47),
-    (1, 21, 48), (2, 22, 48), (2, 23, 48), (2, 24, 48), (2, 25, 48),
-    (3, 26, 48), (3, 27, 48), (3, 28, 48), (3, 29, 48), (3, 30, 48),
-    (3, 31, 48), (3, 32, 48), (3, 33, 48), (3, 34, 48), (3, 35, 48),
-    (3, 36, 48), (3, 37, 48), (3, 38, 48), (3, 39, 48), (3, 40, 48),
-    (3, 41, 48), (3, 42, 48), (3, 43, 48), (3, 44, 48), (3, 45, 48),
-    (3, 46, 48), (3, 47, 48), (3, 48, 48),
-    (1, 21, 49), (2, 22, 49), (2, 23, 49), (2, 24, 49), (2, 25, 49),
-    (3, 26, 49), (3, 27, 49), (3, 28, 49), (3, 29, 49), (3, 30, 49),
-    (3, 31, 49), (3, 32, 49), (3, 33, 49), (3, 34, 49), (3, 35, 49),
-    (3, 36, 49), (3, 37, 49), (3, 38, 49), (3, 39, 49), (3, 40, 49),
-    (3, 41, 49), (3, 42, 49), (3, 43, 49), (3, 44, 49), (3, 45, 49),
-    (3, 46, 49), (3, 47, 49), (3, 48, 49), (3, 49, 49),
-    (1, 21, 50), (2, 22, 50), (2, 23, 50), (2, 24, 50), (2, 25, 50),
-    (3, 26, 50), (3, 27, 50), (3, 28, 50), (3, 29, 50), (3, 30, 50),
-    (3, 31, 50), (3, 32, 50), (3, 33, 50), (3, 34, 50), (3, 35, 50),
-    (3, 36, 50), (3, 37, 50), (3, 38, 50), (3, 39, 50), (3, 40, 50),
-    (3, 41, 50), (3, 42, 50), (3, 43, 50), (3, 44, 50), (3, 45, 50),
-    (3, 46, 50), (3, 47, 50), (3, 48, 50), (3, 49, 50), (3, 50, 50),
-    (1, 21, 51), (2, 22, 51), (2, 23, 51), (2, 24, 51), (2, 25, 51),
-    (3, 26, 51), (3, 27, 51), (3, 28, 51), (3, 29, 51), (3, 30, 51),
-    (3, 31, 51), (3, 32, 51), (3, 33, 51), (3, 34, 51), (3, 35, 51),
-    (3, 36, 51), (3, 37, 51), (3, 38, 51), (3, 39, 51), (3, 40, 51),
-    (3, 41, 51), (3, 42, 51), (3, 43, 51), (3, 44, 51), (3, 45, 51),
-    (3, 46, 51), (3, 47, 51), (3, 48, 51), (3, 49, 51), (3, 50, 51),
-    (3, 51, 51),
-    (1, 21, 52), (2, 22, 52), (2, 23, 52), (2, 24, 52), (2, 25, 52),
-    (3, 26, 52), (3, 27, 52), (3, 28, 52), (3, 29, 52), (3, 30, 52),
-    (3, 31, 52), (3, 32, 52), (3, 33, 52), (3, 34, 52), (3, 35, 52),
-    (3, 36, 52), (3, 37, 52), (3, 38, 52), (3, 39, 52), (3, 40, 52),
-    (3, 41, 52), (3, 42, 52), (3, 43, 52), (3, 44, 52), (3, 45, 52),
-    (3, 46, 52), (3, 47, 52), (3, 48, 52), (3, 49, 52), (3, 50, 52),
-    (3, 51, 52), (3, 52, 52),
-}
+# The bundles this release imports, as (format version, schema version of the
+# instance that exported it). A new migration adds its number here if a bundle
+# exported before or after it still imports without loss, or to REFUSED_SCHEMAS
+# with the reason it does not; tests/test_portable_sources.py requires one of
+# the two. The schema version is only a guard: a change to what a bundle holds
+# raises FORMAT_VERSION.
+ACCEPTED_SOURCES = frozenset({(3, 52)})
+REFUSED_SCHEMAS: dict[int, str] = {}
 
 
 class PortableImportError(Exception):
@@ -176,6 +46,60 @@ class PortableImportError(Exception):
 
     def to_response(self) -> dict:
         return {"ok": False, "error": self.error, "detail": self.detail, **self.extra}
+
+
+def _source_refusal(format_version: int, schema_version: int) -> PortableImportError:
+    formats = {version for version, _ in ACCEPTED_SOURCES}
+    old = unknown = None
+    if format_version > max(formats):
+        unknown = f"format version {format_version}"
+    elif format_version < min(formats):
+        old = f"format version {format_version}"
+    elif schema_version < SCHEMA_FLOOR:
+        old = f"schema version {schema_version}"
+    elif schema_version not in REFUSED_SCHEMAS and schema_version not in known_migrations():
+        unknown = f"schema version {schema_version}"
+
+    if old:
+        detail = (
+            f"This bundle was exported by an older release ({old}), which this release "
+            "does not import. Import it into an empty account on the latest 1.x release, "
+            "export it again there, then import the new file here."
+        )
+    elif unknown:
+        detail = (
+            f"This bundle was exported by a release this one does not know ({unknown}). "
+            "Update this instance to a newer release, then import it again."
+        )
+    elif schema_version in REFUSED_SCHEMAS:
+        detail = (
+            f"This release does not import bundles with schema version {schema_version}: "
+            f"{REFUSED_SCHEMAS[schema_version]}"
+        )
+    else:
+        # Both versions are known, but not together.
+        detail = (
+            "This release does not import bundles with format version "
+            f"{format_version} and schema version {schema_version}. Update the instance "
+            "that exported it, export again, then import the new file here."
+        )
+    return PortableImportError("schema_version_mismatch", detail)
+
+
+def check_bundle_source(payload: Any) -> None:
+    """Refuse an uploaded bundle by its versions alone, before its contents are
+    read by today's rules. One without readable versions is left to
+    normalize_bundle, which reports it as malformed."""
+    if not isinstance(payload, dict) or payload.get("format") != FORMAT:
+        return
+    format_version, schema_version = payload.get("format_version"), payload.get("schema_version")
+    if type(format_version) is not int or type(schema_version) is not int:
+        return
+    # No release wrote a format below the oldest one normalize_bundle reads.
+    if format_version < min(SUPPORTED_FORMAT_VERSIONS):
+        return
+    if (format_version, schema_version) not in ACCEPTED_SOURCES:
+        raise _source_refusal(format_version, schema_version)
 
 
 # ---------------------------------------------------------------------------
@@ -416,17 +340,16 @@ async def _apply_import(conn, bundle: dict) -> dict:
     # Hold this account's detector/mutation exclusion through the whole import.
     await lock_detector(conn)
 
-    target_schema_version = await _fetch_schema_version(conn)
-    source_schema_version = bundle["schema_version"]
-    transition = (
-        bundle["format_version"], source_schema_version, target_schema_version
-    )
-    if transition not in _COMPATIBLE_SCHEMA_TRANSITIONS:
+    # The database may have changed under this process since it started.
+    if await read_ledger(conn) != known_migrations():
         raise PortableImportError(
             "schema_version_mismatch",
-            f"Bundle schema_version {source_schema_version} is not compatible with this "
-            f"instance's schema_version {target_schema_version}.",
+            "This instance's database does not match the running release. Restart the "
+            "app, check that it starts without an error, then import again.",
         )
+    source = (bundle["format_version"], bundle["schema_version"])
+    if source not in ACCEPTED_SOURCES:
+        raise _source_refusal(*source)
 
     # Every personal writer first holds a shared lock on its account row.
     # Upgrade this transaction's lock to exclude only this account's work

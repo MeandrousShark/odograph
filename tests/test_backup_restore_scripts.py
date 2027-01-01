@@ -6,10 +6,14 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 import pytest
+
+from app.db import SCHEMA_FLOOR, SchemaRefusedError, check_ledger
+from tests.ledger_cases import LEDGER_CASES, TO_52
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -102,6 +106,16 @@ case "$cmd" in
                 [ -z "${FAKE_SIGNAL_AT_FINALIZE:-}" ] || kill -TERM "$PPID"
                 exit "${FAKE_FINALIZE_RESTORE_EXIT:-0}"
                 ;;
+            *odograph-newest-migration*|*odograph-schema-policy*)
+                # A tree that stands for the image's own answers the real snippets.
+                if [ -n "${FAKE_APP_TREE:-}" ]; then
+                    cd "$FAKE_APP_TREE" && exec "$FAKE_PYTHON" -c "${!#}"
+                fi
+                ;;&
+            *odograph-schema-policy*)
+                printf 'a line from the frontend\n%s\n' "${FAKE_POLICY_ANSWER-odograph-schema-policy 52 $(seq -s ' ' 1 52) end}"
+                exit "${FAKE_POLICY_EXIT:-0}"
+                ;;
             *odograph-newest-migration*)
                 printf 'a line from the frontend\n%s\n' "${FAKE_IMAGE_ANSWER-odograph-newest-migration ${FAKE_IMAGE_VERSION:-52}}"
                 exit "${FAKE_IMAGE_EXIT:-0}"
@@ -188,7 +202,8 @@ case "$cmd" in
                     if [ "$code" -ne 0 ]; then
                         exit "$code"
                     fi
-                    printf '%s\n' "${FAKE_TOC_CONTENT:-1; 0 0 TABLE public trips mileage}"
+                    printf '%s\n' "${FAKE_TOC_CONTENT:-1; 0 0 TABLE public trips mileage
+2; 0 0 TABLE public schema_migrations mileage}"
                     exit 0
                 elif [ "$is_ledger" -eq 1 ]; then
                     cat > /dev/null
@@ -197,7 +212,10 @@ case "$cmd" in
                     else
                         printf 'SET row_security = off;\n'
                         printf 'COPY public.schema_migrations (version, applied_at) FROM stdin;\n'
-                        printf '1\t2026-01-01 00:00:00+00\n%s\t2026-01-02 00:00:00+00\n\\.\n' "${FAKE_ARCHIVE_VERSION:-26}"
+                        for version in ${FAKE_ARCHIVE_VERSIONS:-$(seq 1 "${FAKE_ARCHIVE_VERSION:-52}")}; do
+                            printf '%s\t2026-01-01 00:00:00+00\n' "$version"
+                        done
+                        printf '\\.\n'
                     fi
                     exit "${FAKE_LEDGER_EXIT:-0}"
                 else
@@ -1323,6 +1341,8 @@ def test_backup_refuses_account_scoped_identity_before_dump(tmp_path):
 
 LEDGER_TOC = "2; 0 0 TABLE public schema_migrations mileage\n3; 0 0 TABLE DATA public schema_migrations mileage"
 OWNED_TOC = "1; 0 0 SCHEMA - odograph_service mileage\n" + LEDGER_TOC
+# What an image from before the schema policy, any 1.x release, answers.
+V1_IMAGE = {"FAKE_POLICY_ANSWER": "odograph-schema-policy none end"}
 
 
 def test_restore_owned_archive_rebuilds_roles_around_transaction(tmp_path):
@@ -1331,7 +1351,7 @@ def test_restore_owned_archive_rebuilds_roles_around_transaction(tmp_path):
     bin_dir.mkdir()
     log_path = tmp_path / "fake.log"
     archive, _ = write_archive_with_sidecar(tmp_path / "d", "owned.dump", FAKE_ARCHIVE_BYTES)
-    env = restore_env(bin_dir, log_path, FAKE_TOC_CONTENT=OWNED_TOC, FAKE_SCHEMA_VERSION="26")
+    env = restore_env(bin_dir, log_path, FAKE_TOC_CONTENT=OWNED_TOC, FAKE_SCHEMA_VERSION="52")
 
     result = run_script(restore_script, [str(archive)], tmp_path, env)
 
@@ -1339,7 +1359,7 @@ def test_restore_owned_archive_rebuilds_roles_around_transaction(tmp_path):
     log = read_log(log_path)
     ordered = [
         "--data-only",
-        "odograph-newest-migration",
+        "odograph-schema-policy",
         "run --rm --no-deps -T app python -m app.application_roles prepare-restore",
         "--single-transaction",
         "run --rm --no-deps -T app python -m app.application_roles finalize-restore",
@@ -1348,7 +1368,7 @@ def test_restore_owned_archive_rebuilds_roles_around_transaction(tmp_path):
     ]
     positions = [next(i for i, line in enumerate(log) if marker in line) for marker in ordered]
     assert positions == sorted(positions)
-    assert "Restored schema version: 26" in result.stdout
+    assert "Restored schema version: 52" in result.stdout
 
 
 @pytest.mark.parametrize("stage", ["prepare", "finalize"])
@@ -1991,7 +2011,7 @@ def test_restore_failed_load_with_a_checked_empty_database_can_be_retried(tmp_pa
         {"FAKE_PG_RESTORE_EXIT": "1", "FAKE_SESSION_STATE": ""},
         {"FAKE_PG_RESTORE_EXIT": "1", "FAKE_CUT_OUTPUT": "load"},
         {"FAKE_CUT_OUTPUT": "load"},
-        {"FAKE_PG_RESTORE_EXIT": "1", "FAKE_TOC_CONTENT": "1; 0 0 BLOB - 16400 mileage"},
+        {"FAKE_PG_RESTORE_EXIT": "1", "FAKE_TOC_CONTENT": "1; 0 0 BLOB - 16400 mileage", **V1_IMAGE},
         {"FAKE_CLIENT_EXIT": "125"},
     ],
     ids=[
@@ -2233,10 +2253,15 @@ def _assert_nothing_touched(log: list[str]) -> None:
         assert not any(marker in line for line in log), marker
 
 
+def _policy(*versions: int, floor: int = 52) -> dict[str, str]:
+    known = " ".join(map(str, versions))
+    return {"FAKE_POLICY_ANSWER": f"odograph-schema-policy {floor} {known} end"}
+
+
 @pytest.mark.parametrize("toc", [OWNED_TOC, LEDGER_TOC], ids=["owned", "no-service-schema"])
-def test_restore_refuses_an_archive_newer_than_the_image(tmp_path, toc):
+def test_restore_refuses_an_archive_newer_than_a_v1_image(tmp_path, toc):
     result, log = _restore_case(
-        tmp_path, FAKE_TOC_CONTENT=toc, FAKE_ARCHIVE_VERSION="52", FAKE_IMAGE_VERSION="51"
+        tmp_path, FAKE_TOC_CONTENT=toc, FAKE_ARCHIVE_VERSION="52", FAKE_IMAGE_VERSION="51", **V1_IMAGE
     )
 
     assert result.returncode != 0
@@ -2247,12 +2272,168 @@ def test_restore_refuses_an_archive_newer_than_the_image(tmp_path, toc):
 
 
 @pytest.mark.parametrize("version", ["9", "52"])
-def test_restore_accepts_an_equal_or_older_archive(tmp_path, version):
+def test_restore_into_a_v1_image_accepts_an_equal_or_older_archive(tmp_path, version):
     result, _ = _restore_case(
-        tmp_path, FAKE_ARCHIVE_VERSION=version, FAKE_IMAGE_VERSION="52", FAKE_SCHEMA_VERSION=version
+        tmp_path, FAKE_ARCHIVE_VERSION=version, FAKE_IMAGE_VERSION="52", FAKE_SCHEMA_VERSION=version,
+        **V1_IMAGE,
     )
 
     assert result.returncode == 0, result.stderr
+
+
+def _refused(case: str, message: str, toc: str = OWNED_TOC):
+    return pytest.param(case, message, toc, id=f"{case}-{'owned' if toc == OWNED_TOC else 'no-service-schema'}")
+
+
+@pytest.mark.parametrize(
+    ("case", "message", "toc"),
+    [
+        _refused("newer", "schema version 53, but the installed release only knows versions up to 52"),
+        _refused("newer", "schema version 53, but the installed release only knows versions up to 52", LEDGER_TOC),
+        _refused("unknown-below-known", "migration 53, which the installed release does not know"),
+        _refused("one-below-floor", "schema version 51, but the oldest the installed release can upgrade is 52"),
+        _refused("gap-at-floor", "damaged: migration 52 is missing"),
+    ],
+)
+def test_restore_refuses_an_archive_the_image_does_not_support(tmp_path, case, message, toc):
+    archive, known, _, _ = LEDGER_CASES[case]
+    result, log = _restore_case(
+        tmp_path, FAKE_TOC_CONTENT=toc, FAKE_ARCHIVE_VERSIONS=" ".join(map(str, sorted(archive))),
+        **_policy(*sorted(known)),
+    )
+
+    assert result.returncode == 1
+    assert message in result.stderr
+    assert "Nothing was changed" in result.stderr
+    if "damaged" in message:
+        assert "Restore the last good backup, and do not start any release" in result.stderr
+    _assert_nothing_touched(log)
+
+
+def test_restore_accepts_a_supported_archive_with_its_ledger_in_any_order(tmp_path):
+    result, log = _restore_case(
+        tmp_path, FAKE_ARCHIVE_VERSIONS=" ".join(map(str, (100, *sorted(TO_52)))), **_policy(*sorted(TO_52), 53, 100)
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "Archive schema version 100 is supported by the app image (newest 100)" in result.stdout
+    assert not any("odograph-newest-migration" in line for line in log)
+
+
+def test_restore_and_the_app_classify_every_ledger_alike(tmp_path):
+    source = (REPO_ROOT / "scripts" / "restore_database.sh").read_text()
+    function = re.search(r"^classify_archive\(\) \{\n.*?^\}$", source, re.M | re.S).group(0)
+    words = {"unknown_migration": "unknown", "too_old": "old"}
+    calls, expected = [], []
+    for name, (applied, known, status, number) in LEDGER_CASES.items():
+        ledger = " ".join(map(str, sorted(applied)))
+        policy = " ".join(map(str, (SCHEMA_FLOOR, *sorted(known))))
+        calls.append(f"archive_versions=' {ledger}'\nprintf '%s: %s\\n' {name} \"$(classify_archive '{policy}')\"")
+        expected.append(f"{name}: {words.get(status, status)}" + ("" if number is None else f" {number}"))
+        try:
+            check_ledger(applied, known)
+        except SchemaRefusedError as refusal:
+            assert refusal.status == status, name
+        else:
+            assert status == "supported", name
+    script = tmp_path / "classify.sh"
+    script.write_text("set -euo pipefail\n" + function + "\n" + "\n".join(calls) + "\n")
+
+    result = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=10)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == expected
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"FAKE_POLICY_EXIT": "1"},
+        {"FAKE_POLICY_EXIT": "1", **V1_IMAGE},
+        {"FAKE_POLICY_ANSWER": ""},
+        {"FAKE_POLICY_ANSWER": "odograph-schema-policy"},
+        {"FAKE_POLICY_ANSWER": "odograph-schema-policy end"},
+        {"FAKE_POLICY_ANSWER": "odograph-schema-policy none"},
+        {"FAKE_POLICY_ANSWER": "odograph-schema-policy nothing end"},
+        {"FAKE_POLICY_ANSWER": "odograph-schema-policy 52 end"},
+        {"FAKE_POLICY_ANSWER": "odograph-schema-policy none end\nodograph-schema-policy none end"},
+        {"FAKE_POLICY_ANSWER": "odograph-schema-policy 52 " + " ".join(map(str, sorted(TO_52)))},
+        _policy(*range(1, 52)),
+        _policy(*sorted(TO_52), 100, 53),
+        _policy(*sorted(TO_52), floor=0),
+        _policy(1, 2, 3, floor="3x"),
+    ],
+    ids=["failed", "failed-after-none", "silent", "empty", "no-policy-words", "none-cut-off", "other-word",
+         "no-known", "twice", "cut-off", "floor-not-known", "out-of-order", "no-floor", "malformed"],
+)
+def test_restore_stops_on_an_unusable_policy_answer(tmp_path, overrides):
+    result, log = _restore_case(tmp_path, **overrides)
+
+    assert result.returncode == 1
+    assert "could not read from the app image which schema versions it supports" in result.stderr
+    assert "nothing was changed" in result.stderr
+    _assert_nothing_touched(log)
+
+
+V1_DB_MODULE = "import pathlib\nMIGRATIONS_DIR = pathlib.Path(__file__).resolve().parent.parent / 'migrations'\n"
+BROKEN_DB_MODULES = {
+    "no-module": None,
+    "failed-import": "import a_module_that_is_not_installed\n",
+    "only-a-floor": V1_DB_MODULE + "SCHEMA_FLOOR = 52\n",
+    "only-known": V1_DB_MODULE + "def known_migrations():\n    return {1}\n",
+    "no-migrations": V1_DB_MODULE + "SCHEMA_FLOOR = 52\ndef known_migrations():\n    return set()\n",
+}
+UNVERSIONED = {
+    "missing": {"FAKE_TOC_CONTENT": "1; 0 0 TABLE public trips mileage", "FAKE_SCHEMA_QUERY_EXIT": "1"},
+    "empty": {"FAKE_LEDGER": "COPY public.schema_migrations (version, applied_at) FROM stdin;\n\\."},
+}
+
+
+def _restore_with_image_tree(tmp_path: Path, tree: Path, ledger: str):
+    return _restore_case(tmp_path, FAKE_APP_TREE=str(tree), FAKE_PYTHON=sys.executable, **UNVERSIONED[ledger])
+
+
+def _image_tree(tmp_path: Path, db_module: str | None) -> Path:
+    tree = tmp_path / "image"
+    (tree / "app").mkdir(parents=True)
+    (tree / "app" / "__init__.py").write_text("")
+    if db_module is not None:
+        (tree / "app" / "db.py").write_text(db_module)
+    (tree / "migrations").mkdir()
+    (tree / "migrations" / "001_init.sql").write_text("SELECT 1;")
+    return tree
+
+
+@pytest.mark.parametrize("ledger", UNVERSIONED)
+def test_restore_refuses_an_unversioned_archive_with_this_release(tmp_path, ledger):
+    result, log = _restore_with_image_tree(tmp_path, REPO_ROOT, ledger)
+
+    assert result.returncode == 1
+    assert "no record of applied migrations" in result.stderr
+    assert "Nothing was changed" in result.stderr
+    _assert_nothing_touched(log)
+
+
+@pytest.mark.parametrize("ledger", UNVERSIONED)
+def test_restore_keeps_accepting_an_unversioned_archive_with_a_v1_image(tmp_path, ledger):
+    result, log = _restore_with_image_tree(tmp_path, _image_tree(tmp_path, V1_DB_MODULE), ledger)
+
+    assert result.returncode == 0, result.stderr
+    if ledger == "missing":
+        assert "predates any migration" in result.stderr
+        assert not any("odograph-newest-migration" in line for line in log)
+    else:
+        assert "Archive schema version 0 is supported by the app image (newest 1)" in result.stdout
+
+
+@pytest.mark.parametrize("ledger", UNVERSIONED)
+@pytest.mark.parametrize("module", BROKEN_DB_MODULES)
+def test_restore_refuses_any_archive_with_a_broken_image(tmp_path, module, ledger):
+    result, log = _restore_with_image_tree(tmp_path, _image_tree(tmp_path, BROKEN_DB_MODULES[module]), ledger)
+
+    assert result.returncode == 1
+    assert "could not read from the app image which schema versions it supports" in result.stderr
+    _assert_nothing_touched(log)
 
 
 COPY_HEADER = "COPY public.schema_migrations (version, applied_at) FROM stdin;"
@@ -2280,13 +2461,6 @@ def test_restore_stops_on_an_unreadable_archive_version(tmp_path, overrides):
     _assert_nothing_touched(log)
 
 
-def test_restore_reads_an_empty_ledger_as_version_zero(tmp_path):
-    result, _ = _restore_case(tmp_path, FAKE_LEDGER=f"{COPY_HEADER}\n\\.", FAKE_IMAGE_VERSION="0")
-
-    assert result.returncode == 0, result.stderr
-    assert "Archive schema version 0 " in result.stdout
-
-
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -2297,8 +2471,8 @@ def test_restore_reads_an_empty_ledger_as_version_zero(tmp_path):
     ],
     ids=["failed", "silent", "malformed", "twice"],
 )
-def test_restore_stops_on_an_unusable_image_answer(tmp_path, overrides):
-    result, log = _restore_case(tmp_path, **overrides)
+def test_restore_stops_on_an_unusable_v1_image_answer(tmp_path, overrides):
+    result, log = _restore_case(tmp_path, **V1_IMAGE, **overrides)
 
     assert result.returncode != 0
     assert "could not read the newest migration from the app image" in result.stderr
@@ -2315,19 +2489,9 @@ def test_restore_cut_off_table_of_contents_is_not_an_old_archive(tmp_path):
     _assert_nothing_touched(log)
 
 
-def test_restore_archive_without_a_ledger_skips_the_version_check(tmp_path):
-    result, log = _restore_case(
-        tmp_path, FAKE_TOC_CONTENT="1; 0 0 TABLE public trips mileage", FAKE_SCHEMA_QUERY_EXIT="1"
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "predates any migration" in result.stderr
-    assert not any(line.startswith("run ") for line in log)
-
-
 @pytest.mark.parametrize(
     ("toc", "expected"),
-    [(OWNED_TOC, "Archive schema version: 26"), ("1; 0 0 TABLE public trips mileage", "Archive schema version: none")],
+    [(OWNED_TOC, "Archive schema version: 52"), ("1; 0 0 TABLE public trips mileage", "Archive schema version: none")],
 )
 def test_restore_verify_only_prints_the_archive_version(tmp_path, toc, expected):
     _, restore_script = install_scripts(tmp_path)
@@ -2356,6 +2520,7 @@ def test_restore_bootstraps_only_missing_legacy_extension_schemas(tmp_path):
             "10; 0 0 EXTENSION - postgis_tiger_geocoder postgres",
             "11; 0 0 EXTENSION - postgis_topology postgres",
             "12; 2615 0 SCHEMA - tiger postgres",
+            LEDGER_TOC,
         ]
     )
     env = restore_env(
@@ -2375,7 +2540,8 @@ def test_restore_bootstraps_only_missing_legacy_extension_schemas(tmp_path):
 
 def test_restore_bootstrap_failure_never_starts_the_load(tmp_path):
     result, log = _restore_case(
-        tmp_path, FAKE_TOC_CONTENT="11; 0 0 EXTENSION - postgis_topology postgres", FAKE_BOOTSTRAP_EXIT="1"
+        tmp_path, FAKE_TOC_CONTENT="11; 0 0 EXTENSION - postgis_topology postgres\n" + LEDGER_TOC,
+        FAKE_BOOTSTRAP_EXIT="1",
     )
 
     assert result.returncode != 0
@@ -2395,6 +2561,7 @@ def test_restore_does_not_bootstrap_schemas_present_in_archive(tmp_path):
             "10; 0 0 EXTENSION - postgis_tiger_geocoder postgres",
             "11; 0 0 EXTENSION - postgis_topology postgres",
             "12; 2615 0 SCHEMA - tiger postgres",
+            LEDGER_TOC,
             "13; 2615 0 SCHEMA - tiger_data postgres",
             "14; 2615 0 SCHEMA - topology postgres",
         ]
@@ -2421,7 +2588,7 @@ def test_restore_native_archive_without_legacy_extensions_has_no_bootstrap(tmp_p
     env = restore_env(
         bin_dir,
         log_path,
-        FAKE_TOC_CONTENT="10; 0 0 TABLE public trips mileage",
+        FAKE_TOC_CONTENT="10; 0 0 TABLE public trips mileage\n" + LEDGER_TOC,
     )
     result = run_script(restore_script, [str(archive)], tmp_path, env)
 

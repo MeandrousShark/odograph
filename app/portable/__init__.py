@@ -3,9 +3,9 @@
 odometer_readings, and the app_settings singleton) that lets an operator move
 data between instances instead of the Postgres schema being the only way out.
 Route/path geometry, raw points, and trip_boundary_overrides are deliberately
-out of scope for this bundle format. Cross-schema import is refused except
-for explicitly enumerated additive transitions that the importer can fill
-without losing data.
+out of scope for this bundle format. Import accepts only the format and schema
+versions the importer lists, and only into a database at exactly the running
+release's schema.
 
 `build_export_bundle` is pure -- already-fetched DB rows in, a JSON-shaped
 dict out, no DB/IO -- so it's unit-testable the same way `build_export_rows`
