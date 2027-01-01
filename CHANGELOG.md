@@ -42,6 +42,10 @@ reproduced here.
   tagged by you when only spaces around its purpose differed.
 - Undo Last on Review, pressed while a field was still saving, no longer shows
   a card inside the card.
+- Undo Last is disabled while a Next, Skip or delete is waiting or being sent,
+  so it cannot undo the action before it.
+- On Review, a press of Next or Skip always waits for a save in progress. One
+  that the browser had stopped earlier could make the next press skip the wait.
 
 ## [1.10.0] - 2026-12-27
 

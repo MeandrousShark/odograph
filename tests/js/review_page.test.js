@@ -170,7 +170,7 @@ function makeBrowser({ initialMap = null } = {}) {
   const next = control("review-next", "");
   const skip = control("review-skip", "");
   const undo = control("review-undo", "");
-  controls.push(next, skip);
+  controls.push(next, skip, undo);
 
   const form = {
     ...formAttrs,
@@ -325,9 +325,15 @@ function makeBrowser({ initialMap = null } = {}) {
   };
 
   const wired = [];
+  let haltNextAjax = false;
   const htmx = {
     process(element) { wired.push(element); },
     ajax(method, path, options) {
+      // A validation halt resolves the promise before htmx:beforeRequest.
+      if (haltNextAjax) {
+        haltNextAjax = false;
+        return Promise.resolve();
+      }
       if (path.endsWith("/undo")) observedUndoAction = context.lastReviewAction;
       return issue(method, path, options);
     },
@@ -442,6 +448,7 @@ function makeBrowser({ initialMap = null } = {}) {
       for (const item of controls) item.isConnected = true;
     },
     observedUndoAction: () => observedUndoAction,
+    haltNextAjax() { haltNextAjax = true; },
   };
 }
 
@@ -581,6 +588,92 @@ test("a field save replayed after a failure sends the latest values and its own 
   }
 });
 
+// A page whose last action was Next on `tripId`, showing a card again.
+async function browserWithUndo(tripId = "41") {
+  const browser = makeBrowser();
+  const source = browser.next;
+  const post = source.getAttribute;
+  source.getAttribute = (name) => (name === "hx-post" ? `/review/${tripId}/tag` : post(name));
+  browser.issue("POST", `/review/${tripId}/tag`, { source });
+  await browser.complete(browser.requests[0], true, { detachForm: true });
+  source.getAttribute = post;
+  browser.restoreForm();
+  assert.strictEqual(browser.context.lastReviewAction.tripId, tripId);
+  assert.strictEqual(browser.undo.disabled, false);
+  return browser;
+}
+
+const ADVANCES = [["next", "/review/42/tag"], ["skip", "/review/42/skip"]];
+
+test("Undo waits while Next or Skip is queued or in flight, and a failure keeps it", async () => {
+  for (const [name, path] of ADVANCES) {
+    const browser = await browserWithUndo();
+    const undoDoesNothing = () => {
+      assert.strictEqual(browser.undo.disabled, true);
+      const sent = browser.requests.length;
+      browser.dispatch("click", browser.undo);
+      assert.strictEqual(browser.requests.length, sent);
+      assert.strictEqual(browser.context.undoRequestInFlight, null);
+    };
+
+    browser.issue("POST", "/trips/42/notes", { source: browser.fields.notes });
+    assert.strictEqual(browser.undo.disabled, false);
+    browser.issue("POST", path, { source: browser[name] });
+    undoDoesNothing();
+
+    await browser.complete(browser.requests[1], true);
+    assert.strictEqual(browser.requests[2].path, path);
+    undoDoesNothing();
+
+    await browser.complete(browser.requests[2], false);
+    assert.strictEqual(browser.requests.length, 3);
+    assert.strictEqual(browser.context.lastReviewAction.tripId, "41");
+    assert.strictEqual(browser.undo.disabled, false);
+  }
+});
+
+test("a successful queued advance replaces the earlier Undo action", async () => {
+  for (const [name, path] of ADVANCES) {
+    const browser = await browserWithUndo();
+    browser.issue("POST", "/trips/42/notes", { source: browser.fields.notes });
+    browser.issue("POST", path, { source: browser[name] });
+    await browser.complete(browser.requests[1], true);
+    await browser.complete(browser.requests[2], true, { detachForm: true });
+    assert.strictEqual(browser.context.lastReviewAction.tripId, "42");
+    assert.strictEqual(browser.undo.disabled, false);
+
+    browser.dispatch("click", browser.undo);
+    assert.strictEqual(browser.requests[3].path, "/review/42/undo");
+  }
+});
+
+test("an advance dropped with its card no longer holds Undo", async () => {
+  const browser = await browserWithUndo();
+  browser.issue("POST", "/review/42/tag", { source: browser.next });
+  browser.issue("POST", "/review/42/skip", { source: browser.skip });
+  await browser.complete(browser.requests[1], true, { detachForm: true });
+  assert.strictEqual(browser.requests.length, 2);
+  assert.strictEqual(browser.undo.disabled, false);
+});
+
+test("after a halted replay the next press waits behind an active save", async () => {
+  const browser = await browserWithUndo();
+  browser.issue("POST", "/trips/42/notes", { source: browser.fields.notes });
+  browser.issue("POST", "/review/42/tag", { source: browser.next });
+  browser.haltNextAjax();
+  await browser.complete(browser.requests[1], true);
+  assert.strictEqual(browser.requests.length, 2);
+  assert.strictEqual(browser.undo.disabled, false);
+
+  browser.issue("POST", "/trips/42/purpose", { source: browser.fields.purpose });
+  browser.issue("POST", "/review/42/tag", { source: browser.next });
+  assert.strictEqual(browser.requests.length, 3);
+
+  await browser.complete(browser.requests[2], true);
+  assert.strictEqual(browser.requests.length, 4);
+  assert.strictEqual(browser.requests[3].path, "/review/42/tag");
+});
+
 test("active Undo locks Review fields and restores them after failure", async () => {
   const browser = makeBrowser();
   browser.issue("POST", "/review/42/tag", { source: browser.next });
@@ -598,10 +691,13 @@ test("active Undo locks Review fields and restores them after failure", async ()
   assert.strictEqual(browser.form.getAttribute("aria-busy"), null);
   assert.strictEqual(browser.fields.notes.disabled, false);
   assert.strictEqual(browser.skip.disabled, false);
-  assert.strictEqual(browser.undo.disabled, false);
+  // The Skip is still queued, so Undo waits for it.
+  assert.strictEqual(browser.undo.disabled, true);
   assert.strictEqual(browser.requests.length, 3);
   await browser.complete(browser.requests[2], true);
   assert.strictEqual(browser.requests.length, 4);
+  await browser.complete(browser.requests[3], false);
+  assert.strictEqual(browser.undo.disabled, false);
 });
 
 test("successful Undo swaps away locked sources and drops their queued writes", async () => {

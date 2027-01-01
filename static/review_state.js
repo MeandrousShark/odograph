@@ -71,6 +71,10 @@
       isBusy() {
         return active !== null;
       },
+      // Whether a request that moves to another card is sent or waiting.
+      hasAdvance() {
+        return [active, ...queued].some((entry) => entry !== null && entry.kind === "advance");
+      },
       pending() {
         return queued.length;
       },
