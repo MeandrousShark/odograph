@@ -147,16 +147,19 @@
       if (next.kind === 'undo') options.swap = 'outerHTML';
       if (next.values) options.values = next.values;
       var request = htmx.ajax('POST', next.path, options);
-      // A validation halt can resolve htmx.ajax without emitting
-      // htmx:beforeRequest or htmx:afterRequest. Do not leave the lane held
-      // if that happens before a request has an XHR, nor the marker, which
-      // would let the next press of the same control skip the queue.
+      // htmx can settle this promise without emitting htmx:beforeRequest or
+      // htmx:afterRequest, on a validation halt or a bad target. Do not leave
+      // the lane or an Undo held if that happens before a request has an
+      // XHR, nor the marker, which would let the next press of the same
+      // control skip the queue. A failed request rejects it after its events.
       if (request && typeof request.then === 'function') {
-        request.then(function () {
+        var finish = function () {
           if (reviewWriteReplay === next) reviewWriteReplay = null;
           if (reviewWriteCoordinator.active() !== next || next.xhr !== null) return;
+          if (next.kind === 'undo') undoRequestInFlight = null;
           releaseReviewWrite(next);
-        });
+        };
+        request.then(finish, finish);
       }
       return;
     }

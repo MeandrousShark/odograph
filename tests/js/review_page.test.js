@@ -319,20 +319,23 @@ function makeBrowser({ initialMap = null } = {}) {
     if (event.defaultPrevented) return Promise.resolve({ cancelled: true });
     const request = { method, path, source, xhr, parameters, detail };
     requests.push(request);
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       request.resolve = resolve;
+      request.reject = reject;
     });
   };
 
   const wired = [];
-  let haltNextAjax = false;
+  let haltNextAjax = null;
   const htmx = {
     process(element) { wired.push(element); },
     ajax(method, path, options) {
-      // A validation halt resolves the promise before htmx:beforeRequest.
+      // A validation halt resolves the promise before htmx:beforeRequest, and
+      // a bad target rejects it there.
       if (haltNextAjax) {
-        haltNextAjax = false;
-        return Promise.resolve();
+        const how = haltNextAjax;
+        haltNextAjax = null;
+        return how === "reject" ? Promise.reject(new Error("halted")) : Promise.resolve();
       }
       if (path.endsWith("/undo")) observedUndoAction = context.lastReviewAction;
       return issue(method, path, options);
@@ -374,7 +377,7 @@ function makeBrowser({ initialMap = null } = {}) {
   const swapStyle = (detail) => detail.etc.swapOverride ||
     (detail.elt === body ? "innerHTML" : "outerHTML");
 
-  const complete = async (request, successful, { detachForm = false } = {}) => {
+  const complete = async (request, successful, { detachForm = false, offline = false } = {}) => {
     if (detachForm) {
       for (const item of controls) item.isConnected = false;
       form.isConnected = false;
@@ -396,7 +399,9 @@ function makeBrowser({ initialMap = null } = {}) {
       ...request.detail,
       successful,
     });
-    request.resolve?.();
+    // htmx rejects its promise for a request that never got a response.
+    if (offline) request.reject?.(new Error("offline"));
+    else request.resolve?.();
     await flush();
   };
 
@@ -448,7 +453,7 @@ function makeBrowser({ initialMap = null } = {}) {
       for (const item of controls) item.isConnected = true;
     },
     observedUndoAction: () => observedUndoAction,
-    haltNextAjax() { haltNextAjax = true; },
+    haltNextAjax(how = "resolve") { haltNextAjax = how; },
   };
 }
 
@@ -656,11 +661,11 @@ test("an advance dropped with its card no longer holds Undo", async () => {
   assert.strictEqual(browser.undo.disabled, false);
 });
 
-test("after a halted replay the next press waits behind an active save", async () => {
+for (const how of ["resolve", "reject"]) test(`after a halted replay (${how}) the next press waits behind an active save`, async () => {
   const browser = await browserWithUndo();
   browser.issue("POST", "/trips/42/notes", { source: browser.fields.notes });
   browser.issue("POST", "/review/42/tag", { source: browser.next });
-  browser.haltNextAjax();
+  browser.haltNextAjax(how);
   await browser.complete(browser.requests[1], true);
   assert.strictEqual(browser.requests.length, 2);
   assert.strictEqual(browser.undo.disabled, false);
@@ -672,6 +677,33 @@ test("after a halted replay the next press waits behind an active save", async (
   await browser.complete(browser.requests[2], true);
   assert.strictEqual(browser.requests.length, 4);
   assert.strictEqual(browser.requests[3].path, "/review/42/tag");
+});
+
+for (const how of ["resolve", "reject"]) test(`a halted Undo replay (${how}) can be pressed again`, async () => {
+  const browser = await browserWithUndo();
+  browser.issue("POST", "/trips/42/notes", { source: browser.fields.notes });
+  browser.dispatch("click", browser.undo);
+  assert.strictEqual(browser.undo.disabled, true);
+  browser.haltNextAjax(how);
+  await browser.complete(browser.requests[1], true);
+  assert.strictEqual(browser.requests.length, 2);
+  assert.strictEqual(browser.undo.disabled, false);
+
+  browser.dispatch("click", browser.undo);
+  assert.strictEqual(browser.requests.length, 3);
+  assert.ok(browser.requests[2].path.endsWith("/undo"));
+});
+
+test("a replayed Next that goes offline frees the queue", async () => {
+  const browser = await browserWithUndo();
+  browser.issue("POST", "/trips/42/notes", { source: browser.fields.notes });
+  browser.issue("POST", "/review/42/tag", { source: browser.next });
+  await browser.complete(browser.requests[1], true);
+  await browser.complete(browser.requests[2], false, { offline: true });
+  assert.strictEqual(browser.undo.disabled, false);
+
+  browser.issue("POST", "/review/42/tag", { source: browser.next });
+  assert.strictEqual(browser.requests.length, 4);
 });
 
 test("active Undo locks Review fields and restores them after failure", async () => {
