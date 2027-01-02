@@ -66,8 +66,9 @@ upgrade first refuses a database whose roles or tables were changed by hand.
 While it runs, Odograph repeats the validation every hour. A confirmed
 mismatch is logged, makes `/healthz` fail and stops the process after about
 ten seconds. If the container restarts, startup refuses with the same cause:
-undo the change it names. A check that cannot reach the database is logged
-and tried again an hour later.
+undo the change it names. A check that cannot reach the database, or does not
+finish within three seconds for either role, is logged and tried again an hour
+later.
 
 ### Logical storage accounting
 

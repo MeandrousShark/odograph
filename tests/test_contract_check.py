@@ -94,6 +94,50 @@ def test_any_other_failure_is_left_to_the_worker_to_log_and_retry(check, error, 
     assert process_retention.health_reason() is None
 
 
+def test_the_exit_is_armed_before_the_mismatch_is_logged(check, monkeypatch):
+    def stuck(*args):
+        raise OSError("stream is gone")
+
+    monkeypatch.setattr(contract_check.log, "critical", stuck)
+    ended = []
+    monkeypatch.setattr(process_retention, "end_process", ended.append)
+    with pytest.raises(OSError):
+        check(ContractMismatch("drift"), ContractMismatch("drift"))
+    assert ended == [contract_check.MISMATCH]
+
+
+@pytest.mark.parametrize("stuck", ["checkout", "validation", "confirmation"])
+def test_running_out_of_time_is_not_a_mismatch(monkeypatch, stuck):
+    ended, asked = [], []
+    monkeypatch.setattr(process_retention, "end_process", ended.append)
+    monkeypatch.setattr(contract_check, "CHECK_TIMEOUT_S", 0.05)
+
+    class _Busy(_Pool):
+        @asynccontextmanager
+        async def connection(self):
+            await asyncio.sleep(30)
+            yield _Connection()
+
+    async def validate(conn, state, role):
+        asked.append(role)
+        if stuck == "confirmation" and len(asked) == 1:
+            raise ContractMismatch("drift")
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(contract_check, "validate_restricted_connection", validate)
+
+    async def scenario():
+        control = _Busy() if stuck == "checkout" else _Pool()
+        worker = contract_check.ContractCheckWorker(SimpleNamespace(control=control, runtime=_Pool()), None)
+        await worker.run_once()
+        async with asyncio.timeout(5):
+            await worker.run_once()
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(scenario())
+    assert ended == [] and len(asked) == {"checkout": 0, "validation": 1, "confirmation": 2}[stuck]
+
+
 def test_the_worker_survives_a_failed_check(monkeypatch, caplog):
     async def down(conn, state, role):
         raise OperationalError("down")
