@@ -34,6 +34,7 @@ from app.config import (
 )
 from app.capacity import AdmissionManager, CapacityBusy
 from app.capacity_routes import busy_response
+from app.contract_check import ContractCheckWorker
 from app.role_setup import RolePools
 from app.dashboard import format_week_range
 from app.db import make_pool
@@ -78,8 +79,8 @@ BASE_DIR = pathlib.Path(__file__).resolve().parent.parent
 def process_unhealthy_reason(state) -> str | None:
     """Why this process cannot serve, from memory only, or None."""
     if process_retention.retained():
-        return "process retained after an unconfirmed lease cleanup"
-    for attr, label in WORKER_SPECS:
+        return process_retention.health_reason()
+    for attr, label in (*WORKER_SPECS, ("contract_check_worker", "role contract check")):
         worker = getattr(state, attr, None)
         if worker is None:
             continue
@@ -339,6 +340,7 @@ def create_app(config: Config | None = None) -> FastAPI:
                 await bootstrap_pool.close()
             pools = await stack.enter_async_context(
                 open_role_pools(cfg.database_url, role_state))
+            contract_check_worker = ContractCheckWorker(pools, role_state)
             app.state.control_pool = pools.control
             app.state.runtime_pool = pools.runtime
             app.state.make_detector_runner = lambda pool: DetectorRunner(
@@ -400,6 +402,10 @@ def create_app(config: Config | None = None) -> FastAPI:
             await audit_retention_worker.start()
             stack.push_async_callback(audit_retention_worker.stop)
             app.state.audit_retention_worker = audit_retention_worker
+
+            await contract_check_worker.start()
+            stack.push_async_callback(contract_check_worker.stop)
+            app.state.contract_check_worker = contract_check_worker
 
             snap_worker = await start_worker("snap_worker", lambda pool, c: SnapWorker(
                 pool, http_client, c.osrm_url, c.osrm_min_confidence, c.osrm_max_coords,

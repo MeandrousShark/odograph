@@ -1,4 +1,7 @@
-"""End the process when a lease release cannot be confirmed.
+"""End the process when it can no longer be trusted to serve.
+
+That is when a lease release cannot be confirmed, or when the database no
+longer holds the role contract (app/contract_check.py).
 
 A closed client cannot confirm that the server ended its transaction or
 released its advisory lock, so purge exclusion stays unknown until the
@@ -23,7 +26,10 @@ FLUSH_S = 2.0
 log = logging.getLogger(__name__)
 
 _lock = threading.Lock()
+UNCONFIRMED_CLEANUP = "process retained after an unconfirmed lease cleanup"
+
 _reason: str | None = None
+_health_reason: str | None = None
 _timer: threading.Timer | None = None
 # Replaced in tests; the timer keeps the function it started with.
 _exit = os._exit
@@ -31,6 +37,16 @@ _exit = os._exit
 
 def retained() -> bool:
     return _reason is not None
+
+
+def health_reason() -> str | None:
+    """Why /healthz reports the process unhealthy, or None."""
+    return _health_reason
+
+
+def end_process(reason: str) -> None:
+    """End the process after the grace, with `reason` in the log and /healthz."""
+    _begin(reason, reason)
 
 
 async def retain_process(reason: str) -> NoReturn:
@@ -47,13 +63,13 @@ async def retain_process(reason: str) -> NoReturn:
             continue
 
 
-def _begin(reason: str) -> None:
+def _begin(reason: str, health_reason: str = UNCONFIRMED_CLEANUP) -> None:
     """Never raises: the caller must still reach the park."""
-    global _reason, _timer
+    global _reason, _health_reason, _timer
     with _lock:
         if _reason is not None:
             return
-        _reason = reason
+        _reason, _health_reason = reason, health_reason
         started = False
         # A thread, not the event loop: the loop may be blocked, closed, or
         # stuck in a shutdown that waits on the retained tasks. It starts
@@ -105,8 +121,8 @@ def _end(exit_function) -> None:
 
 def _reset() -> None:
     """Test support: cancel the timer and forget the retained state."""
-    global _reason, _timer
+    global _reason, _health_reason, _timer
     with _lock:
         if _timer is not None:
             _timer.cancel()
-        _reason = _timer = None
+        _reason = _health_reason = _timer = None

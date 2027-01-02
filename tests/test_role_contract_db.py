@@ -11,11 +11,14 @@ from psycopg import errors, sql
 import app.application_roles as roles
 import app.db as db_module
 from app.account_context import CONTROL_ROLE, RUNTIME_ROLE
+from app.accounts import create_admin
 from app.application_roles import (
     application_role_pools, finalize_application_restore, prepare_application_roles, validate_application_contract,
 )
+from app.contract_check import ContractCheckWorker
 from app.db import MIGRATIONS_DIR, SCHEMA_FLOOR, SchemaPendingError, make_pool
 from app.role_setup import RoleSetupError
+from app import process_retention
 from conftest import LATEST_SCHEMA_VERSION, drop_and_recreate_schema
 from tests.historical_schema import prepare_historical_roles, run_historical_migrations
 from tests.role_catalog import RIGHTS, capture, differences
@@ -368,3 +371,37 @@ def test_a_pooled_connection_checks_only_its_own_privileges(monkeypatch):
             assert validated == at_start
             assert len(checked) > own_at_start
     _run(check)
+
+
+def test_the_hourly_check_ends_the_process_on_committed_drift_only(monkeypatch, caplog):
+    ended = []
+    monkeypatch.setattr(process_retention, "end_process", ended.append)
+
+    async def check(pool):
+        state = await prepare_application_roles(TEST_DB)
+        async with pool.connection() as conn:
+            await create_admin(conn, "check@example.invalid", "unused")
+        async with application_role_pools(TEST_DB) as pools:
+            worker = ContractCheckWorker(pools, state)
+            await worker.run_once()
+            await worker.run_once()
+            assert ended == []
+            # Seen with the rights of the restricted roles, and also when those
+            # are too few to run the check.
+            for statement, undo in (
+                ("GRANT SELECT ON public.api_grants TO odograph_runtime",
+                 "REVOKE SELECT ON public.api_grants FROM odograph_runtime"),
+                ("REVOKE USAGE ON SCHEMA odograph_service FROM odograph_control",
+                 "GRANT USAGE ON SCHEMA odograph_service TO odograph_control"),
+            ):
+                await _execute(pool, statement)
+                try:
+                    await worker.run_once()
+                finally:
+                    await _execute(pool, undo)
+                assert ended == ["database role contract mismatch"]
+                ended.clear()
+            await worker.run_once()
+            assert ended == []
+    _run(check)
+    assert "odograph_runtime public.api_grants" in caplog.text
