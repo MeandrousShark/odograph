@@ -24,7 +24,7 @@ from app.auth import AuthRedirect
 from app.account_context import AccountPrincipal, control_connection
 from app.account_workers import AccountWorker, BackgroundScheduler
 from app.audit_retention import AuditRetentionWorker
-from app.application_roles import application_role_pools
+from app.application_roles import open_role_pools, setup_database
 from app.config import (
     DEFAULT_MAP_TILE_ATTRIBUTION,
     DEFAULT_MAP_TILE_URL,
@@ -36,7 +36,7 @@ from app.capacity import AdmissionManager, CapacityBusy
 from app.capacity_routes import busy_response
 from app.role_setup import RolePools
 from app.dashboard import format_week_range
-from app.db import make_pool, run_migrations
+from app.db import make_pool
 from app.detector.runner import DetectorDeferrals, DetectorRunner
 from app.diagnose import WORKER_SPECS
 from app.email_digest import EmailDigestWorker, run_prepared_email_turn
@@ -323,7 +323,7 @@ def create_app(config: Config | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         # AsyncExitStack, not a bare try/finally after yield: if any startup
-        # step below raises (a worker's start(), run_migrations, a bad
+        # step below raises (a worker's start(), setup_database, a bad
         # config), the pool and every resource already opened/started must
         # still be torn down in reverse order, the same as a normal
         # shutdown. Each push_async_callback is registered immediately after
@@ -333,11 +333,12 @@ def create_app(config: Config | None = None) -> FastAPI:
             bootstrap_pool = make_pool(cfg.database_url)
             try:
                 await bootstrap_pool.open(wait=True)
-                await run_migrations(bootstrap_pool, cfg)
+                async with bootstrap_pool.connection() as conn:
+                    role_state = await setup_database(conn, cfg)
             finally:
                 await bootstrap_pool.close()
             pools = await stack.enter_async_context(
-                application_role_pools(cfg.database_url, storage_config=cfg))
+                open_role_pools(cfg.database_url, role_state))
             app.state.control_pool = pools.control
             app.state.runtime_pool = pools.runtime
             app.state.make_detector_runner = lambda pool: DetectorRunner(

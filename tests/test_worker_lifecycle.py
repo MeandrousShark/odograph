@@ -183,6 +183,10 @@ class _FakeLifespanResource:
     async def aclose(self):
         self.closed = True
 
+    @asynccontextmanager
+    async def connection(self):
+        yield self
+
 
 @pytest.mark.parametrize(
     ("environment", "expected"),
@@ -220,15 +224,16 @@ def test_lifespan_and_diagnostics_agree_on_config_worker_predicates(
     pool = _FakeLifespanResource()
     monkeypatch.setattr(main_module, "make_pool", lambda url: pool)
 
-    async def _run_migrations(pool, config=None):
-        pass
+    async def _setup_database(conn, config=None):
+        assert config is cfg
+        return "role state"
 
-    monkeypatch.setattr(main_module, "run_migrations", _run_migrations)
+    monkeypatch.setattr(main_module, "setup_database", _setup_database)
     @asynccontextmanager
-    async def fake_role_pools(url, *, storage_config=None):
-        assert storage_config is cfg
+    async def fake_role_pools(url, state):
+        assert state == "role state"
         yield SimpleNamespace(control=pool, runtime=pool)
-    monkeypatch.setattr(main_module, "application_role_pools", fake_role_pools)
+    monkeypatch.setattr(main_module, "open_role_pools", fake_role_pools)
     monkeypatch.setattr(main_module, "AccountWorker", _FakeLifespanResource)
     monkeypatch.setattr(main_module.httpx, "AsyncClient", _FakeLifespanResource)
     for name in (
@@ -296,8 +301,8 @@ def _capture_pool(monkeypatch) -> dict:
 
 @db_only
 @pytest.mark.db
-def test_lifespan_closes_the_pool_when_run_migrations_fails(monkeypatch):
-    """run_migrations fails immediately after pool.open() -- before any
+def test_lifespan_closes_the_pool_when_setup_fails(monkeypatch):
+    """setup_database fails immediately after pool.open() -- before any
     worker exists -- and the pool it already opened must still be closed."""
     cfg = _configure_env(monkeypatch)
     app = create_app(cfg)
@@ -306,14 +311,14 @@ def test_lifespan_closes_the_pool_when_run_migrations_fails(monkeypatch):
     class _MigrationBoom(Exception):
         pass
 
-    async def _raising_run_migrations(pool, config=None):
+    async def _raising_setup(conn, config=None):
         raise _MigrationBoom("migrations boom")
 
-    monkeypatch.setattr(main_module, "run_migrations", _raising_run_migrations)
+    monkeypatch.setattr(main_module, "setup_database", _raising_setup)
 
     async def scenario():
         async with app.router.lifespan_context(app):
-            pass  # pragma: no cover -- never reached, run_migrations raises first
+            pass  # pragma: no cover -- never reached, setup_database raises first
 
     with pytest.raises(_MigrationBoom):
         asyncio.run(scenario())

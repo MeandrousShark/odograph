@@ -9,12 +9,12 @@ from pathlib import Path
 import pytest
 from psycopg import errors
 
-from app import application_roles, db as db_module
+from app import db as db_module
 from app import auth
 from app.account_context import AccountPool, AccountPrincipal
 from app.accounts import get_account, get_account_by_email
 from app.application_roles import application_role_pools, prepare_application_roles
-from app.db import MIGRATIONS_DIR, make_pool, run_migrations
+from app.db import MIGRATIONS_DIR, make_pool
 from app.invitations import issue_invitation, redeem_invitation
 from app.email_challenges import (
     PURPOSE_CHANGE,
@@ -25,7 +25,8 @@ from app.email_challenges import (
 )
 from app.oidc_identities import resolve_identity_account
 from app.tracking import authenticate_ingest, create_device
-from conftest import LATEST_SCHEMA_VERSION, close_restricted_role_pools, drop_and_recreate_schema, restricted_role_pools
+from conftest import run_migrations, LATEST_SCHEMA_VERSION, close_restricted_role_pools, drop_and_recreate_schema, restricted_role_pools
+from tests import contract_1x as application_roles
 from tests.auth_db_fixtures import auth_config
 from tests.historical_schema import prepare_historical_roles, run_historical_migrations
 

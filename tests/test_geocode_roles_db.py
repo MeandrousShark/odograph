@@ -7,10 +7,10 @@ import os
 import pytest
 from psycopg import errors
 
-from app import application_roles
 from app.account_context import AccountPool, AccountPrincipal
-from app.application_roles import finalize_application_restore, prepare_application_roles, validate_application_contract
+from app.application_roles import FUNCTIONS, finalize_application_restore, prepare_application_roles, validate_application_contract
 from app.role_setup import RoleSetupError
+from tests.contract_1x import GEOCODE_FUNCTIONS
 from tests.test_application_roles_db import _scenario
 from tests.test_storage_roles_db import _seed
 
@@ -65,11 +65,11 @@ def test_retry_crud_and_discovery_helpers_are_scoped_without_counter_write_autho
         async with owner.connection() as conn:
             assert await (await conn.execute("SELECT account_id,failure_count FROM geocode_retry")).fetchall() == [(73, 0)]
             assert await (await conn.execute("SELECT public.storage_usage_consistent()")).fetchone() == (True,)
-            for signature in application_roles.GEOCODE_FUNCTIONS:
+            for signature in GEOCODE_FUNCTIONS:
                 for role in ("odograph_runtime", "odograph_control", "odograph_bootstrap"):
                     assert await (await conn.execute(
                         "SELECT has_function_privilege(%s,%s,'EXECUTE')", (role, signature),
-                    )).fetchone() == (application_roles.FUNCTIONS[signature] == role,)
+                    )).fetchone() == (role in (FUNCTIONS[signature].owner, FUNCTIONS[signature].caller),)
     asyncio.run(_scenario(check))
 
 
@@ -102,18 +102,6 @@ def test_representative_source_exposes_only_own_eligible_endpoint():
 
 
 @pytest.mark.parametrize("statement,cause", [
-    ("ALTER TABLE geocode_retry DROP CONSTRAINT geocode_retry_failure_count_check", "geocode constraint"),
-    ("ALTER TABLE geocode_retry DROP CONSTRAINT geocode_retry_rounded_lat_check", "geocode constraint"),
-    ("ALTER TABLE geocode_retry DROP CONSTRAINT geocode_retry_account_id_fkey", "geocode constraint"),
-    ("ALTER TABLE geocode_retry ALTER COLUMN next_attempt_at DROP NOT NULL", "geocode column"),
-    ("ALTER TABLE geocode_retry ALTER COLUMN failure_reason TYPE text", "geocode column"),
-    ("ALTER TABLE geocode_discovery ALTER COLUMN cursor_trip_id SET DEFAULT 500", "geocode column"),
-    ("ALTER TABLE trips ALTER COLUMN geocode_generation SET DEFAULT 2", "geocode column"),
-    ("ALTER TABLE tracking_devices DROP CONSTRAINT tracking_devices_geocode_generation_check", "geocode constraint"),
-    ("ALTER TYPE geocode_failure_reason ADD VALUE 'unbounded'", "geocode enum"),
-    ("ALTER TYPE geocode_work_unit ADD VALUE 'other'", "geocode enum"),
-    ("DROP INDEX geocode_retry_due_idx", "geocode index set"),
-    ("DROP INDEX trips_geocode_start_idx; CREATE INDEX trips_geocode_start_idx ON trips(account_id,id)", "geocode index definition"),
     ("ALTER TABLE trips DISABLE TRIGGER geocode_trip_generation", "storage trigger definition"),
     ("ALTER TABLE tracking_devices DISABLE TRIGGER geocode_device_generation", "storage trigger definition"),
     ("DROP TRIGGER geocode_intents_delete ON geocode_cache", "storage trigger set"),
@@ -123,9 +111,7 @@ def test_representative_source_exposes_only_own_eligible_endpoint():
      "FOR EACH STATEMENT EXECUTE FUNCTION public.geocode_endpoint_intents()", "storage trigger definition"),
     ("GRANT UPDATE ON geocode_discovery TO odograph_runtime", "table privilege"),
     ("GRANT EXECUTE ON FUNCTION public.geocode_discover_page(bigint) TO odograph_control", "function privilege"),
-    ("CREATE OR REPLACE FUNCTION public.geocode_record_coordinate_turn(owner_id bigint) RETURNS void "
-     "LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp "
-     "AS $body$ BEGIN RETURN; END $body$", "function definition"),
+    ("ALTER FUNCTION public.geocode_record_coordinate_turn(bigint) SECURITY INVOKER", "function definition"),
 ])
 def test_durable_worker_schema_drift_refuses_startup(statement, cause):
     async def check(owner, pools, state):
@@ -138,22 +124,15 @@ def test_durable_worker_schema_drift_refuses_startup(statement, cause):
     asyncio.run(_scenario(check))
 
 
-@pytest.mark.parametrize("statement,cause", [
-    ("ALTER TABLE geocode_discovery DROP CONSTRAINT geocode_discovery_generation_check", "geocode constraint"),
-    ("DROP INDEX geocode_retry_due_idx", "geocode index set"),
-    ("CREATE OR REPLACE FUNCTION public.geocode_record_coordinate_turn(owner_id bigint) RETURNS void "
-     "LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp "
-     "AS $body$ BEGIN RETURN; END $body$", "function definition"),
-])
 # The drift is committed, so the schema is replayed after.
 @pytest.mark.usefixtures("restores_test_schema")
-def test_worker_contract_drift_is_not_repaired_by_startup_or_restore(statement, cause):
+def test_worker_trigger_drift_is_not_repaired_by_startup_or_restore():
     async def check(owner, pools, state):
         async with owner.connection() as conn:
-            await conn.execute(statement)
-        with pytest.raises(RoleSetupError, match=cause):
+            await conn.execute("DROP TRIGGER geocode_intents_delete ON geocode_cache")
+        with pytest.raises(RoleSetupError, match="storage trigger set"):
             await prepare_application_roles(TEST_DB)
-        with pytest.raises(RoleSetupError, match=cause):
+        with pytest.raises(RoleSetupError, match="storage trigger set"):
             await finalize_application_restore(TEST_DB)
     asyncio.run(_scenario(check))
 

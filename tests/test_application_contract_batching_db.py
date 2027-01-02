@@ -1,5 +1,4 @@
-"""The role contract validator runs on every new pooled connection, so it
-fetches effective rights in a fixed number of set-based statements. These
+"""The role contract validator runs at startup and every hour, so it fetches effective rights in a fixed number of set-based statements. These
 cases pin that bound and the exact rejection for each batched check."""
 from __future__ import annotations
 
@@ -22,7 +21,6 @@ pytestmark = pytest.mark.skipif(not TEST_DB, reason="requires disposable PostGIS
 MAX_VALIDATION_STATEMENTS = 32
 
 PREFIX = "application database security contract mismatch: "
-LEGACY_ISSUE = "public.issue_member_invitation(bigint,text,text)"
 # Each drift is applied in a rolled-back transaction. The expected messages
 # are the ones the per-object validator produced before batching.
 DRIFTS = (
@@ -71,17 +69,14 @@ DRIFTS = (
      "database or schema privilege: odograph_runtime"),
     ("ALTER FUNCTION public.host_reset_password(bigint,text) SET search_path = public",
      "function definition: public.host_reset_password(bigint,text)"),
-    ("ALTER FUNCTION public.storage_expected_usage() VOLATILE",
-     "function definition: public.storage_expected_usage()"),
     ("ALTER FUNCTION public.list_member_invitations(bigint,bigint) SECURITY INVOKER",
      "function definition: public.list_member_invitations(bigint,bigint)"),
-    ("CREATE OR REPLACE FUNCTION public.storage_charge_trips(r public.trips) RETURNS bigint[] "
-     "LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$ SELECT ARRAY[0::bigint] $$",
+    ("ALTER FUNCTION public.list_member_invitations(bigint,bigint) RESET search_path",
+     "function definition: public.list_member_invitations(bigint,bigint)"),
+    ("ALTER FUNCTION public.storage_charge_trips(public.trips) SECURITY DEFINER",
      "function definition: public.storage_charge_trips(public.trips)"),
-    (f"GRANT EXECUTE ON FUNCTION {LEGACY_ISSUE} TO odograph_control",
-     "extra security-definer function: ['issue_member_invitation(bigint,text,text)']"),
-    (f"ALTER FUNCTION {LEGACY_ISSUE} SECURITY INVOKER; GRANT EXECUTE ON FUNCTION {LEGACY_ISSUE} TO odograph_runtime",
-     f"legacy function privilege: odograph_runtime {LEGACY_ISSUE}"),
+    ("CREATE FUNCTION public.stray() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'",
+     "extra security-definer function: ['stray()']"),
 )
 
 

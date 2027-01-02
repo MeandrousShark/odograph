@@ -10,10 +10,10 @@ import pytest
 import app.db as db_module
 from app.account_context import account_id
 from app.application_roles import _load_state, prepare_application_roles, validate_application_contract
-from app.db import MIGRATIONS_DIR, make_pool, run_migrations
+from app.db import MIGRATIONS_DIR, make_pool
 from app.role_setup import RoleSetupError
 from app.storage import is_storage_capacity_error, storage_status
-from conftest import (add_test_account, drop_and_recreate_schema, finite_test_grant,
+from conftest import (run_migrations, add_test_account, drop_and_recreate_schema, finite_test_grant,
                       reset_account_db, restore_test_schema, seed_tracking_device)
 from tests.historical_schema import prepare_historical_roles, run_historical_migrations
 
@@ -332,30 +332,6 @@ def test_avatar_replacement_and_clear_use_transaction_net_charge():
     _run(body)
 
 
-@pytest.mark.parametrize("schema_version", [40, 41])
-def test_pre_s2_role_contract_restores_without_new_schema(monkeypatch, tmp_path, schema_version):
-    async def scenario():
-        raw = make_pool(TEST_DB)
-        await raw.open(wait=True)
-        try:
-            await drop_and_recreate_schema(raw)
-            historical_dir = tmp_path / "migrations"
-            historical_dir.mkdir()
-            for source in sorted(MIGRATIONS_DIR.glob("*.sql")):
-                if int(source.name.split("_", 1)[0]) <= schema_version:
-                    shutil.copy(source, historical_dir / source.name)
-            monkeypatch.setattr(db_module, "MIGRATIONS_DIR", historical_dir)
-            await run_migrations(raw)
-            await prepare_historical_roles(TEST_DB)
-            async with raw.connection() as conn:
-                await validate_application_contract(conn, await _load_state(conn))
-        finally:
-            monkeypatch.setattr(db_module, "MIGRATIONS_DIR", MIGRATIONS_DIR)
-            await restore_test_schema(raw)
-            await raw.close()
-    asyncio.run(scenario())
-
-
 def test_upgrade_from_schema_45_exempts_administrators_and_follows_policy(monkeypatch, tmp_path):
     gib, mib = 1024 ** 3, 1024 ** 2
 
@@ -427,17 +403,10 @@ def test_upgrade_from_schema_45_exempts_administrators_and_follows_policy(monkey
 
 
 @pytest.mark.parametrize("statement,cause", [
-    ("DROP INDEX raw_replay_receipts_lookup_idx", "S2 index set"),
-    ("ALTER TABLE storage_grants DROP CONSTRAINT storage_grants_raw_limit_bytes_check",
-     "S2 constraint definition"),
     ("ALTER TABLE account_usage DISABLE TRIGGER storage_ceiling_final",
      "storage trigger definition"),
-    ("CREATE OR REPLACE FUNCTION public.storage_check_ceiling() RETURNS trigger "
-     "LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp "
-     "AS $body$ BEGIN RETURN NULL; END $body$", "function definition"),
-    ("CREATE OR REPLACE FUNCTION public.reconcile_storage_usage() RETURNS void "
-     "LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp "
-     "AS $body$ BEGIN RETURN; END $body$", "function definition"),
+    ("ALTER FUNCTION public.storage_check_ceiling() RESET search_path", "function definition"),
+    ("ALTER FUNCTION public.reconcile_storage_usage() SECURITY INVOKER", "function definition"),
 ])
 def test_quota_contract_drift_refuses_startup(statement, cause):
     async def body(raw, pool):

@@ -333,7 +333,8 @@ def test_admin_invitation_metadata_revoke_and_final_mail_admission():
             with pytest.raises(InvitationUnavailable):
                 await list_invitations(
                     conn, {**admin_user, "auth_version": admin_user["auth_version"] + 1})
-            with pytest.raises(errors.InsufficientPrivilege):
+            # The form without an account version is gone.
+            with pytest.raises(errors.UndefinedFunction):
                 async with conn.transaction():
                     await conn.execute(
                         "SELECT public.issue_member_invitation(%s,%s,%s)",
@@ -665,7 +666,6 @@ def test_member_defaults_atomicity_replay_expiry_and_restricted_roles():
             assert await (await conn.execute("SELECT consumed_at IS NOT NULL FROM invitations")).fetchone() == (True,)
         async with pools.runtime.connection() as conn:
             for statement in (
-                "SELECT public.issue_member_invitation(1,'x@example.invalid','a')",
                 "SELECT public.issue_member_invitation(1,1,'x@example.invalid','a')",
                 "SELECT * FROM public.resend_member_invitation(1,1,1,'a')",
                 "SELECT public.revoke_member_invitation(1,1,1)",

@@ -33,7 +33,7 @@ from psycopg import sql
 from psycopg_pool import AsyncConnectionPool
 import pytest
 
-from app.db import MIGRATIONS_DIR, make_pool, run_migrations
+from app.db import MIGRATIONS_DIR, apply_migrations, lock_migrations, make_pool, pending_migrations
 from app.local_auth import hash_password
 from app.account_context import (
     CONTROL_ROLE, RUNTIME_ROLE, AccountPool, AccountPrincipal, account_id,
@@ -317,6 +317,17 @@ async def _restore_seed_snapshot(
         await conn.execute("SELECT setval(%s,%s,%s)", ("public." + sequence, value, called))
 
 
+async def run_migrations(pool, config=None) -> None:
+    """Migrate without applying the role contract, which the app never does.
+
+    For tests that need a schema before its roles, and for one migration.
+    """
+    async with pool.connection() as conn:
+        await lock_migrations(conn)
+        pending = await pending_migrations(conn)
+        await apply_migrations(conn, pending.values(), config)
+
+
 @timing_records.timed("provision_roles")
 async def provision_test_roles(pool) -> None:
     """Provision the real restricted roles on a freshly migrated test schema."""
@@ -531,8 +542,8 @@ async def provisioned_role_pools(pool):
     """Real control and runtime pools for one block, then closed.
 
     A stand-in for app.application_roles.application_role_pools() in tests
-    that are not about it: that validates the role contract on every new
-    connection, which costs most of a second per test.
+    that are not about it: that validates the role contract three times, which
+    adds up over the suite.
     tests/test_application_roles_db.py covers the real pools.
     """
     try:

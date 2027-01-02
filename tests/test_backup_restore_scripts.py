@@ -1926,7 +1926,10 @@ def test_restore_success_exact_flags_and_manifest_mismatch_warning(tmp_path):
 
     env = restore_env(
         bin_dir, log_path,
+        FAKE_ARCHIVE_VERSION="7",
+        FAKE_IMAGE_VERSION="52",
         FAKE_SCHEMA_VERSION="7",
+        **V1_IMAGE,
         FAKE_STDIN_CAPTURE_RESTORE=str(load_capture),
     )
     result = run_script(restore_script, [str(archive)], tmp_path, env)
@@ -1948,7 +1951,7 @@ def test_restore_success_exact_flags_and_manifest_mismatch_warning(tmp_path):
     assert execs.index(analyze_calls[0]) > execs.index(load_calls[0])
 
     assert "Restored schema version: 7" in result.stdout
-    assert "manifest schema_version (8) does not match the restored database's schema_version (7)" in result.stderr
+    assert "manifest schema_version (8) does not match the archive's schema_version (7)" in result.stderr
 
 
 def test_restore_missing_schema_migrations_after_restore_is_warning_not_failure(tmp_path):

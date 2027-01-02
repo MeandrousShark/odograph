@@ -446,7 +446,7 @@ cleanup_restore_tmp() {
 }
 
 report_unfinished_restore() {
-    echo "error: data restored, but restricted-role reconstruction, security validation or signing out old sessions failed or did not finish. Keep the app stopped; restore into a fresh database with the matching application image." >&2
+    echo "error: data restored, but restricted-role reconstruction, migrations, security validation or signing out old sessions failed or did not finish. Keep the app stopped; restore into a fresh database with the matching application image." >&2
 }
 
 # The load runs in its own process group, so this also stops the runtime
@@ -687,8 +687,9 @@ fi
 owned_archive=0
 if toc_has schema:odograph_service; then
     owned_archive=1
-    # Use the matching app image as a one-off tool; never start its server or
-    # apply migrations while reconstructing the archived security contract.
+    # The app image as a one-off tool, never its server. This creates the
+    # cluster's roles, which the archive's policies name. Migrations and grants
+    # wait for finalize-restore, after the load.
     if ! $compose_cmd run --rm --no-deps -T app python -m app.application_roles prepare-restore; then
         echo "error: restricted role preparation failed; no archive SQL was applied. Use the application image matching this backup." >&2
         exit 1
@@ -758,15 +759,26 @@ if [ -z "$restored_version" ]; then
 fi
 echo "Restored schema version: $restored_version"
 
+recorded_version="${archive_version:-$restored_version}"
 manifest="${ARCHIVE}.manifest"
 if [ -f "$manifest" ]; then
     manifest_version="$(grep -m1 '^schema_version=' "$manifest" | cut -d= -f2-)"
-    # The database is the source of truth; a mismatch is worth flagging
-    # loudly but must not undo an already-committed restore.
-    if [ -n "$manifest_version" ] && [ "$manifest_version" != "$restored_version" ]; then
-        echo "WARNING: manifest schema_version ($manifest_version) does not match the restored database's schema_version ($restored_version)." >&2
+    # The archive's own record, since the restore may have migrated past it. A
+    # mismatch is worth flagging loudly but must not undo an already-committed
+    # restore.
+    if [ -n "$manifest_version" ] && [ "$manifest_version" != "$recorded_version" ]; then
+        echo "WARNING: manifest schema_version ($manifest_version) does not match the archive's schema_version ($recorded_version)." >&2
     fi
 fi
 
-echo "Restore complete. Next: start the exact application release that produced this backup (or the documented upgrade target) via: $compose_cmd up -d app"
-echo "That release's own startup migrations, if any, will run from here forward."
+if [ "$restored_version" != "$recorded_version" ]; then
+    echo "The restore migrated the database from schema version $recorded_version to $restored_version, so an older release refuses it."
+    echo "Restore complete. Next: start the release this restore used via: $compose_cmd up -d app"
+else
+    echo "Restore complete. Next: start the exact application release that produced this backup (or the documented upgrade target) via: $compose_cmd up -d app"
+    # An image older than the schema policy leaves the migrations to its start,
+    # and so does an archive from before the restricted roles.
+    if [ -z "${image_version:-}" ] || [ "$restored_version" -lt "$image_version" ]; then
+        echo "That release's own startup migrations, if any, will run from here forward."
+    fi
+fi

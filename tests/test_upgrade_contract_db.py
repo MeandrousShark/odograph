@@ -1,14 +1,11 @@
-"""Migrations after 026 must keep an upgraded installation's role contract.
+"""Upgrades from older schemas keep an installation's data and role contract.
 
-Startup applies pending migrations, then prepare_application_roles. Only a
-new installation or an explicit restore provisions grants and policies; an
-upgrade only validates them. A fresh-database test therefore cannot catch a
-later migration that adds a table without its own ownership, grants and
-policies, because provisioning covers it there. These tests replay the
-upgrade order instead: provision at an earlier schema, apply every later
-migration, then prepare again without provisioning. Schema 26 and 27
-installations were provisioned under the prepared contract, with row-level
-security disabled; migration 028 must activate it.
+The 1.x releases provisioned roles once and had each later migration carry its
+own grants and policies. These tests replay that order with the 1.x contract up
+to schema 52, where it must hold without provisioning again, and then let the
+app upgrade the result. Schema 26 and 27 installations were provisioned under
+the prepared contract, with row-level security disabled; migration 028 must
+activate it.
 """
 from __future__ import annotations
 
@@ -24,16 +21,13 @@ import pytest
 from psycopg import errors, sql
 
 import app.db as db_module
-from app import application_roles
-from app.application_roles import (
-    _load_state, prepare_application_roles,
-    validate_application_contract,
-)
-from app.db import MIGRATIONS_DIR, make_pool, run_migrations
+from app.application_roles import application_role_pools, prepare_application_roles
+from app.db import MIGRATIONS_DIR, make_pool
 from app.role_setup import RoleSetupError
 from app.account_context import CONTROL_ROLE, RUNTIME_ROLE
 from app.role_setup import BOOTSTRAP_ROLE
-from conftest import LATEST_SCHEMA_VERSION, drop_and_recreate_schema
+from conftest import run_migrations, LATEST_SCHEMA_VERSION, drop_and_recreate_schema
+from tests import contract_1x as application_roles
 from tests.historical_schema import (
     finalize_historical_restore, historical_role_pools, prepare_historical_roles, run_historical_migrations,
 )
@@ -268,50 +262,6 @@ def test_prepared_contract_without_activation_refuses_start_and_restore(monkeypa
         monkeypatch, PREPARED_SCHEMA, provisioned, upgraded, start_again))
 
 
-@PROVISIONED_SCHEMAS
-def test_table_added_without_its_contract_refuses_upgraded_start(monkeypatch, tmp_path, provisioned_schema):
-    async def start_again(pool):
-        # The probe table alone breaks the contract, and prepare_application_roles
-        # now surfaces that specific cause instead of a generic failure.
-        with pytest.raises(RoleSetupError, match="contract_probe"):
-            await prepare_application_roles(TEST_DB)
-        async with pool.connection() as conn:
-            await conn.execute("DROP TABLE contract_probe")
-            await validate_application_contract(conn, await _load_state(conn))
-
-    provisioned = _migration_dir(tmp_path, "provisioned", through=provisioned_schema)
-    upgraded = _migration_dir(
-        tmp_path, "upgraded", extra={"999_contract_probe.sql": "CREATE TABLE contract_probe(id int);"})
-    asyncio.run(_upgrade_after_provisioning(
-        monkeypatch, provisioned_schema, provisioned, upgraded, start_again))
-
-
-@pytest.mark.parametrize("omission,cause", [
-    ("grant", "function privilege: odograph_control public.resend_member_invitation"),
-    ("replacement", "function definition: public.bootstrap_first_account"),
-])
-def test_historical_upgrade_needs_forward_function_contract(monkeypatch, tmp_path, omission, cause):
-    async def start_again(pool):
-        with pytest.raises(RoleSetupError, match=cause):
-            await prepare_application_roles(TEST_DB)
-
-    if omission == "grant":
-        filename = "034_admin_invitations.sql"
-        original = (MIGRATIONS_DIR / filename).read_text()
-        statement = "GRANT EXECUTE ON FUNCTION public.resend_member_invitation(bigint,bigint,bigint,text) TO odograph_control;"
-        assert original.count(statement) == 1
-        changed = original.replace(statement, "")
-    else:
-        filename = "037_account_deletion.sql"
-        original = (MIGRATIONS_DIR / filename).read_text()
-        start = original.index("CREATE OR REPLACE FUNCTION public.bootstrap_first_account(")
-        end = original.index("REVOKE ALL ON FUNCTION public.bootstrap_first_account", start)
-        changed = original[:start] + original[end:]
-    provisioned = _migration_dir(tmp_path, "provisioned", through=PREPARED_SCHEMA)
-    upgraded = _migration_dir(tmp_path, "upgraded", extra={filename: changed})
-    asyncio.run(_upgrade_after_provisioning(monkeypatch, PREPARED_SCHEMA, provisioned, upgraded, start_again))
-
-
 def test_failed_029_rolls_back_objects_and_grants(monkeypatch, tmp_path):
     async def run():
         pool = make_pool(TEST_DB)
@@ -411,6 +361,7 @@ def test_storage_upgrade_keeps_contract_without_reprovisioning(monkeypatch, tmp_
                 raise AssertionError("upgrade must validate rather than provision")
 
             monkeypatch.setattr(application_roles, "_provision", forbidden_reprovision)
+            await prepare_historical_roles(TEST_DB)
             await prepare_application_roles(TEST_DB)
             async with pool.connection() as conn:
                 assert await (await conn.execute("SELECT public.storage_usage_consistent()")).fetchone() == (True,)
@@ -452,8 +403,9 @@ def test_geocode_upgrade_keeps_contract_without_reprovisioning(monkeypatch, tmp_
                 raise AssertionError("upgrade must validate rather than provision")
 
             monkeypatch.setattr(application_roles, "_provision", forbidden_reprovision)
+            await prepare_historical_roles(TEST_DB)
             await prepare_application_roles(TEST_DB)
-            async with application_roles.application_role_pools(TEST_DB) as roles:
+            async with application_role_pools(TEST_DB) as roles:
                 from app.account_context import AccountPool, AccountPrincipal
                 bound = AccountPool(roles.runtime, AccountPrincipal(41, True, 1))
                 async with bound.connection() as conn:
@@ -554,6 +506,7 @@ def test_warning_ack_upgrade_keeps_contract_without_reprovisioning(monkeypatch, 
                 raise AssertionError("upgrade must validate rather than provision")
 
             monkeypatch.setattr(application_roles, "_provision", forbidden_reprovision)
+            await prepare_historical_roles(TEST_DB)
             await prepare_application_roles(TEST_DB)
             async with pool.connection() as conn:
                 assert await (await conn.execute(
@@ -569,7 +522,7 @@ def test_warning_ack_upgrade_keeps_contract_without_reprovisioning(monkeypatch, 
                     "SELECT actual_bytes,reserved_bytes,raw_bytes,enhancement_bytes "
                     "FROM account_usage WHERE account_id=41")).fetchone() == before
                 assert await (await conn.execute("SELECT public.storage_usage_consistent()")).fetchone() == (True,)
-            async with application_roles.application_role_pools(TEST_DB) as roles:
+            async with application_role_pools(TEST_DB) as roles:
                 from app.account_context import AccountPool, AccountPrincipal
                 bound = AccountPool(roles.runtime, AccountPrincipal(41, True, 1))
                 async with bound.connection() as conn:
@@ -615,8 +568,9 @@ def test_api_grant_upgrade_keeps_contract_without_reprovisioning(monkeypatch, tm
                 raise AssertionError("upgrade must validate rather than provision")
 
             monkeypatch.setattr(application_roles, "_provision", forbidden_reprovision)
+            await prepare_historical_roles(TEST_DB)
             await prepare_application_roles(TEST_DB)
-            async with application_roles.application_role_pools(TEST_DB) as roles:
+            async with application_role_pools(TEST_DB) as roles:
                 async with roles.control.connection() as conn:
                     issued = await create_grant(conn, 41, 1, "Phone")
                     assert (await authenticate_access_token(conn, issued.access_token)).account_id == 41
@@ -665,9 +619,10 @@ def test_mobile_authorization_upgrade_keeps_contract_without_reprovisioning(monk
                 raise AssertionError("upgrade must validate rather than provision")
 
             monkeypatch.setattr(application_roles, "_provision", forbidden_reprovision)
+            await prepare_historical_roles(TEST_DB)
             await prepare_application_roles(TEST_DB)
             request, code = "a" * 64, "b" * 64
-            async with application_roles.application_role_pools(TEST_DB) as roles:
+            async with application_role_pools(TEST_DB) as roles:
                 async with roles.control.connection() as conn:
                     assert (await (await conn.execute(
                         "SELECT public.mobile_authorization_start(%s,NULL,'odograph-ios',"
@@ -736,8 +691,9 @@ def test_api_grant_list_upgrade_keeps_contract_without_reprovisioning(monkeypatc
                 raise AssertionError("upgrade must validate rather than provision")
 
             monkeypatch.setattr(application_roles, "_provision", forbidden_reprovision)
+            await prepare_historical_roles(TEST_DB)
             await prepare_application_roles(TEST_DB)
-            async with application_roles.application_role_pools(TEST_DB) as roles:
+            async with application_role_pools(TEST_DB) as roles:
                 async with roles.control.connection() as conn:
                     rows = await (await conn.execute(
                         "SELECT result_public_id,result_device_label,result_last_used_at "
@@ -797,6 +753,7 @@ def test_create_idempotency_upgrade_keeps_contract_without_reprovisioning(monkey
                 raise AssertionError("upgrade must validate rather than provision")
 
             monkeypatch.setattr(application_roles, "_provision", forbidden_reprovision)
+            await prepare_historical_roles(TEST_DB)
             await prepare_application_roles(TEST_DB)
             async with pool.connection() as conn:
                 for table, row_id in (("trips", trip_id), ("expenses", expense_id)):
@@ -812,7 +769,7 @@ def test_create_idempotency_upgrade_keeps_contract_without_reprovisioning(monkey
             insert = ("INSERT INTO trips(account_id,device,source,started_at,ended_at,distance_m,"
                       "idempotency_key,idempotency_digest) VALUES(%s,'manual','manual',"
                       "'2026-07-02T10:00Z','2026-07-02T11:00Z',100,%s,%s)")
-            async with application_roles.application_role_pools(TEST_DB) as roles:
+            async with application_role_pools(TEST_DB) as roles:
                 owner = AccountPool(roles.runtime, AccountPrincipal(43, True, 1))
                 other = AccountPool(roles.runtime, AccountPrincipal(44, True, 1))
                 async with owner.connection() as conn:

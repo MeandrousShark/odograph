@@ -62,7 +62,7 @@ ACCOUNT_CONTEXT_EXPRESSION = (
 
 # Database role contract. The application process connects as one of the
 # two restricted roles and never as the owner; see
-# scripts/sql/provision_roles.sql and docs/configuration.md.
+# app/application_roles.py and docs/configuration.md.
 MIGRATE_ROLE = "odograph_migrate"
 CONTROL_ROLE = "odograph_control"
 RUNTIME_ROLE = "odograph_runtime"

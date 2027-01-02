@@ -13,9 +13,9 @@ from psycopg.conninfo import make_conninfo
 from app import application_roles
 from app.account_context import AccountPool, AccountPrincipal
 from app.accounts import create_admin
-from app.db import make_pool, run_migrations
+from app.db import make_pool
 from app.role_setup import ALL_ROLES, RoleSetupError
-from conftest import full_schema_reset, reset_db
+from conftest import run_migrations, full_schema_reset, reset_db
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
 # Cases leave the first database's roles unprovisioned or refused; the
@@ -71,12 +71,12 @@ def test_fresh_second_migration_does_not_claim_first_installation_roles():
                 assert await (await conn.execute(
                     "SELECT has_table_privilege('odograph_control','public.invitations','SELECT'), "
                     "has_function_privilege('odograph_control',"
-                    "'public.issue_member_invitation(bigint,text,text)','EXECUTE')")).fetchone() == (False, False)
+                    "'public.issue_member_invitation(bigint,bigint,text,text)','EXECUTE')")).fetchone() == (False, False)
                 assert await (await conn.execute(
                     "SELECT to_regclass('odograph_service.managed_role_state')")).fetchone() == (None,)
                 # Accounting objects must also wait for guarded initial role
                 # provisioning, even when another database already has roles.
-                for table in application_roles.STORAGE_TABLES + application_roles.GEOCODE_TABLES:
+                for table in ("account_usage", "device_storage_envelopes", "geocode_retry", "geocode_discovery"):
                     assert (await (await conn.execute(
                         "SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid=%s::regclass",
                         ("public." + table,),

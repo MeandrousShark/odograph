@@ -7,16 +7,15 @@ import os
 import pytest
 from psycopg import errors, sql
 
-from app import application_roles
 from app.account_context import AccountPool, AccountPrincipal
 from app.accounts import create_admin
 from app.application_roles import (
-    MIGRATE_ROLE, OWNED_TABLES, STORAGE_FUNCTIONS, STORAGE_TABLES,
-    application_role_pools, finalize_application_restore, prepare_application_roles,
-    validate_application_contract,
+    MIGRATE_ROLE, OWNED_TABLES, finalize_application_restore, prepare_application_roles,
+    tables_of, validate_application_contract,
 )
 from app.role_setup import RoleSetupError
 from app.tracking import create_device
+from tests.contract_1x import STORAGE_FUNCTIONS, STORAGE_TABLES
 from tests.test_application_roles_db import _scenario
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
@@ -85,7 +84,7 @@ def test_managed_definer_owner_can_write_all_charged_rows_under_forced_rls():
             assert await (await conn.execute(
                 "SELECT rolbypassrls FROM pg_roles WHERE rolname=%s", (MIGRATE_ROLE,)
             )).fetchone() == (False,)
-            for table in OWNED_TABLES + application_roles.PROTECTED_TABLES:
+            for table in tables_of("owned", "protected"):
                 assert await (await conn.execute(
                     "SELECT roles,cmd,qual,with_check FROM pg_policies "
                     "WHERE schemaname='public' AND tablename=%s AND policyname='migration_writer'", (table,)
@@ -144,10 +143,6 @@ def test_counter_drift_refuses_startup_and_explicit_restore_reconciles():
     ("DROP TRIGGER storage_avatar_change ON public.accounts;"
      "CREATE TRIGGER storage_avatar_change AFTER UPDATE ON public.accounts "
      "FOR EACH ROW EXECUTE FUNCTION public.storage_avatar_change()", "storage trigger definition"),
-    ("CREATE OR REPLACE FUNCTION public.storage_apply_statement() RETURNS trigger "
-     "LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp "
-     "AS $body$ BEGIN RETURN NULL; END $body$", "function definition"),
-    ("ALTER FUNCTION public.storage_charge_points(public.points) VOLATILE", "function definition"),
     ("DROP TRIGGER storage_charge_update ON public.points;"
      "CREATE TRIGGER storage_charge_update AFTER UPDATE ON public.points "
      "REFERENCING OLD TABLE AS wrong_old NEW TABLE AS wrong_new "
@@ -226,7 +221,7 @@ def test_real_account_purge_cascades_protected_usage_and_envelopes():
                 verified_password_hash="unused-test-hash",
             ) == "purged"
         async with owner.connection() as conn:
-            for table in STORAGE_TABLES + OWNED_TABLES + application_roles.GEOCODE_PROTECTED_TABLES:
+            for table in tables_of("owned", "protected"):
                 assert await (await conn.execute(sql.SQL(
                     "SELECT count(*) FROM {} WHERE account_id=73"
                 ).format(sql.Identifier(table)))).fetchone() == (0,)

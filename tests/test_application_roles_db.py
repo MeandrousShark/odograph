@@ -15,8 +15,7 @@ from app import application_roles
 from app.account_context import CONTROL_ROLE, RUNTIME_ROLE, AccountPool, AccountPrincipal, account_id
 from app.accounts import create_admin
 from app.application_roles import (
-    CONTROL_TABLES, OWNED_TABLES, PROTECTED_TABLES, REFERENCE_TABLES, TABLES, application_role_pools,
-    prepare_application_roles, validate_application_contract,
+    TABLES, application_role_pools, contract_entries, prepare_application_roles, validate_application_contract,
 )
 from app.account_work import _lease_connection
 from app.capacity import AdmissionManager
@@ -26,7 +25,7 @@ from conftest import provisioned_role_pools, reset_db
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(not TEST_DB, reason="requires disposable PostGIS")
-RLS_TABLES = OWNED_TABLES + PROTECTED_TABLES
+RLS_TABLES = tuple(table for table, entry in contract_entries().items() if entry.policies is not None)
 
 
 async def _scenario(callback, *, live_pools=False, url=TEST_DB):
@@ -38,8 +37,8 @@ async def _scenario(callback, *, live_pools=False, url=TEST_DB):
         async with owner.connection() as conn:
             await conn.execute("DROP SCHEMA IF EXISTS odograph_service CASCADE")
         state = await prepare_application_roles(url)
-        # The live pools validate the contract on every new connection, about
-        # a second per case; only the case about them pays for that.
+        # Opening live pools validates the contract again; only the cases about
+        # them pay for that.
         role_pools = application_role_pools(url) if live_pools else provisioned_role_pools(owner)
         async with role_pools as pools:
             await callback(owner, pools, state)
@@ -110,9 +109,7 @@ def test_activated_validator_rejects_policy_or_activation_drift():
      "OWNER TO odograph_bootstrap", "public.assert_import_account_exclusive"),
     ("GRANT EXECUTE ON FUNCTION public.assert_import_account_exclusive(bigint,bigint) "
      "TO odograph_control", "function privilege: odograph_control public.assert_import_account_exclusive"),
-    ("CREATE OR REPLACE FUNCTION public.assert_import_account_exclusive(account bigint, version bigint) "
-     "RETURNS void LANGUAGE plpgsql SECURITY DEFINER "
-     "SET search_path = pg_catalog, pg_temp AS $body$ BEGIN RETURN; END $body$",
+    ("ALTER FUNCTION public.assert_import_account_exclusive(bigint,bigint) SECURITY INVOKER",
      "function definition: public.assert_import_account_exclusive"),
 ])
 def test_import_admission_function_contract_rejects_drift(statement, cause):
@@ -196,35 +193,26 @@ def test_outsider_acl_and_missing_function_refuse_restore():
     asyncio.run(_scenario(check))
 
 
-LEGACY_ISSUE = "public.issue_member_invitation(bigint,text,text)"
-
-
-def test_restore_revokes_default_execute_on_the_superseded_invitation_function():
-    # A --no-privileges restore recreates the function migration 034
-    # superseded with no ACL, so PUBLIC gets PostgreSQL's default EXECUTE.
+def test_restore_revokes_the_default_execute_on_a_function_outside_the_contract():
+    # A load without privileges gives everyone PostgreSQL's default right to
+    # execute each function, also one the contract does not name.
     async def check(owner, pools, state):
         async with owner.connection() as conn:
-            await conn.execute("CREATE ROLE contract_outsider NOLOGIN")
-            await conn.execute("UPDATE pg_catalog.pg_proc SET proacl=NULL WHERE oid=to_regprocedure(%s)",
-                               (LEGACY_ISSUE,))
+            await conn.execute("CREATE FUNCTION public.stray() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'")
         try:
+            with pytest.raises(RoleSetupError, match=r"extra security-definer function: \['stray\(\)'\]"):
+                await prepare_application_roles(TEST_DB)
             await application_roles.finalize_application_restore(TEST_DB)
             async with owner.connection() as conn:
-                cur = await conn.execute(
-                    "SELECT r,has_function_privilege(r,to_regprocedure(%s),'EXECUTE') FROM unnest(%s::text[]) r",
-                    (LEGACY_ISSUE, ["odograph_control", "odograph_runtime", "contract_outsider"]))
-                assert dict(await cur.fetchall()) == {
-                    "odograph_control": False, "odograph_runtime": False, "contract_outsider": False}
-            for pool in (pools.control, pools.runtime):
-                async with pool.connection() as restricted:
-                    await validate_application_contract(restricted, state)
+                assert await (await conn.execute(
+                    "SELECT has_function_privilege('odograph_control','public.stray()','EXECUTE'),"
+                    "has_function_privilege('odograph_runtime','public.stray()','EXECUTE'),"
+                    "has_function_privilege('public.stray()','EXECUTE')")).fetchone() == (False, False, True)
             # Repeating the restore stays a no-op.
             await application_roles.finalize_application_restore(TEST_DB)
         finally:
             async with owner.connection() as conn:
-                await conn.execute(sql.SQL("REVOKE ALL ON FUNCTION {} FROM PUBLIC,odograph_control,odograph_runtime")
-                                   .format(sql.SQL(LEGACY_ISSUE)))
-                await conn.execute("DROP ROLE contract_outsider")
+                await conn.execute("DROP FUNCTION public.stray()")
     asyncio.run(_scenario(check))
 
 
@@ -233,7 +221,7 @@ def test_provisioning_failure_stays_generic_without_leaking_the_cause(monkeypatc
     async def broken_provision(conn):
         raise RuntimeError("scram-secret-should-never-leak")
 
-    monkeypatch.setattr(application_roles, "_provision", broken_provision)
+    monkeypatch.setattr(application_roles, "_apply_contract", broken_provision)
 
     async def run():
         owner = make_pool(TEST_DB)
@@ -321,7 +309,7 @@ def test_validator_names_each_rls_table_missing_enable_or_force():
 def test_validator_names_rls_on_each_control_or_reference_table():
     async def check(owner, pools, state):
         async with owner.connection() as conn:
-            for table in CONTROL_TABLES + REFERENCE_TABLES:
+            for table in sorted(set(TABLES) - set(RLS_TABLES)):
                 for change in ("ENABLE ROW LEVEL SECURITY", "FORCE ROW LEVEL SECURITY"):
                     with pytest.raises(RoleSetupError, match=rf"relation ownership or RLS flags: \['{table}'\]$"):
                         async with conn.transaction(force_rollback=True):

@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 import pathlib
 import re
-from contextlib import asynccontextmanager
 
 from psycopg_pool import AsyncConnectionPool
 
@@ -34,9 +33,9 @@ MIGRATION_FILENAME_RE = re.compile(r"^\d+_")
 #   901407        EMAIL_DIGEST_ADVISORY_LOCK_KEY: email digest runs
 #                 (app/email_digest.py).
 #   901408        RUN_MIGRATIONS_ADVISORY_LOCK_KEY: one migration runner at a
-#                 time (run_migrations below).
+#                 time (lock_migrations below). Setup takes it before 901409.
 #   901409        ROLE_SETUP_ADVISORY_LOCK_KEY: application role setup and
-#                 contract checks (app/role_setup.py, app/application_roles.py).
+#                 contract checks (app/application_roles.py).
 #   -account_id   Per-account work lease, always negative so it cannot meet a
 #                 positive key. Held shared by external and report account work
 #                 (app/account_work.py: transaction-scoped, and session-scoped
@@ -195,6 +194,19 @@ class SchemaDamagedError(SchemaRefusedError):
         )
 
 
+class SchemaPendingError(SchemaRefusedError):
+    """A command met a database that this release has yet to migrate."""
+
+    status = "behind"
+
+    def __init__(self, missing: int):
+        self.missing = missing
+        super().__init__(
+            f"the database does not have migration {missing} yet, which this release applies "
+            "when the app starts. Start the app once, then run this command again"
+        )
+
+
 def _migration_version(path: pathlib.Path) -> int:
     return int(path.name.split("_", 1)[0])
 
@@ -273,25 +285,22 @@ async def check_database_schema(conn) -> None:
         check_ledger(applied)
 
 
-@asynccontextmanager
-async def migration_connection(pool: AsyncConnectionPool):
-    """One transaction that may migrate, alone among all processes."""
-    async with pool.connection() as conn:
-        await check_migration_role(conn)
-        # Transaction-scoped, not session-scoped `pg_advisory_lock`: it
-        # releases automatically on commit *or* rollback, so a migration
-        # that fails mid-loop can never leave the lock held and wedge every
-        # later process's startup (same reasoning as app/detector/runner.py's
-        # detector lock docstring). Blocking, not try-lock, because two
-        # app processes starting simultaneously must both come up correctly:
-        # the second blocks here until the first's transaction commits, then
-        # finds every migration already recorded in schema_migrations below
-        # and applies none, rather than racing the version check and
-        # double-applying one.
-        await conn.execute(
-            "SELECT pg_advisory_xact_lock(%s)", (RUN_MIGRATIONS_ADVISORY_LOCK_KEY,)
-        )
-        yield conn
+async def lock_migrations(conn) -> None:
+    """Let this transaction migrate, alone among all processes."""
+    await check_migration_role(conn)
+    # Transaction-scoped, not session-scoped `pg_advisory_lock`: it
+    # releases automatically on commit *or* rollback, so a migration
+    # that fails mid-loop can never leave the lock held and wedge every
+    # later process's startup (same reasoning as app/detector/runner.py's
+    # detector lock docstring). Blocking, not try-lock, because two
+    # app processes starting simultaneously must both come up correctly:
+    # the second blocks here until the first's transaction commits, then
+    # finds every migration already recorded in schema_migrations
+    # and applies none, rather than racing the version check and
+    # double-applying one.
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(%s)", (RUN_MIGRATIONS_ADVISORY_LOCK_KEY,)
+    )
 
 
 async def _create_ledger(conn) -> None:
@@ -301,19 +310,35 @@ async def _create_ledger(conn) -> None:
     )
 
 
-async def apply_migrations(conn, paths, config=None) -> None:
-    """Apply every migration in `paths` that is not recorded yet.
-
-    The plain step behind run_migrations, which first refuses a database this
-    release does not support.
-    """
-    await _create_ledger(conn)
-    cur = await conn.execute("SELECT version FROM schema_migrations")
+async def unapplied_migrations(conn) -> dict[int, pathlib.Path]:
+    """{version: path} of every known migration the database lacks, in order."""
+    cur = await conn.execute("SELECT version FROM public.schema_migrations")
     applied = {row[0] for row in await cur.fetchall()}
+    return {version: path for path in migration_paths()
+            if (version := _migration_version(path)) not in applied}
+
+
+async def pending_migrations(conn) -> dict[int, pathlib.Path]:
+    """The migrations to apply now, in a transaction that holds the lock.
+
+    Refuses a database this release does not support. An empty one gets its
+    ledger here.
+    """
+    await check_database_schema(conn)
+    # A restore run by hand does not take the migration lock, so it may have
+    # committed tables since that check. Check again before migrating a ledger.
+    await _create_ledger(conn)
+    cur = await conn.execute("SELECT EXISTS (SELECT 1 FROM schema_migrations)")
+    if (await cur.fetchone())[0]:
+        check_ledger(await read_ledger(conn))
+    return await unapplied_migrations(conn)
+
+
+async def apply_migrations(conn, paths, config=None) -> None:
+    """Apply each migration and record it. The role contract comes after, in
+    the same transaction (app/application_roles.py, setup_database)."""
     for path in paths:
         version = _migration_version(path)
-        if version in applied:
-            continue
         log.info("applying migration %s", path.name)
         if version == 26:
             from app.ownership import preflight_ownership
@@ -325,16 +350,3 @@ async def apply_migrations(conn, paths, config=None) -> None:
         await conn.execute(
             "INSERT INTO schema_migrations (version) VALUES (%s)", (version,)
         )
-
-
-async def run_migrations(pool: AsyncConnectionPool, config=None) -> None:
-    paths = migration_paths()
-    async with migration_connection(pool) as conn:
-        await check_database_schema(conn)
-        # A restore does not take the migration lock, so it may have committed
-        # tables since that check. Check again before migrating a ledger.
-        await _create_ledger(conn)
-        cur = await conn.execute("SELECT EXISTS (SELECT 1 FROM schema_migrations)")
-        if (await cur.fetchone())[0]:
-            check_ledger(await read_ledger(conn))
-        await apply_migrations(conn, paths, config)

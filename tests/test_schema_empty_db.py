@@ -17,10 +17,10 @@ import app.db as db_module
 from app.config import Config
 from app.db import (
     SchemaDamagedError, SchemaTooOldError, SchemaUnversionedError, known_migrations, make_pool,
-    read_ledger, run_migrations,
+    read_ledger,
 )
 from app.main import create_app
-from conftest import drop_and_recreate_schema
+from conftest import run_migrations, drop_and_recreate_schema
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
 pytestmark = [
