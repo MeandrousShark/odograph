@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from app.db import SCHEMA_FLOOR, SchemaRefusedError, check_ledger
+from app.db import FIRST_2_0_MIGRATION, SCHEMA_FLOOR, SchemaRefusedError, check_ledger
 from tests.ledger_cases import LEDGER_CASES, TO_52
 
 
@@ -240,6 +240,10 @@ case "$cmd" in
                     *pg_roles*)
                         printf '%s\n' "${FAKE_BACKUP_PRIVILEGE:-full-instance}"
                         exit 0
+                        ;;
+                    *"version <> ALL"*)
+                        printf '%s\n' "${FAKE_ADDED_VERSIONS:-}"
+                        exit "${FAKE_ADDED_EXIT:-0}"
                         ;;
                     *schema_migrations*)
                         code="${FAKE_SCHEMA_QUERY_EXIT:-0}"
@@ -2321,6 +2325,61 @@ def test_restore_accepts_a_supported_archive_with_its_ledger_in_any_order(tmp_pa
     assert result.returncode == 0, result.stderr
     assert "Archive schema version 100 is supported by the app image (newest 100)" in result.stdout
     assert not any("odograph-newest-migration" in line for line in log)
+
+
+ROLE_SETUP_SIGNS = {
+    "policy": "4; 3256 1 POLICY public trips account_isolation odograph_migrate",
+    "owner": "4; 1259 1 TABLE public trips odograph_migrate",
+}
+
+
+@pytest.mark.parametrize(
+    ("version", "entry"), [(100, ""), *((52, entry) for entry in ROLE_SETUP_SIGNS.values())],
+    ids=["migrated-by-2.0", *ROLE_SETUP_SIGNS],
+)
+def test_restore_refuses_an_archive_that_lost_its_role_state(tmp_path, version, entry):
+    versions = [*sorted(TO_52), *([100] if version == 100 else [])]
+    result, log = _restore_case(
+        tmp_path, FAKE_TOC_CONTENT=f"{LEDGER_TOC}\n{entry}", FAKE_ARCHIVE_VERSIONS=" ".join(map(str, versions)),
+        **_policy(*sorted(TO_52), 100),
+    )
+
+    assert result.returncode == 1
+    assert "lacks the managed role state" in result.stderr and "Nothing was changed" in result.stderr
+    _assert_nothing_touched(log)
+
+
+@pytest.mark.parametrize("image", ["current", "1.x"])
+def test_restore_still_accepts_a_1x_archive_that_never_had_roles(tmp_path, image):
+    policy = _policy(*sorted(TO_52), 100) if image == "current" else {"FAKE_IMAGE_VERSION": "52", **V1_IMAGE}
+    toc = LEDGER_TOC + "\n4; 1259 1 TABLE public trips mileage\n5; 0 0 ROW SECURITY public trips mileage"
+    result, log = _restore_case(tmp_path, FAKE_TOC_CONTENT=toc, FAKE_SCHEMA_VERSION="52", **policy)
+
+    assert result.returncode == 0, result.stderr
+    assert "startup migrations, if any, will run" in result.stdout or image == "1.x"
+    assert not any("finalize-restore" in line for line in log)
+
+
+def test_restore_and_the_app_agree_on_the_first_2_0_migration():
+    source = (REPO_ROOT / "scripts" / "restore_database.sh").read_text()
+    assert re.findall(r"^FIRST_2_0_MIGRATION=(\d+)$", source, re.M) == [str(FIRST_2_0_MIGRATION)]
+
+
+@pytest.mark.parametrize(
+    ("added", "answer", "migrated"), [("53", "0", True), ("", "0", False), ("", "1", False)],
+    ids=["lower-number", "nothing", "unreadable"],
+)
+def test_restore_guidance_follows_the_set_of_migrations(tmp_path, added, answer, migrated):
+    result, _ = _restore_case(
+        tmp_path, FAKE_TOC_CONTENT=OWNED_TOC, FAKE_SCHEMA_VERSION="100", FAKE_ADDED_VERSIONS=added,
+        FAKE_ADDED_EXIT=answer, FAKE_ARCHIVE_VERSIONS=" ".join(map(str, (*sorted(TO_52), 100))),
+        **_policy(*sorted(TO_52), 53, 100),
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert ("start the release this restore used" in result.stdout) == migrated
+    assert ("exact application release that produced this backup" in result.stdout) != migrated
+    assert ("applied migration 53" in result.stdout) == migrated
 
 
 def test_restore_and_the_app_classify_every_ledger_alike(tmp_path):

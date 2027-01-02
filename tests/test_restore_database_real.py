@@ -711,6 +711,60 @@ def test_an_archive_of_the_same_schema_announces_no_later_migration(tmp_path, se
     assert "migrated the database" not in result.stdout and "startup migrations" not in result.stdout
 
 
+def test_a_restore_that_applies_a_lower_number_says_that_it_migrated(tmp_path, server, accounts_dump):
+    newer = tmp_path / "image-migrations"
+    shutil.copytree(MIGRATIONS_DIR, newer)
+    (newer / "053_late.sql").write_text("-- migration-class: additive\n")
+    server.recreate()
+
+    result = _restore(tmp_path, server, accounts_dump[0], IMAGE_MIGRATIONS=str(newer))
+
+    assert result.returncode == 0, result.stderr
+    assert f"Restored schema version: {NEWEST_MIGRATION}" in result.stdout
+    assert "The restore applied migration 53" in result.stdout
+    assert "start the release this restore used" in result.stdout
+
+
+@pytest.mark.parametrize("dump", ["accounts_dump", "older_dump"], ids=["2.0", "1.x"])
+def test_an_archive_that_lost_its_role_state_is_refused_before_anything_changes(tmp_path, server, dump, request):
+    archive = request.getfixturevalue(dump)[0]
+    server.recreate()
+    _podman("exec", "-i", server.container, "pg_restore", "-U", "mileage", "-d", "mileage",
+            "--exit-on-error", stdin=archive)
+    lost = _archive(server, "--exclude-schema=odograph_service")
+    server.recreate()
+    before = _cluster_state(server)
+
+    result = _restore(tmp_path, server, lost)
+
+    assert result.returncode == 1
+    assert "lacks the managed role state" in result.stderr and "Nothing was changed" in result.stderr
+    assert server.relations() == "0"
+    assert _cluster_state(server) == before
+
+
+def test_an_archive_of_a_1x_database_that_never_had_roles_is_set_up_by_the_next_start(tmp_path, server):
+    async def migrate():
+        pool = make_pool(server.url)
+        await pool.open(wait=True)
+        try:
+            await run_historical_migrations(pool)
+        finally:
+            await pool.close()
+
+    server.recreate()
+    asyncio.run(migrate())
+    archive = _archive(server)
+    server.recreate()
+
+    result = _restore(tmp_path, server, archive)
+
+    assert result.returncode == 0, result.stderr
+    assert "startup migrations, if any, will run" in result.stdout
+    asyncio.run(prepare_application_roles(server.url))
+    assert server.sql("SELECT max(version) FROM schema_migrations") == NEWEST_MIGRATION
+
+
 def test_a_migration_that_fails_after_the_load_needs_a_fresh_database(tmp_path, server, older_dump):
     archive, account_ids = older_dump
     newer = tmp_path / "image-migrations"

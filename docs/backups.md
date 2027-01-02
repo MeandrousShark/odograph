@@ -110,7 +110,9 @@ and refuses a database that already holds application data. It checks the
 archive's `.sha256` first, which must sit beside it. Before changing anything
 it refuses an archive from a release newer than the installed one. 2.0 also
 refuses one from before 1.9.1 ([Upgrading to 2.0](upgrading.md#upgrading-to-20))
-and one whose record of migrations is missing or damaged. The data loads in one transaction. It then
+and one whose record of migrations is missing or damaged, or that lacks the
+`odograph_service` schema although its roles had been set up. The data loads in
+one transaction. It then
 recreates the restricted roles, runs any migrations the release adds and
 validates the security contract, and prints the restored schema version. Once
 it has migrated the data, an older release refuses the database. Do not let a
