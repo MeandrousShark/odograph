@@ -25,6 +25,16 @@ reproduced here.
 - A database or backup is also refused when it has a migration this release
   does not know, a damaged record of migrations, or data but no such record.
   The message says which, and what to do.
+- An upgrade sets the database roles' rights in the same transaction as its
+  migrations, so a failure in either leaves the database unchanged. It first
+  refuses a database whose roles or tables were changed by hand.
+- `scripts/restore_database.sh` runs the release's migrations as part of the
+  restore instead of leaving them to the next start.
+- The validation of the database roles runs at startup and every hour, no
+  longer on every new connection. A mismatch found while the app runs makes
+  `/healthz` fail and stops the process.
+- Maintenance commands such as `python -m app.manage_account` refuse a database
+  that has yet to be upgraded and say to start the app first.
 - **Portable JSON exports must come from 1.9.1 or later.** To use an older
   one, import it into an empty account on the newest 1.x release and export it
   again there. An export from a newer release is refused with the advice to

@@ -205,9 +205,10 @@ an install the rehearsal cannot run on.
 
 ## What happens on its own
 
-- **Migrations** run at startup in one transaction. A failed migration rolls
-  back completely, so the database is unchanged: read the error, fix the
-  cause, and start again or go back to the previous image. A migration that
+- **Migrations** run at startup in one transaction, together with the
+  database roles' rights. A failure in either rolls back completely, so the
+  database is unchanged: read the error, fix the cause, and start again or go
+  back to the previous image. A migration that
   commits is permanent; there are no down migrations.
 - **Databases a release does not support are refused** before anything
   changes. Since 1.0, an image refuses to start against a database a newer
