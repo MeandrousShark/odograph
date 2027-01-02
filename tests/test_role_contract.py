@@ -82,10 +82,13 @@ RIGHTS_STATEMENT = re.compile(
 # BEGIN, END and ABORT end or open one only outside a function body or DO block.
 TRANSACTION_STATEMENT = re.compile(
     r"(?:^|;|\b(?:BEGIN|THEN|ELSE|LOOP)\b)\s*(COMMIT|ROLLBACK|START\s+TRANSACTION|SAVEPOINT|RELEASE|"
-    r"PREPARE\s+TRANSACTION)\b", re.I)
+    r"PREPARE\s+TRANSACTION|SET\s+(?:(?:LOCAL|SESSION)\s+)?TRANSACTION|SET\s+SESSION\s+CHARACTERISTICS)\b", re.I)
 TOP_LEVEL_TRANSACTION = re.compile(r"(?:^|;)\s*(BEGIN|END|ABORT)\b", re.I)
+BLOCK_COMMENT = r"/\*(?:(?!/\*|\*/).)*\*/"
+for _ in range(3):  # comments nest
+    BLOCK_COMMENT = rf"/\*(?:(?!/\*|\*/).|{BLOCK_COMMENT})*\*/"
 SQL_TOKEN = re.compile(
-    r"--[^\n]*|/\*.*?\*/|\b[eE]'(?:[^'\\]|\\.|'')*'|'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\""
+    r"--[^\n]*|" + BLOCK_COMMENT + r"|\b[eE]'(?:[^'\\]|\\.|'')*'|'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\""
     r"|(?P<tag>\$(?:[A-Za-z_]\w*)?\$)(?P<body>.*?)(?P=tag)", re.S)
 # Quoted text that runs: dynamic SQL, and a quoted body of a DO block or function.
 RUNS_QUOTED_TEXT = re.compile(
@@ -172,7 +175,7 @@ def test_a_rights_statement_in_a_migration_is_refused(statement):
 
 def test_words_about_rights_in_comments_and_text_are_not_statements():
     assert _rights_statements(
-        "-- GRANT nothing\n/* REVOKE\nall */ UPDATE public.trips SET notes = 'GRANT it', purpose = 'it''s -- REVOKE';\n"
+        "-- GRANT nothing\n/* REVOKE\nall */ /* a /* nested */ GRANT */ UPDATE public.trips SET notes = 'GRANT it', purpose = 'it''s -- REVOKE';\n"
         "ALTER TABLE public.trips ADD COLUMN owner text, ADD COLUMN granted boolean;\n"
         "CREATE TRIGGER t BEFORE INSERT ON public.trips EXECUTE FUNCTION public.f();") == []
 
@@ -181,6 +184,10 @@ def test_words_about_rights_in_comments_and_text_are_not_statements():
     "COMMIT;", "commit and chain;", "ROLLBACK;", "BEGIN;", "START TRANSACTION;", "END;", "ABORT;",
     "SAVEPOINT s;", "RELEASE s;", "ROLLBACK TO s;", "PREPARE TRANSACTION 'x';",
     "SELECT 1; /* now */ COMMIT;",
+    "SET TRANSACTION READ ONLY;",
+    "SET LOCAL TRANSACTION ISOLATION LEVEL SERIALIZABLE;",
+    "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;",
+    "DO $$ BEGIN SET TRANSACTION READ ONLY; END $$;",
     "DO $$ BEGIN PERFORM 1; COMMIT; END $$;",
     "DO $$ BEGIN IF true THEN ROLLBACK; END IF; END $$;",
 ])
@@ -194,6 +201,7 @@ def test_transaction_control_in_a_migration_is_refused(statement):
     "CREATE FUNCTION public.f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END;",
     "CREATE TEMP TABLE t (id int) ON COMMIT DROP;",
     "-- COMMIT;\nSELECT '; COMMIT;';",
+    "SET LOCAL lock_timeout = '5s';",
 ])
 def test_blocks_and_text_are_not_transaction_control(statement):
     assert _transaction_statements(statement) == []
