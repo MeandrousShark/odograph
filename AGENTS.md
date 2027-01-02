@@ -81,11 +81,13 @@ The guides in `docs/` are for people running an instance. Keep them short:
   that migrates applies it in the same transaction, and a start that does not
   only validates it, so drift is refused and never repaired. A new table needs
   its line in `TABLES`, and a new function its line in `FUNCTIONS`. A migration
-  from 100 on has no ownership, policy or grant statement. A change to
-  `scripts/sql` ships with a migration of its own, which may be only its
-  header. `tests/test_role_contract.py` enforces these rules. A migration that
-  changes what the contract says of an existing table also lists the table's
-  earlier entry in `EARLIER_ENTRIES`.
+  from 100 on has no ownership, policy, grant or transaction statement. A
+  change to `scripts/sql` ships with a migration of its own, which may be only
+  its header. A function that a migration drops moves to `RETIRED_FUNCTIONS`.
+  `tests/test_role_contract.py` enforces these rules, but only a review can
+  catch a changed row in its list of file digests. A migration that changes
+  what the contract says of an existing table also lists the table's earlier
+  entry in `EARLIER_ENTRIES`.
 - A migration from 045 on starts with `-- migration-class: <class>`, one of
   `additive` (adds objects or nullable/defaulted columns only), `rewrite`
   (changes existing rows or constraints, keeps supported data) or

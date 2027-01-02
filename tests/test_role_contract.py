@@ -8,16 +8,16 @@ import pytest
 
 from app import application_roles as roles
 from app.account_context import CONTROL_ROLE, MIGRATE_ROLE, RUNTIME_ROLE
-from app.db import MIGRATIONS_DIR, known_migrations
+from app.db import FIRST_2_0_MIGRATION, MIGRATIONS_DIR, known_migrations
 from app.role_setup import BOOTSTRAP_ROLE
 
-FIRST_2_0 = 100
 ROLES = {CONTROL_ROLE, MIGRATE_ROLE, RUNTIME_ROLE, BOOTSTRAP_ROLE}
 
 # One row per migration that ships a change to scripts/sql, with the digest of
 # the files as that migration left them. An upgraded install installs the files
 # only when it migrates, so a change needs a migration of its own, which may be
-# a header alone. Add a row; never edit one.
+# a header alone. Add a row; never edit one. The test cannot tell an edited row
+# from a correct one, so a review must refuse any change to an existing row.
 FUNCTION_FILE_DIGESTS = (
     (52, "8226cf87dae782c5cb1b5601dd468f50a247b7048aa9511c5749c5c0e4fc5b81"),
 )
@@ -61,26 +61,84 @@ def test_a_changed_function_file_ships_with_a_migration(tmp_path):
     assert _function_file_problem((*FUNCTION_FILE_DIGESTS, (53, changed)), changed, known | {53}) is None
 
 
+def test_two_migrations_cannot_have_one_number(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.db.MIGRATIONS_DIR", tmp_path)
+    for name in ("100_a.sql", "101_b.sql"):
+        (tmp_path / name).write_text("SELECT 1;")
+    assert known_migrations() == {100, 101}
+    # Without the same zeros in front, the names do not sort together.
+    (tmp_path / "0100_c.sql").write_text("SELECT 1;")
+    with pytest.raises(ValueError, match="'0100_c.sql' and '100_a.sql' have the same number"):
+        known_migrations()
+
+
 # Ownership, policies and grants belong to the contract, which the app applies
 # after the migrations. In a migration they would be a second source for them.
 RIGHTS_STATEMENT = re.compile(
     r"\b(?:GRANT|REVOKE|OWNER\s+TO|(?:CREATE|ALTER|DROP)\s+POLICY|ROW\s+LEVEL\s+SECURITY|"
     r"(?:REASSIGN|DROP)\s+OWNED|(?:CREATE|ALTER|DROP)\s+(?:ROLE|USER|GROUP)|AUTHORIZATION|"
     r"SET\s+(?:(?:LOCAL|SESSION)\s+)?ROLE)\b", re.I)
-SQL_TOKEN = re.compile(r"--[^\n]*|/\*.*?\*/|'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"", re.S)
+# A migration shares its transaction with the others and with the contract.
+# BEGIN, END and ABORT end or open one only outside a function body or DO block.
+TRANSACTION_STATEMENT = re.compile(
+    r"(?:^|;|\b(?:BEGIN|THEN|ELSE|LOOP)\b)\s*(COMMIT|ROLLBACK|START\s+TRANSACTION|SAVEPOINT|RELEASE|"
+    r"PREPARE\s+TRANSACTION)\b", re.I)
+TOP_LEVEL_TRANSACTION = re.compile(r"(?:^|;)\s*(BEGIN|END|ABORT)\b", re.I)
+SQL_TOKEN = re.compile(
+    r"--[^\n]*|/\*.*?\*/|\b[eE]'(?:[^'\\]|\\.|'')*'|'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\""
+    r"|(?P<tag>\$(?:[A-Za-z_]\w*)?\$)(?P<body>.*?)(?P=tag)", re.S)
+# Quoted text that runs: dynamic SQL, and a quoted body of a DO block or function.
+RUNS_QUOTED_TEXT = re.compile(
+    r"\bEXECUTE\b(?!\s+(?:FUNCTION|PROCEDURE)\b)|\b(?:DO|AS)\s+(?:LANGUAGE\s+\w+\s+)?''", re.I)
+
+
+def _statements(text: str) -> tuple[str, list[str], list[str]]:
+    """The text without comments, quoted text and dollar-quoted bodies, then the
+    bodies, treated alike, then the quoted text."""
+    bodies, quoted = [], []
+
+    def replace(token):
+        value = token.group()
+        if value.startswith(("--", "/*")):
+            return " "
+        if token["tag"]:
+            top, inner, inner_quoted = _statements(token["body"])
+            bodies.extend((top, *inner))
+            quoted.extend(inner_quoted)
+            return "$$"
+        if not value.startswith('"'):
+            quoted.append(value)
+        return "''"
+
+    return SQL_TOKEN.sub(replace, text), bodies, quoted
 
 
 def _rights_statements(text: str) -> list[str]:
     """Statements about rights, outside comments and quoted text. The body of a
-    dollar-quoted block counts, since a DO block can run them."""
-    code = SQL_TOKEN.sub(lambda token: " " if token.group()[0] in "-/" else "''", text)
-    return RIGHTS_STATEMENT.findall(code)
+    dollar-quoted block counts, since a DO block can run them. In a migration
+    that runs quoted text anywhere, all its quoted text counts: the text may
+    reach EXECUTE through a variable."""
+    top, bodies, quoted = _statements(text)
+    code = [top, *bodies]
+    if any(RUNS_QUOTED_TEXT.search(part) for part in code):
+        code += quoted
+    return [found for part in code for found in RIGHTS_STATEMENT.findall(part)]
 
 
-def test_2_0_migrations_carry_no_ownership_policy_or_grant():
-    paths = [path for path in MIGRATIONS_DIR.glob("*.sql") if int(path.name.split("_", 1)[0]) >= FIRST_2_0]
+def _transaction_statements(text: str) -> list[str]:
+    top, bodies, _ = _statements(text)
+    # The body of an SQL-standard function is not quoted.
+    top = re.sub(r"\bBEGIN\s+ATOMIC\b.*?;\s*END\b", " ", top, flags=re.I | re.S)
+    return TOP_LEVEL_TRANSACTION.findall(top) + [
+        found for part in (top, *bodies) for found in TRANSACTION_STATEMENT.findall(part)]
+
+
+@pytest.mark.parametrize("statements", [_rights_statements, _transaction_statements])
+def test_2_0_migrations_carry_no_rights_or_transaction_statement(statements):
+    paths = [path for path in MIGRATIONS_DIR.glob("*.sql")
+             if int(path.name.split("_", 1)[0]) >= FIRST_2_0_MIGRATION]
     assert paths
-    assert {path.name: found for path in paths if (found := _rights_statements(path.read_text()))} == {}
+    assert {path.name: found for path in paths if (found := statements(path.read_text()))} == {}
 
 
 @pytest.mark.parametrize("statement", [
@@ -99,6 +157,14 @@ def test_2_0_migrations_carry_no_ownership_policy_or_grant():
     "SET LOCAL ROLE odograph_migrate;",
     "DO $$ BEGIN GRANT SELECT ON public.trips TO odograph_runtime; END $$;",
     "SELECT '--'; GRANT SELECT ON public.trips TO odograph_runtime;",
+    "DO $$ BEGIN EXECUTE 'GRANT SELECT ON public.trips TO odograph_runtime'; END $$;",
+    "DO $$ BEGIN EXECUTE format('ALTER TABLE %I OWNER TO odograph_migrate', 'trips'); END $$;",
+    "DO $a$ DECLARE s text := 'DROP POLICY p ON public.trips'; BEGIN EXECUTE s; END $a$;",
+    "DO $$ BEGIN EXECUTE $q$GRANT SELECT ON public.trips TO odograph_runtime$q$; END $$;",
+    "DO $$ BEGIN EXECUTE E'-- it\\'s\nGRANT SELECT ON public.trips TO odograph_runtime'; END $$;",
+    "DO 'BEGIN GRANT SELECT ON public.trips TO odograph_runtime; END';",
+    "DO LANGUAGE plpgsql 'BEGIN GRANT SELECT ON public.trips TO odograph_runtime; END';",
+    "CREATE FUNCTION public.f() RETURNS void LANGUAGE sql AS 'GRANT SELECT ON public.trips TO PUBLIC';",
 ])
 def test_a_rights_statement_in_a_migration_is_refused(statement):
     assert _rights_statements("-- migration-class: additive\n" + statement)
@@ -107,7 +173,39 @@ def test_a_rights_statement_in_a_migration_is_refused(statement):
 def test_words_about_rights_in_comments_and_text_are_not_statements():
     assert _rights_statements(
         "-- GRANT nothing\n/* REVOKE\nall */ UPDATE public.trips SET notes = 'GRANT it', purpose = 'it''s -- REVOKE';\n"
-        "ALTER TABLE public.trips ADD COLUMN owner text, ADD COLUMN granted boolean;") == []
+        "ALTER TABLE public.trips ADD COLUMN owner text, ADD COLUMN granted boolean;\n"
+        "CREATE TRIGGER t BEFORE INSERT ON public.trips EXECUTE FUNCTION public.f();") == []
+
+
+@pytest.mark.parametrize("statement", [
+    "COMMIT;", "commit and chain;", "ROLLBACK;", "BEGIN;", "START TRANSACTION;", "END;", "ABORT;",
+    "SAVEPOINT s;", "RELEASE s;", "ROLLBACK TO s;", "PREPARE TRANSACTION 'x';",
+    "SELECT 1; /* now */ COMMIT;",
+    "DO $$ BEGIN PERFORM 1; COMMIT; END $$;",
+    "DO $$ BEGIN IF true THEN ROLLBACK; END IF; END $$;",
+])
+def test_transaction_control_in_a_migration_is_refused(statement):
+    assert _transaction_statements("-- migration-class: additive\n" + statement)
+
+
+@pytest.mark.parametrize("statement", [
+    "DO $$ BEGIN PERFORM 1; BEGIN PERFORM 2; EXCEPTION WHEN others THEN NULL; END; END $$;",
+    "CREATE FUNCTION public.f() RETURNS int LANGUAGE plpgsql AS $body$ BEGIN RETURN CASE WHEN true THEN 1 END; END; $body$;",
+    "CREATE FUNCTION public.f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END;",
+    "CREATE TEMP TABLE t (id int) ON COMMIT DROP;",
+    "-- COMMIT;\nSELECT '; COMMIT;';",
+])
+def test_blocks_and_text_are_not_transaction_control(statement):
+    assert _transaction_statements(statement) == []
+
+
+def test_a_function_that_a_migration_drops_stays_retired():
+    dropped = {
+        re.sub(r"\s", "", signature) for path in MIGRATIONS_DIR.glob("*.sql")
+        if int(path.name.split("_", 1)[0]) >= FIRST_2_0_MIGRATION
+        for signature in re.findall(
+            r"DROP\s+FUNCTION\s+(?:IF\s+EXISTS\s+)?([\w.]+\s*\([^)]*\))", _statements(path.read_text())[0], re.I)}
+    assert dropped and dropped - set(roles.FUNCTIONS) == set(roles.RETIRED_FUNCTIONS)
 
 
 def test_every_exception_names_a_registered_table():

@@ -221,6 +221,12 @@ def migration_paths() -> list[pathlib.Path]:
                 f"migration filename {path.name!r} does not start with a "
                 "numeric NNN_ prefix"
             )
+    by_version: dict[int, pathlib.Path] = {}
+    for path in paths:
+        # The ledger has one row per number, so the second would be skipped.
+        other = by_version.setdefault(_migration_version(path), path)
+        if other is not path:
+            raise ValueError(f"migrations {other.name!r} and {path.name!r} have the same number")
     return paths
 
 
