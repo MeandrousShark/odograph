@@ -460,6 +460,19 @@ def test_a_database_that_lost_its_role_state_is_refused_unchanged(monkeypatch, t
     _run(check)
 
 
+def test_only_a_database_without_the_whole_schema_is_sent_to_a_1x_release():
+    """1.x creates the schema, so it fails on one that is still there."""
+    async def check(pool):
+        await _schema_52(pool)
+        await _execute(pool, "DROP TABLE odograph_service.managed_role_state")
+        with pytest.raises(roles.RoleStateMissingError, match="Restore a backup$"):
+            await prepare_application_roles(TEST_DB)
+        await _execute(pool, "DROP SCHEMA odograph_service CASCADE")
+        with pytest.raises(roles.RoleStateMissingError, match="start the newest 1.x release"):
+            await prepare_application_roles(TEST_DB)
+    _run(check)
+
+
 def test_a_migrated_2_0_database_without_any_sign_of_its_roles_is_refused():
     async def check(pool):
         await prepare_application_roles(TEST_DB)

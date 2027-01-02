@@ -381,14 +381,13 @@ class ContractMismatch(RoleSetupError):
 
 
 class RoleStateMissingError(RoleSetupError):
-    def __init__(self, migrated_by_2_0: bool):
+    def __init__(self, repaired_by_1x: bool):
         remedy = "Restore a backup"
-        if not migrated_by_2_0:
-            # Every 1.x start sets up the roles of a database without them.
+        if repaired_by_1x:
             remedy += ", or start the newest 1.x release on this database once and then upgrade again"
         super().__init__(
             "the database has been set up before, but its managed role state (schema odograph_service) is "
-            f"missing. Nothing was changed. {remedy}")
+            f"missing or incomplete. Nothing was changed. {remedy}")
 
 
 def _require_contract(ok: bool, cause: str) -> None:
@@ -947,7 +946,9 @@ async def _check_new_install(conn) -> None:
         "OR EXISTS (SELECT 1 FROM pg_class WHERE relnamespace='public'::regnamespace "
         "AND relkind IN ('r','p','v','m','f') AND pg_get_userbyid(relowner)=ANY(%s))", (list(ALL_ROLES),))
     if migrated or (await cur.fetchone())[0]:
-        raise RoleStateMissingError(migrated)
+        # A 1.x start sets up the roles again, but fails if the schema exists.
+        cur = await conn.execute("SELECT to_regnamespace('odograph_service') IS NULL")
+        raise RoleStateMissingError(not migrated and (await cur.fetchone())[0])
 
 
 async def _create_role_state(conn) -> None:
