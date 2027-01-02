@@ -12,8 +12,9 @@ from app.worker import RUN_SKIPPED, PokeSweepWorker
 log = logging.getLogger(__name__)
 
 CHECK_INTERVAL_S = 3600
-# For one role, waiting for its connection included. Below the 5 s a request
-# waits for a pooled connection, so one that waits for this check still gets it.
+# When the check of one role stops, waiting for its connection included. Below
+# the 5 s a request waits for a pooled connection. Giving the connection back can
+# take longer if the server does not answer the cancel request.
 CHECK_TIMEOUT_S = 3
 MISMATCH = "database role contract mismatch"
 
