@@ -2872,7 +2872,7 @@ def test_step_7a_applies_the_rate_correction_in_both_branches(
         "verify_detector_reprocess() { :; }; verify_defaulted_additions() { :; }; wait_for_pg_ready() { :; }\n"
         "detector_lock_key_of() { echo 1; }; hold_detector_lock() { :; }; detector_lock_is_held() { :; }\n"
         "release_detector_lock() { :; }; replay_detector() { :; }; assert_seeded_edits() { :; }\n"
-        "start_candidate_app() { :; }; assert_running_app_image() { :; }; step7_sign_ins() { :; }; assert_replay_covered() { :; }\n"
+        "remove_stopped_app() { :; }; start_candidate_app() { :; }; assert_running_app_image() { :; }; step7_sign_ins() { :; }; assert_replay_covered() { :; }\n"
         'capture_manifest() { cp "$SCRATCH/candidate-rows.txt" "$2"; }\n'
         f"{step_7a}}}\nstep7_upgrade",
     )
