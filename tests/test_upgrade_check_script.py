@@ -288,6 +288,17 @@ case "${1-}" in
         ;;
     up)
         printf '%s\n' "${PWD##*/}" > "$FAKE_PROJECT_FILE"
+        # podman-compose 1.3.0 also starts the database with the app. It replaces
+        # one from another checkout, which Podman refuses while an app depends on it.
+        case "${0##*/} $original " in
+            "podman-compose "*|*" db "*)
+                if [ ! -f "$FAKE_DB_CONTAINER" ]; then
+                    printf 'db-of-%s\n' "$PWD" > "$FAKE_DB_CONTAINER"
+                elif [ "${0##*/}" = podman-compose ] && [ ! -f "$FAKE_APP_CONTAINER" ]; then
+                    printf 'db-of-%s\n' "$PWD" > "$FAKE_DB_CONTAINER"
+                fi
+                ;;
+        esac
         case " $original " in
             *" db "*)
                 if [ -n "${FAKE_DB_EVENTS:-}" ]; then
@@ -322,6 +333,7 @@ case "${1-}" in
                     fi
                 fi
                 : > "$FAKE_APP_CONTAINER.running"
+                case "$PWD:${FAKE_APP_FAULT:-}" in */cand/*:database-replaced) echo new-db > "$FAKE_DB_CONTAINER" ;; esac
                 if [ -n "${FAKE_INSTALL_CAPTURE:-}" ]; then
                     cat compose.yaml .env > "$FAKE_INSTALL_CAPTURE-$side"
                 fi
@@ -341,7 +353,7 @@ case "${1-}" in
         exit "${FAKE_UP_EXIT:-42}"
         ;;
     down)
-        rm -f "$FAKE_APP_CONTAINER" "$FAKE_APP_CONTAINER.running"
+        rm -f "$FAKE_APP_CONTAINER" "$FAKE_APP_CONTAINER.running" "$FAKE_DB_CONTAINER"
         ;;
     stop)
         rm -f "$FAKE_APP_CONTAINER.running"
@@ -571,13 +583,19 @@ esac
 _RUNTIME_PREFLIGHT = r"""
 if [ "${1-}" = ps ]; then
     case "$*" in
+        *label=com.docker.compose.oneoff=True)
+            [ "${FAKE_APP_FAULT:-}" != one-off ] || echo one-off-container; exit 0 ;;
+        *label=com.docker.compose.service=app)
+            [ "${FAKE_APP_FAULT:-}" != one-off ] || echo one-off-container ;;
+    esac
+    case "$*" in
         "ps -q "*label=com.docker.compose.service=app)
             [ ! -f "$FAKE_APP_CONTAINER.running" ] || echo app-container; exit 0 ;;
         "ps -aq "*label=com.docker.compose.service=app)
             [ ! -f "$FAKE_APP_CONTAINER" ] || echo app-container; exit 0 ;;
     esac
     case "$*" in *label=com.docker.compose.service=db*) ;; *) exit 98;; esac
-    printf '%s\n' db-container
+    cat "$FAKE_DB_CONTAINER"
     exit 0
 fi
 # A container and an image both answer with the identity of the image's name.
@@ -833,6 +851,7 @@ def _run(
         "FAKE_SIGNUP_EMAIL": str(tmp_path / "signup-email"),
         "FAKE_VERSION_READS": str(tmp_path / "version-reads"),
         "FAKE_APP_IMAGE": str(tmp_path / "app-image"),
+        "FAKE_DB_CONTAINER": str(tmp_path / "db-container"),
         "FAKE_APP_CONTAINER": str(tmp_path / "app-container"),
         "FAKE_CHECKED_IMAGE": str(tmp_path / "checked-image"),
         "FAKE_SPENT_TOKENS": str(tmp_path / "spent-tokens"),
@@ -2359,9 +2378,31 @@ def test_every_switch_of_the_app_removes_the_old_container_and_checks_the_new_on
     lines = log.read_text().splitlines()
     # Everywhere else the whole project was taken down before.
     [removed] = [i for i, line in enumerate(lines) if line == f"runtime|{frontend}|rm app-container"]
-    later = next(line for line in lines[removed:] if line.startswith("compose|"))
-    assert "/cand/" in later and later.endswith("--no-deps app")
+    # Before the candidate's database, which its removal can let Compose replace.
+    database, *_, app = [line for line in lines[removed:] if line.startswith("compose|") and " up " in line][:2]
+    assert "/cand/" in database and database.endswith(" up -d db")
+    assert "/cand/" in app and app.endswith("--no-deps app")
     assert not any("--force-recreate" in line for line in lines)
+
+
+def test_drill_fails_when_the_candidate_app_start_replaces_the_database(tmp_path):
+    repo, base_ref, candidate_ref = _install_repo(tmp_path, modern_auth=True)
+    result, _, _, _ = _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref], tmp_path,
+        fail_up=False, modern_auth=True, extra_env={"FAKE_APP_FAULT": "database-replaced"})
+
+    assert result.returncode != 0
+    assert "[FAIL] step 7: starting the candidate app replaced the database container" in result.stderr
+
+
+def test_drill_leaves_one_off_app_containers_alone(tmp_path):
+    repo, base_ref, candidate_ref = _install_repo(tmp_path, modern_auth=True)
+    result, log, _, _ = _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref], tmp_path,
+        fail_up=False, modern_auth=True, extra_env={"FAKE_APP_FAULT": "one-off"})
+
+    assert result.returncode == 0, result.stderr
+    assert "rm one-off-container" not in log.read_text()
 
 
 @pytest.mark.parametrize("images", _PUBLISHED)

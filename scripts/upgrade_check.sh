@@ -285,10 +285,27 @@ compose_base() {
     (cd "$BASE_DIR" && $compose_cmd "${files[@]}" "$@")
 }
 
-# Prints the project's app containers. Takes -q for the running ones or -aq.
+# Prints the project's app containers, without those of "compose run". Takes -q
+# for the running ones or -aq. Not every Compose labels a one-off container.
 app_containers() {
-    "$runtime" ps "$1" --filter "label=com.docker.compose.project=$PROJECT" \
-        --filter label=com.docker.compose.service=app
+    local filters=(--filter "label=com.docker.compose.project=$PROJECT" --filter label=com.docker.compose.service=app)
+    local one_off all
+    one_off="$("$runtime" ps -aq "${filters[@]}" --filter label=com.docker.compose.oneoff=True)" || return 1
+    all="$("$runtime" ps "$1" "${filters[@]}")" || return 1
+    awk 'NR == FNR { one_off[$0] = 1; next } $0 != "" && !($0 in one_off)' <(printf '%s\n' "$one_off") - <<< "$all"
+}
+
+# Prints the one running db container. Both Compose frontends label services;
+# podman-compose ps has no service filter.
+db_container() {
+    local id
+    id="$("$runtime" ps -q --filter "label=com.docker.compose.project=$PROJECT" \
+        --filter label=com.docker.compose.service=db)" || return 1
+    if [ -z "$id" ] || [ "$(wc -l <<< "$id")" -ne 1 ]; then
+        echo "error: expected exactly one running db container for project '$PROJECT'" >&2
+        return 1
+    fi
+    printf '%s\n' "$id"
 }
 
 # Docker Compose can start the other side's stopped container again although
@@ -314,14 +331,20 @@ start_base_app() {
 
 # The candidate's database is up by now and holds the drill's detector lock, so
 # starting the app must not touch it. podman-compose 1.3.0 accepts --no-deps
-# but ignores it; there the running database simply stays.
+# but ignores it. There an "up" from another checkout replaces the database,
+# unless an app container still depends on it. So the step removes the old app
+# before it starts the candidate's database, and the lock comes after that.
 start_candidate_app() {
-    remove_stopped_app
+    local step="$1" before after
+    before="$(db_container)" || step_fail "$step: could not identify the database container"
     if [ -n "$CANDIDATE_IMAGE" ]; then
         compose_cand up -d --no-build --no-deps app
     else
         compose_cand up -d --build --no-deps app
     fi
+    after="$(db_container)" || step_fail "$step: could not identify the database container after the candidate app started"
+    [ "$before" = "$after" ] \
+        || step_fail "$step: starting the candidate app replaced the database container ($before -> $after)"
 }
 
 # Same rule as compose_base above: each side keeps its own file set stable for
@@ -1914,13 +1937,7 @@ assert_same_database_identity() {
 
 capture_db_image_identity() {
     local outfile="$2" container_id image_id
-    # Both Compose frontends label services; podman-compose ps has no service filter.
-    container_id="$($runtime ps -q --filter "label=com.docker.compose.project=$PROJECT" \
-        --filter label=com.docker.compose.service=db)" || return 1
-    if [ -z "$container_id" ] || [ "$(printf '%s\n' "$container_id" | wc -l | tr -d '[:space:]')" -ne 1 ]; then
-        echo "error: expected exactly one running db container for project '$PROJECT'" >&2
-        return 1
-    fi
+    container_id="$(db_container)" || return 1
     image_id="$($runtime inspect --format '{{.Image}}' "$container_id" | tr -d '[:space:]')" || return 1
     [ -n "$image_id" ] || {
         echo "error: no db image identity was returned for container '$container_id'" >&2
@@ -2514,6 +2531,7 @@ step7_upgrade() {
         swap) step7_database_image_swap ;;
         *)
             compose_base stop app
+            remove_stopped_app
             # Some Compose frontends recreate the db container for the other
             # checkout, which has to happen before the lock is taken in it.
             compose_cand up -d db || step_fail "step 7: db did not start for the candidate"
@@ -2527,7 +2545,7 @@ step7_upgrade() {
     if [ "$IMAGE_ONLY" -eq 1 ]; then
         assert_image_only_install
     fi
-    start_candidate_app
+    start_candidate_app "step 7"
     wait_for_healthz 120 || step_fail "step 7: candidate app did not become healthy"
     assert_running_app_image "step 7" "$CAND_DIR" "candidate"
 
@@ -2681,6 +2699,7 @@ step8_rollback() {
 step9_restore_into_candidate() {
     local expected v lock_key
     compose_base down
+    remove_stopped_app
     remove_stamp_volumes
     compose_cand up -d db || step_fail "step 9: db did not start for the fresh candidate install"
     wait_for_pg_ready "$CAND_DIR" 180 || step_fail "step 9: fresh candidate db did not become ready"
@@ -2694,7 +2713,7 @@ step9_restore_into_candidate() {
         || step_fail "step 9: could not read DETECTOR_ADVISORY_LOCK_KEY from the candidate app/db.py"
     hold_detector_lock "$lock_key" \
         || step_fail "step 9: could not hold the detector lock before the candidate starts"
-    start_candidate_app
+    start_candidate_app "step 9"
     wait_for_healthz 120 || step_fail "step 9: candidate app did not become healthy on the restored archive"
     assert_running_app_image "step 9" "$CAND_DIR" "candidate"
     expected="$(candidate_versions)" \
