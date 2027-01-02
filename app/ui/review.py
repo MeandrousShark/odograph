@@ -15,7 +15,6 @@ from app.trip_writes import (
     ManualTripValidationError,
     lock_trip,
     update_locked_trip,
-    update_trip,
 )
 from app.vehicles import list_vehicles
 
@@ -29,6 +28,7 @@ from app.ui._common import (
     _url_with_filters,
     parse_date_range,
     set_review_count,
+    single_line_value,
 )
 from app.ui.trips import _apply_human_tag, _delete_trip_in, _trip_position
 
@@ -84,12 +84,15 @@ async def _fetch_review_card(
     }
 
 
-def _posted_unedited(stored: str | None) -> str:
-    """What a browser posts back for a stored text value nobody edited. The
-    card shows it in a single-line input, which drops line breaks and keeps
-    every other character, surrounding spaces included.
+def _edited_text(stored: dict, purpose: str, notes: str) -> dict[str, str]:
+    """The card's purpose and notes, without one nobody edited. Stored text
+    can hold spaces and line breaks this form would not save (an import keeps
+    text as supplied), so writing an untouched value back would change it.
     """
-    return (stored or "").replace("\r", "").replace("\n", "")
+    return {
+        name: submitted for name, submitted in (("purpose", purpose), ("notes", notes))
+        if submitted != single_line_value(stored[name])
+    }
 
 
 async def _save_card_fields(
@@ -98,16 +101,13 @@ async def _save_card_fields(
     """Save the card's fields that differ from the stored trip, for the two
     actions that leave it unclassified. Returns whether a row was written.
 
-    Stored text can hold spaces and line breaks this form would not save (an
-    import keeps text as supplied), so a purpose or notes value is left out
-    unless it was edited. Comparing under the row lock keeps these actions
-    authoritative over a field save that was in flight.
+    Comparing under the row lock keeps these actions authoritative over a
+    field save that was in flight.
     """
     stored = await lock_trip(conn, trip_id)
-    changes: dict[str, object] = {"vehicle_id": vehicle_id, "exclusion": exclusion}
-    for name, submitted in (("purpose", purpose), ("notes", notes)):
-        if submitted != _posted_unedited(stored[name]):
-            changes[name] = submitted
+    changes: dict[str, object] = {
+        "vehicle_id": vehicle_id, "exclusion": exclusion, **_edited_text(stored, purpose, notes),
+    }
     try:
         return await update_locked_trip(conn, trip_id, stored, changes)
     except ManualTripValidationError:
@@ -281,12 +281,13 @@ def register(router: APIRouter) -> None:
                 position = await _trip_position(conn, trip_id)
                 if position is None:
                     raise HTTPException(status_code=404, detail="No such trip")
+                stored = await lock_trip(conn, trip_id)
                 # Review sets 'human' even when the stored category already
                 # matches (a stale card), as tagging always has.
                 try:
-                    await update_trip(conn, trip_id, {
-                        "category": category, "purpose": purpose, "notes": notes_value,
-                        "vehicle_id": _parse_vehicle_form(vehicle_value), "exclusion": exclusion,
+                    await update_locked_trip(conn, trip_id, stored, {
+                        "category": category, "vehicle_id": _parse_vehicle_form(vehicle_value),
+                        "exclusion": exclusion, **_edited_text(stored, purpose, notes_value),
                     }, write_unchanged=True, force_human=True)
                 except ManualTripValidationError:
                     raise HTTPException(status_code=400, detail="No such vehicle")

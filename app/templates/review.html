@@ -73,7 +73,6 @@
       path: path,
       kind: kind,
       target: detail.target,
-      swap: detail.requestConfig && detail.requestConfig.swapOverride,
       xhr: null,
     };
     // Undo is issued against document.body with explicit values, so it has
@@ -120,6 +119,7 @@
     if (reviewWriteCoordinator.active() !== entry) return;
     if (entry.kind === 'advance' || entry.kind === 'undo') setReviewWriteLock(false);
     var following = reviewWriteCoordinator.settle(entry);
+    updateReviewUndoButton();
     if (following) deferReviewWrite(following);
   }
 
@@ -131,6 +131,7 @@
       // those detached requests instead of leaving the coordinator busy.
       if (!reviewWriteSourceIsLive(next)) {
         next = reviewWriteCoordinator.skip();
+        updateReviewUndoButton();
         continue;
       }
       reviewWriteReplay = next;
@@ -141,17 +142,24 @@
         options.target = next.kind === 'undo' && next.target.id === 'review-card'
           ? '#review-card' : next.target;
       }
-      if (next.swap) options.swap = next.swap;
+      // Every other write takes its swap from its own element. Undo's source
+      // is the body, which has none.
+      if (next.kind === 'undo') options.swap = 'outerHTML';
       if (next.values) options.values = next.values;
       var request = htmx.ajax('POST', next.path, options);
-      // A validation halt can resolve htmx.ajax without emitting
-      // htmx:beforeRequest or htmx:afterRequest. Do not leave the lane held
-      // if that happens before a request has an XHR.
+      // htmx can settle this promise without emitting htmx:beforeRequest or
+      // htmx:afterRequest, on a validation halt or a bad target. Do not leave
+      // the lane or an Undo held if that happens before a request has an
+      // XHR, nor the marker, which would let the next press of the same
+      // control skip the queue. A failed request rejects it after its events.
       if (request && typeof request.then === 'function') {
-        request.then(function () {
+        var finish = function () {
+          if (reviewWriteReplay === next) reviewWriteReplay = null;
           if (reviewWriteCoordinator.active() !== next || next.xhr !== null) return;
+          if (next.kind === 'undo') undoRequestInFlight = null;
           releaseReviewWrite(next);
-        });
+        };
+        request.then(finish, finish);
       }
       return;
     }
@@ -174,6 +182,7 @@
       if (sameReviewWrite(active, entry)) {
         active.xhr = detail.xhr;
         if (reviewWriteCoordinator.isInputLocked()) setReviewWriteLock(true);
+        updateReviewUndoButton();
       }
       Promise.resolve().then(function () {
         if (!e.defaultPrevented || reviewWriteCoordinator.active() !== active) return;
@@ -183,10 +192,12 @@
     }
     if (!reviewWriteCoordinator.offer(entry)) {
       e.preventDefault();
+      updateReviewUndoButton();
       return;
     }
     entry.xhr = detail.xhr;
     if (reviewWriteCoordinator.isInputLocked()) setReviewWriteLock(true);
+    updateReviewUndoButton();
     Promise.resolve().then(function () {
       if (!e.defaultPrevented || reviewWriteCoordinator.active() !== entry) return;
       releaseReviewWrite(entry);
@@ -215,7 +226,9 @@
 
   function updateReviewUndoButton() {
     var button = document.getElementById('review-undo');
-    if (button) button.disabled = !lastReviewAction || !!undoRequestInFlight;
+    if (button) {
+      button.disabled = !lastReviewAction || !!undoRequestInFlight || reviewWriteCoordinator.hasAdvance();
+    }
   }
 
   function updateReviewNextButton() {
@@ -314,6 +327,9 @@
 
   function triggerReviewUndo() {
     if (!lastReviewAction || undoRequestInFlight) return;
+    // A Next, Skip or delete that is sent or waiting is about to change what
+    // the last action is.
+    if (reviewWriteCoordinator.hasAdvance()) return;
     var action = lastReviewAction;
     undoRequestInFlight = action;
     updateReviewUndoButton();

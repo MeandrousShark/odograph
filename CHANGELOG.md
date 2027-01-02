@@ -34,6 +34,24 @@ reproduced here.
   highlighted while they filter. Progress and success messages are announced
   to screen readers without being shown; errors stay visible.
 
+### Fixed
+
+- Next on Review keeps a purpose or note you did not edit exactly as stored,
+  instead of dropping its line breaks and outer spaces.
+- Saving a trip's edit form does the same, so it no longer marks the trip as
+  tagged by you when only spaces around its purpose differed.
+- Undo Last on Review, pressed while a field was still saving, no longer shows
+  a card inside the card.
+- Undo Last is disabled while a Next, Skip or delete is waiting or being sent,
+  so it cannot undo the action before it.
+- On Review, a press of Next or Skip always waits for a save in progress. One
+  that the browser had stopped earlier could make the next press skip the wait.
+- A manual trip dated at the very start or end of the calendar gets an error
+  instead of a server error, and an overnight trip's end is checked for clock
+  changes on the day it falls on.
+- Shutdown no longer hangs in a rare case where the last security email had just
+  finished sending.
+
 ## [1.10.0] - 2026-12-27
 
 This release adds no migration and keeps 1.9.1's database image, so from

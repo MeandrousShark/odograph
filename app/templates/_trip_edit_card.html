@@ -133,7 +133,10 @@
         {{ field_error(errors, 'purpose', 'edit-purpose', trip.id) }}
       </label>
       <label class="trip-edit-notes">Notes
-        <textarea name="notes" rows="3">{{ values.notes }}</textarea>
+        {# HTML drops one line break right after the tag, so this one keeps a
+           note's own leading line break. #}
+        <textarea name="notes" rows="3">
+{{ values.notes }}</textarea>
       </label>
     </div>
     <div class="trip-edit-actions">
