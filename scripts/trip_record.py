@@ -42,7 +42,9 @@ Every field a person can set on a trip or a linked expense is compared, with
 the trip's distances. Left out are what the app works out for itself (geometry,
 gaps, snapping state, detector version), row times, whether a person or a rule
 set the category, and dismissed warnings. Expenses on no trip appear only in
-the figures.
+the figures. Percentages and headline money are recorded as the text 1.x
+reports hold, whatever type the app under test stores, so captures from 1.x and
+2.0 compare.
 
 The files hold personal data. DIR and the files must belong to the user running
 this and be closed to everyone else, and none may be a link. Links in the path
@@ -56,6 +58,7 @@ database is older than any this script reads.
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
 import re
@@ -161,9 +164,33 @@ SET LOCAL datestyle = 'ISO';
 SET LOCAL extra_float_digits = 1;
 """
 
+
+def summary_row(cells):
+    """One Summary row's values, without trailing blanks. 2.0 stores some figures as formatted
+    numbers where 1.x stored text, so those are written as 1.x wrote them."""
+    from decimal import Decimal
+
+    while cells and cells[-1].value is None:
+        cells = cells[:-1]
+    # A headline figure sits alone beside its label. 1.x wrote table money as numbers.
+    headline = len(cells) == 2
+    values = []
+    for cell in cells:
+        value = cell.value
+        if isinstance(value, (int, float)):
+            if cell.number_format == "0.0%":
+                # 1.x rounded the headline share as a float and a table's share as a decimal.
+                percent = value * 100 if headline else Decimal(repr(float(value))) * 100
+                value = f"{percent:.1f}%"
+            elif headline and cell.number_format == '"$"#,##0.00':
+                value = f"${value:,.2f}"
+        values.append(value)
+    return values
+
+
 # Runs in the app image. The report's own preparation makes the workbook, with
 # its account check, and only the Summary sheet is read back.
-FIGURES_PROGRAM = '''
+FIGURES_PROGRAM = inspect.getsource(summary_row) + '''
 import asyncio
 import io
 import json
@@ -208,14 +235,8 @@ async def summary(cfg, capacity, pools, pool, year):
                         await operation.close()
 
             await operation.perform(prepare)
-    rows = []
     book = load_workbook(io.BytesIO(bytes(body)), read_only=True)
-    for cells in book["Summary"].iter_rows(values_only=True):
-        cells = list(cells)
-        while cells and cells[-1] is None:
-            cells.pop()
-        rows.append(cells)
-    return rows
+    return [summary_row(cells) for cells in book["Summary"].iter_rows()]
 
 
 async def main():

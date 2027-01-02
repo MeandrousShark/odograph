@@ -9,6 +9,7 @@ from fastapi import HTTPException, Request
 from starlette.responses import Response
 
 from app.detector.core import haversine_m
+from app.formatting import EXCLUSION_LABELS  # noqa: F401
 from app.trip_queries import (  # noqa: F401
     CATEGORIES,
     DISPLAY_DISTANCE_SQL,
@@ -35,14 +36,6 @@ from app.trip_writes import (  # noqa: F401
 )
 
 RULE_CATEGORIES = ("business", "personal")
-# One definition of these exact user-facing strings, so trip detail, review,
-# manual entry, batch edit, and every report/stats surface that names an
-# exclusion render identical wording rather than drifting template by
-# template.
-EXCLUSION_LABELS = {
-    "not_my_vehicle": "Not one of my vehicles",
-    "not_deductible": "My vehicle, someone else drove",
-}
 EXPORT_MEDIA_TYPES = {
     "csv": "text/csv",
     "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

@@ -52,7 +52,7 @@ def _assert_no_formulas(wb) -> None:
                     assert cell.data_type == "s", (ws.title, cell.coordinate)
 
 
-def _assert_trips_sheet(ws) -> None:
+def _assert_trips_cells(ws) -> None:
     col = {name: i for i, name in enumerate(HEADERS)}
     for row_index, payload in enumerate(PAYLOADS, 2):
         row = ws[row_index]
@@ -63,7 +63,19 @@ def _assert_trips_sheet(ws) -> None:
         assert row[col["Distance (km)"]].data_type == "n"
         assert row[col["Deduction ($)"]].data_type == "n"
         assert row[col["Deduction ($)"]].number_format == '"$"#,##0.00'
-        assert row[col["Date"]].value == "2026-06-15"
+
+
+def _assert_trips_sheet(ws) -> None:
+    _assert_trips_cells(ws)
+    for row_index in range(2, 2 + len(PAYLOADS)):
+        assert ws[row_index][HEADERS.index("Date")].value == "2026-06-15"
+
+
+def _assert_report_trips_sheet(ws) -> None:
+    _assert_trips_cells(ws)
+    for row_index in range(2, 2 + len(PAYLOADS)):
+        cell = ws[row_index][HEADERS.index("Date")]
+        assert (cell.value, cell.data_type, cell.number_format) == (datetime(2026, 6, 15), "d", "yyyy-mm-dd")
 
 
 def _assert_summary_text(ws) -> None:
@@ -112,7 +124,7 @@ def test_annual_report_workbook_stores_formula_like_text_as_text():
     for cell, payload in zip(coverage_cells, PAYLOADS):
         assert cell.value.startswith(payload + ": GPS captured")
         assert cell.data_type == "s"
-    _assert_trips_sheet(wb["Trips"])
+    _assert_report_trips_sheet(wb["Trips"])
     ws = wb["Expenses"]
     for row_index, payload in enumerate(PAYLOADS, 2):
         row = ws[row_index]
@@ -129,7 +141,7 @@ def test_range_report_workbook_stores_formula_like_text_as_text():
 
     _assert_no_formulas(wb)
     _assert_summary_text(wb["Summary"])
-    _assert_trips_sheet(wb["Trips"])
+    _assert_report_trips_sheet(wb["Trips"])
 
 
 def test_generic_streamed_export_stores_formula_like_text_as_text(tmp_path):

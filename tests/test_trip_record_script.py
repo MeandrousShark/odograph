@@ -1,6 +1,8 @@
 """scripts/trip_record.py's files, output and comparison, without a database."""
 from __future__ import annotations
 
+import importlib.util
+import io
 import json
 import os
 import stat
@@ -9,6 +11,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from openpyxl import Workbook, load_workbook
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "trip_record.py"
 
@@ -275,3 +278,85 @@ def test_an_unexpected_error_is_a_failure_and_shows_no_data(tmp_path):
         stdout=open("/dev/full", "w"), stderr=subprocess.PIPE, text=True, timeout=20)
     assert result.returncode == 2
     assert result.stderr == "error: stopped by an unexpected OSError\n"
+
+
+def _trip_record():
+    spec = importlib.util.spec_from_file_location("trip_record", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _summary_rows(content):
+    sheet = load_workbook(io.BytesIO(content), read_only=True)["Summary"]
+    return [_trip_record().summary_row(cells) for cells in sheet.iter_rows()]
+
+
+def _typed_summary(rows):
+    """A workbook of the given rows, each cell a value or a (value, number format)."""
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Summary"
+    for number, row in enumerate(rows, 1):
+        for column, cell in enumerate(row, 1):
+            value, number_format = cell if isinstance(cell, tuple) else (cell, "General")
+            sheet.cell(number, column, value).number_format = number_format
+    content = io.BytesIO()
+    book.save(content)
+    return content.getvalue()
+
+
+_USD, _PERCENT = '"$"#,##0.00', "0.0%"
+
+
+@pytest.mark.parametrize("business,total,headline,table", [
+    # 12.35% is a tie, which 1.x rounded differently in the two places.
+    (247, 2000, f"{247 / 2000 * 100.0:.1f}%", "12.4%"),
+    (1, 3, "33.3%", "33.3%"),
+    (0, 5, "0.0%", "0.0%"),
+    (5, 5, "100.0%", "100.0%"),
+])
+def test_typed_shares_are_recorded_as_1x_wrote_them(business, total, headline, table):
+    share = business / total * 100.0 / 100
+    rows = _summary_rows(_typed_summary([
+        ["Business share", (share, _PERCENT)],
+        ["Car", 1.0, 2.0, (business / total, _PERCENT)],
+    ]))
+    assert rows == [["Business share", headline], ["Car", 1, 2, table]]
+
+
+def test_only_headline_money_becomes_text():
+    rows = _summary_rows(_typed_summary([
+        ["Total deduction", (12345.5, _USD)],
+        ["Jan", 3, 20.0, (0.725, '"$"#,##0.0000'), (14.5, _USD)],
+        ["Car", 1.0, 0.0, 1.0, (0.72, _USD)],
+        [],
+        ["Total deduction", "--"],
+        ["Business miles", 10.0],
+    ]))
+    assert rows == [
+        ["Total deduction", "$12,345.50"],
+        ["Jan", 3, 20, 0.725, 14.5],
+        ["Car", 1, 0, 1, 0.72],
+        [],
+        ["Total deduction", "--"],
+        ["Business miles", 10],
+    ]
+
+
+def test_a_real_change_in_a_typed_figure_is_still_found(tmp_path):
+    def year(total, share):
+        rows = [["Annual Mileage Report: 2026"], [], ["Business share", (share, _PERCENT)],
+                ["Total deduction", (total, _USD)]]
+        return {**_YEAR, "summary": _summary_rows(_typed_summary(rows))}
+
+    old = {**_YEAR, "summary": [["Annual Mileage Report: 2026"], [], ["Business share", "80.0%"],
+                                ["Total deduction", "$1,234.56"]]}
+    _capture(tmp_path, "before", years=[old])
+    _capture(tmp_path, "same", years=[year(1234.56, 0.8)])
+    _capture(tmp_path, "after", years=[year(1234.57, 0.801)])
+    records = tmp_path / "records"
+    assert _run("compare", "--dir", records, "before", "same").returncode == 0
+    changed = _run("compare", "--dir", records, "before", "after")
+    assert changed.returncode == 1, changed.stderr
+    assert "Total deduction: 1" in changed.stdout and "Business share: 1" in changed.stdout

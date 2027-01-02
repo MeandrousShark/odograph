@@ -4,6 +4,12 @@ from datetime import datetime
 
 from app.rates import METERS_PER_MILE
 
+# One wording for every page and the report workbook.
+EXCLUSION_LABELS = {
+    "not_my_vehicle": "Not one of my vehicles",
+    "not_deductible": "My vehicle, someone else drove",
+}
+
 
 def format_duration(started_at: datetime, ended_at: datetime) -> str:
     secs = int((ended_at - started_at).total_seconds())

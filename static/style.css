@@ -1429,6 +1429,7 @@ input.notes:hover, input.notes:focus { border-color: var(--border-strong); }
 .trip-archive-export-action:hover, .trip-archive-export-action:focus-visible {
   background: var(--accent-soft); color: var(--accent-hover);
 }
+.trip-archive-export-hint { margin: 0; padding: 0 var(--space-2); color: var(--fg-muted); font-size: .75rem; }
 /* Adds onto .filter-bar/.trip-filter-bar rather than changing either shared
    rule: stats.html's own Filters disclosure renders with those same two
    classes and must keep its current (non-sticky, non-raised) look. */

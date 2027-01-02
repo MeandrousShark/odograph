@@ -447,7 +447,7 @@ class Renderer:
 
     def _xlsx(self, report, coverage, expenses):
         from openpyxl import Workbook
-        from app.export import _write_summary_sheet, _populate_trips_sheet, _populate_expenses_sheet, _cleanup_write_only_workbook
+        from app.export import _write_summary_sheet, _populate_report_trips_sheet, _populate_expenses_sheet, _cleanup_write_only_workbook
         from openpyxl.worksheet._writer import WorksheetWriter
         from openpyxl.xml.functions import xmlfile
         from openpyxl.xml.constants import SHEET_MAIN_NS
@@ -481,7 +481,7 @@ class Renderer:
         try:
             _write_summary_sheet(sheet('Summary'), report, coverage if self.annual else None, expenses if self.annual else None,
                                  title=None if self.annual else f'Mileage Report: {range_label(self.start, self.end)}')
-            _populate_trips_sheet(sheet('Trips'), self.rows('report-detail'), self.rates, self.tz)
+            _populate_report_trips_sheet(sheet('Trips'), self.rows('report-detail'), self.rates, self.tz)
             if self.annual:
                 _populate_expenses_sheet(sheet('Expenses'), self.rows('report-expenses'))
             with budget.open('report.xlsx') as destination:

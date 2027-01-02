@@ -351,7 +351,9 @@ def test_report_xlsx_trips_and_summary_deduction_totals_agree():
     raw = to_report_xlsx(report, trips, RATES, TZ)
     wb = load_workbook(io.BytesIO(raw))
 
-    summary_total = float(wb["Summary"]["B8"].value.lstrip("$").replace(",", ""))
+    summary_cell = wb["Summary"]["B8"]
+    assert (summary_cell.data_type, summary_cell.number_format) == ("n", '"$"#,##0.00')
+    summary_total = summary_cell.value
     trips_ws = wb["Trips"]
     trips_total = trips_ws.cell(trips_ws.max_row, HEADERS.index("Deduction ($)") + 1).value
 
@@ -380,7 +382,8 @@ def test_report_xlsx_has_summary_and_trips_sheets():
     assert summary_ws["A3"].value == "Business miles"
     assert summary_ws["B3"].value == 1.0
     assert summary_ws["A8"].value == "Total deduction"
-    assert summary_ws["B8"].value == "$0.72"  # 1mi @ $0.725/mi, float-rounded
+    assert summary_ws["B8"].value == 0.72  # 1mi @ $0.725/mi, float-rounded
+    assert summary_ws["B8"].number_format == '"$"#,##0.00'
     assert summary_ws["A11"].value == "Month"  # month table header
     assert summary_ws["A12"].value == "Jun"
 
@@ -565,7 +568,12 @@ def test_report_xlsx_marks_inconsistent_odometer_span_ignored():
     )
     assert "Provisional (odometer ignored)" in summary_text
     assert "smaller than recorded business miles" in summary_text
-    assert "80.0%" in summary_text
+    rows = list(wb["Summary"].iter_rows())
+    headline = next(row for row in rows if row[0].value == "Business share")[1]
+    header = next(i for i, row in enumerate(rows) if row[0].value == "Vehicle")
+    business_use = rows[header + 1][3]
+    for cell in (headline, business_use):
+        assert (cell.value, cell.data_type, cell.number_format) == (0.8, "n", "0.0%")
 
 
 def test_range_report_xlsx_titles_summary_with_range_label():

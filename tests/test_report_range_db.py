@@ -239,7 +239,8 @@ async def _range_export_scenario():
         dates = [
             trips_ws.cell(row, 1).value for row in range(2, trips_ws.max_row)  # exclude totals row
         ]
-        assert dates == ["2026-04-15"]  # the July trip is filtered out of the Trips sheet
+        assert dates == [datetime(2026, 4, 15)]  # the July trip is filtered out of the Trips sheet
+        assert (trips_ws["A2"].data_type, trips_ws["A2"].number_format) == ("d", "yyyy-mm-dd")
     finally:
         await raw_pool.close()
 
