@@ -105,6 +105,8 @@ async def check_migration_role(conn) -> None:
 # The oldest schema this release upgrades. Every migration up to it must be
 # recorded, so an older install goes through the latest 1.x release first.
 SCHEMA_FLOOR = 52
+# 1.x releases only have migrations below this number.
+FIRST_2_0_MIGRATION = 100
 
 # Whether a database holds no relation of its own. An extension's relations do
 # not count, since a fresh database image may already have PostGIS installed.

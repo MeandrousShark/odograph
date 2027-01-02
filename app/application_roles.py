@@ -20,8 +20,8 @@ from psycopg_pool import AsyncConnectionPool
 
 from app.account_context import CONTROL_ROLE, MIGRATE_ROLE, RUNTIME_ROLE, check_runtime_privileges
 from app.db import (
-    ROLE_SETUP_ADVISORY_LOCK_KEY, SchemaPendingError, SchemaRefusedError, apply_migrations,
-    check_database_schema, lock_migrations, migration_paths, pending_migrations, unapplied_migrations,
+    FIRST_2_0_MIGRATION, ROLE_SETUP_ADVISORY_LOCK_KEY, SchemaPendingError, SchemaRefusedError, apply_migrations,
+    check_database_schema, lock_migrations, migration_paths, pending_migrations, read_ledger, unapplied_migrations,
 )
 from app.role_setup import (
     ALL_ROLES, BOOTSTRAP_ROLE, ManagedRoleState, RolePools, RoleSetupError,
@@ -212,7 +212,9 @@ def table_entry(table: str) -> TableEntry:
 
 # What a table's entry was before a migration that changes it on purpose, as
 # (migration, table, entry). While that migration is pending, the check before
-# migrating expects this entry. Keep the rows of one table in migration order.
+# migrating expects this entry, and the apply step removes the policies or the
+# row-level security that only this entry has. Keep the rows of one table in
+# migration order.
 EARLIER_ENTRIES: tuple[tuple[int, str, TableEntry], ...] = ()
 
 OWNED_TABLES = tables_of("owned")
@@ -248,6 +250,9 @@ class Function(NamedTuple):
     security_definer: bool
     caller: str  # the one role, beside the owner, that may execute it
 
+
+# Signatures a migration dropped. One that exists again is refused.
+RETIRED_FUNCTIONS = ("public.issue_member_invitation(bigint,text,text)",)
 
 FUNCTIONS = {
     "public.bootstrap_first_account(text,text,text)": Function(BOOTSTRAP_ROLE, True, CONTROL_ROLE),
@@ -375,6 +380,17 @@ class ContractMismatch(RoleSetupError):
     """A named security-contract drift. The message is always safe to log."""
 
 
+class RoleStateMissingError(RoleSetupError):
+    def __init__(self, migrated_by_2_0: bool):
+        remedy = "Restore a backup"
+        if not migrated_by_2_0:
+            # Every 1.x start sets up the roles of a database without them.
+            remedy += ", or start the newest 1.x release on this database once and then upgrade again"
+        super().__init__(
+            "the database has been set up before, but its managed role state (schema odograph_service) is "
+            f"missing. Nothing was changed. {remedy}")
+
+
 def _require_contract(ok: bool, cause: str) -> None:
     if not ok:
         raise ContractMismatch(f"application database security contract mismatch: {cause}")
@@ -431,8 +447,12 @@ async def _load_state(conn) -> ManagedRoleState:
     return ManagedRoleState(*row)
 
 
-async def _apply_contract(conn) -> None:
+async def _apply_contract(conn, pending) -> None:
     """Install the function files and set every owner, policy and grant.
+
+    `pending` are the migrations this transaction applied: a policy or row-level
+    security that one of them retires is removed. Any other policy outside the
+    contract stays, for the validation to refuse.
 
     Repeating it changes nothing. It never runs on its own: a start that
     migrated nothing only validates, so drift is refused and not repaired.
@@ -451,8 +471,9 @@ async def _apply_contract(conn) -> None:
         await conn.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(ident))
     await conn.execute("ALTER SCHEMA odograph_service OWNER TO odograph_migrate")
     await conn.execute("REVOKE ALL ON SCHEMA odograph_service FROM PUBLIC")
+    before = entries_before(pending)
     for table, entry in entries.items():
-        await _apply_entry(conn, table, entry)
+        await _apply_entry(conn, table, entry, before[table])
     for table, sequence in await _sequences(conn, entries):
         ident = sql.Identifier("public", sequence)
         await conn.execute(sql.SQL("REVOKE ALL ON SEQUENCE {} FROM PUBLIC,odograph_control,odograph_runtime,odograph_bootstrap").format(ident))
@@ -468,7 +489,7 @@ async def _apply_contract(conn) -> None:
     await conn.execute("GRANT SELECT ON odograph_service.recovery_metadata TO odograph_control,odograph_runtime")
 
 
-async def _apply_entry(conn, table, entry) -> None:
+async def _apply_entry(conn, table, entry, earlier) -> None:
     ident = sql.Identifier("public", table)
     await conn.execute(sql.SQL("ALTER TABLE {} OWNER TO odograph_migrate").format(ident))
     await conn.execute(sql.SQL("REVOKE ALL ON {} FROM PUBLIC").format(ident))
@@ -481,7 +502,12 @@ async def _apply_entry(conn, table, entry) -> None:
     for (role, privilege), columns in entry.columns.items():
         await conn.execute(sql.SQL("GRANT {} ({}) ON {} TO {}").format(
             sql.SQL(privilege), sql.SQL(",").join(map(sql.Identifier, columns)), ident, sql.Identifier(role)))
+    for name in sorted(set(earlier.policies or ()) - set(entry.policies or ())):
+        await conn.execute(sql.SQL("DROP POLICY IF EXISTS {} ON {}").format(sql.Identifier(name), ident))
     if entry.policies is None:
+        if earlier.policies is not None:
+            await conn.execute(sql.SQL("ALTER TABLE {} NO FORCE ROW LEVEL SECURITY").format(ident))
+            await conn.execute(sql.SQL("ALTER TABLE {} DISABLE ROW LEVEL SECURITY").format(ident))
         return
     await conn.execute(sql.SQL("ALTER TABLE {} ENABLE ROW LEVEL SECURITY").format(ident))
     await conn.execute(sql.SQL("ALTER TABLE {} FORCE ROW LEVEL SECURITY").format(ident))
@@ -557,6 +583,7 @@ async def validate_application_contract(conn, state: ManagedRoleState) -> None:
     entries = contract_entries()
     await _check_relation_set(conn, entries)
     await _check_contract_functions_exist(conn, FUNCTIONS)
+    await _check_retired_functions(conn)
     await _check_other_definer_functions(conn)
     await _check_roles(conn, state)
     await _check_grantees(conn, entries, FUNCTIONS)
@@ -594,7 +621,8 @@ async def _check_relation_set(conn, entries) -> None:
 
 
 async def _check_tables(conn, entries) -> None:
-    """The owner, row-level security flags and policies of each table."""
+    """The owner, row-level security flags and policies of each table, and no
+    policy on a table that belongs to an extension."""
     relations = await _relations(conn)
     bad_relations = sorted(
         table for table, entry in entries.items()
@@ -602,7 +630,9 @@ async def _check_tables(conn, entries) -> None:
     _require_contract(not bad_relations, f"relation ownership or RLS flags: {bad_relations}")
     cur = await conn.execute(
         "SELECT tablename,policyname,roles,cmd,qual,with_check,permissive FROM pg_policies "
-        "WHERE schemaname='public' AND tablename=ANY(%s)", (list(entries),))
+        "WHERE schemaname='public' AND (tablename=ANY(%s) OR tablename IN "
+        "(SELECT c.relname FROM pg_class c JOIN pg_depend d ON d.classid='pg_class'::regclass AND d.objid=c.oid "
+        "WHERE c.relnamespace='public'::regnamespace AND d.deptype='e'))", (list(entries),))
     rows = await cur.fetchall()
     expected = {(table, name): policy for table, entry in entries.items()
                 for name, policy in (entry.policies or {}).items()}
@@ -617,6 +647,14 @@ async def _check_tables(conn, entries) -> None:
             f"policy set: {table}.{name} using expression")
         _require_contract(_policy_expression(check) == _policy_expression(policy.check),
             f"policy set: {table}.{name} check expression")
+
+
+async def _check_retired_functions(conn) -> None:
+    cur = await conn.execute(
+        "SELECT signature FROM unnest(%s::text[]) signature WHERE to_regprocedure(signature) IS NOT NULL",
+        (list(RETIRED_FUNCTIONS),))
+    found = [row[0] for row in await cur.fetchall()]
+    _require_contract(not found, f"retired function: {found}")
 
 
 async def _check_other_definer_functions(conn) -> None:
@@ -716,12 +754,16 @@ async def _check_rights(conn, entries, functions) -> None:
                               if effective.sequence.get((role, sequence, privilege))
                               != (privilege == "USAGE" and "INSERT" in entries[table].rights[role])]
             _require_contract(not bad_privileges, f"sequence privilege: {role} public.{sequence} {bad_privileges}")
-        for table in STATE_TABLES:
+        for table in sorted({*STATE_TABLES, *(name for _, name in effective.state_column)}):
+            rights = {"SELECT"} if table == "recovery_metadata" and role in (RUNTIME_ROLE, CONTROL_ROLE) else NONE
             bad_privileges = [privilege for privilege in PRIVILEGES
-                              if effective.state.get((role, table, privilege))
-                              != (privilege == "SELECT" and table == "recovery_metadata"
-                                  and role in (RUNTIME_ROLE, CONTROL_ROLE))]
+                              if effective.state.get((role, table, privilege)) != (privilege in rights)]
             _require_contract(not bad_privileges, f"table privilege: {role} {STATE_SCHEMA}.{table} {bad_privileges}")
+            columns = effective.state_column.get((role, table))
+            _require_contract(bool(columns), f"column privilege: {role} {STATE_SCHEMA}.{table} missing")
+            bad_columns = [(column, privilege) for column, privilege, allowed in columns
+                           if allowed != (privilege in rights)]
+            _require_contract(not bad_columns, f"column privilege: {role} {STATE_SCHEMA}.{table} {bad_columns}")
     for role in (*roles, MIGRATE_ROLE):
         for signature, function in functions.items():
             _require_contract(
@@ -738,6 +780,7 @@ class _EffectiveRights:
     sequences: list
     sequence: dict
     state: dict
+    state_column: dict
 
 
 async def _effective_rights(conn, roles, tables, functions) -> _EffectiveRights:
@@ -760,16 +803,17 @@ async def _effective_rights(conn, roles, tables, functions) -> _EffectiveRights:
         (roles, list(PRIVILEGES), list(tables)))
     table = {tuple(row[:3]): row[3] for row in await cur.fetchall()}
     cur = await conn.execute(
-        "SELECT r,c.relname,a.attname,p,has_column_privilege(r,c.oid,a.attnum,p) "
+        "SELECT r,n.nspname,c.relname,a.attname,p,has_column_privilege(r,c.oid,a.attnum,p) "
         "FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
         "JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped "
         "CROSS JOIN unnest(%s::text[]) r "
         "CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE','REFERENCES']) WITH ORDINALITY q(p,o) "
-        "WHERE n.nspname='public' AND c.relname=ANY(%s) AND c.relkind IN ('r','p','v','m','f') "
-        "ORDER BY c.relname,a.attnum,q.o", (roles, list(tables)))
-    column = {}
-    for role, name, attribute, privilege, allowed in await cur.fetchall():
-        column.setdefault((role, name), []).append((attribute, privilege, allowed))
+        "WHERE ((n.nspname='public' AND c.relname=ANY(%s)) OR n.nspname=%s) AND c.relkind IN ('r','p','v','m','f') "
+        "ORDER BY c.relname,a.attnum,q.o", (roles, list(tables), STATE_SCHEMA))
+    column, state_column = {}, {}
+    for role, schema, name, attribute, privilege, allowed in await cur.fetchall():
+        target = state_column if schema == STATE_SCHEMA else column
+        target.setdefault((role, name), []).append((attribute, privilege, allowed))
     cur = await conn.execute(
         "SELECT r,f,has_function_privilege(r,to_regprocedure(f),'EXECUTE') "
         "FROM unnest(%s::text[]) r CROSS JOIN unnest(%s::text[]) f "
@@ -787,10 +831,10 @@ async def _effective_rights(conn, roles, tables, functions) -> _EffectiveRights:
         "SELECT r,c.relname,p,has_table_privilege(r,c.oid,p) "
         "FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
         "CROSS JOIN unnest(%s::text[]) r CROSS JOIN unnest(%s::text[]) p "
-        "WHERE n.nspname=%s AND c.relname=ANY(%s) AND c.relkind='r'",
-        (roles, list(PRIVILEGES), STATE_SCHEMA, list(STATE_TABLES)))
+        "WHERE n.nspname=%s AND c.relkind IN ('r','p','v','m','f')",
+        (roles, list(PRIVILEGES), STATE_SCHEMA))
     state = {tuple(row[:3]): row[3] for row in await cur.fetchall()}
-    return _EffectiveRights(database, table, column, function, sequences, sequence, state)
+    return _EffectiveRights(database, table, column, function, sequences, sequence, state, state_column)
 
 
 async def _validate_storage_triggers(conn) -> None:
@@ -877,7 +921,7 @@ def _safe_errors():
     """Role setup handles credentials, so only a cause known to be safe is shown."""
     try:
         yield
-    except (_RolesUsedElsewhere, ContractMismatch, SchemaRefusedError):
+    except (_RolesUsedElsewhere, ContractMismatch, RoleStateMissingError, SchemaRefusedError):
         raise
     except Exception:
         raise RoleSetupError("application database setup failed") from None
@@ -886,6 +930,24 @@ def _safe_errors():
 async def _has_role_state(conn) -> bool:
     cur = await conn.execute("SELECT to_regclass('odograph_service.managed_role_state') IS NOT NULL")
     return (await cur.fetchone())[0]
+
+
+async def _check_new_install(conn) -> None:
+    """Refuse a database that lost its role state, changing nothing.
+
+    A new install has none yet. Neither has one whose first 1.x start stopped
+    after its migrations, which may hold an account from before 1.0. The
+    migrations enable row-level security, but only the role setup adds the
+    policies and hands the tables to a managed role.
+    """
+    applied = await read_ledger(conn) or ()
+    migrated = any(version >= FIRST_2_0_MIGRATION for version in applied)
+    cur = await conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname='public') "
+        "OR EXISTS (SELECT 1 FROM pg_class WHERE relnamespace='public'::regnamespace "
+        "AND relkind IN ('r','p','v','m','f') AND pg_get_userbyid(relowner)=ANY(%s))", (list(ALL_ROLES),))
+    if migrated or (await cur.fetchone())[0]:
+        raise RoleStateMissingError(migrated)
 
 
 async def _create_role_state(conn) -> None:
@@ -937,13 +999,15 @@ async def setup_database(conn, config=None, *, restoring: bool = False) -> Manag
     await conn.execute("SELECT pg_advisory_xact_lock(%s)", (ROLE_SETUP_ADVISORY_LOCK_KEY,))
     # Before any other check or write: another release may have changed what
     # those expect.
-    pending = await pending_migrations(conn)
+    await check_database_schema(conn)
     with _safe_errors():
-        # Missing on a new install, and on one that stopped between the two
-        # steps a 1.x release used for its first start.
         new = not await _has_role_state(conn)
         if new or restoring:
             await _check_role_database_ownership(conn)
+        if new and not restoring:
+            await _check_new_install(conn)
+    pending = await pending_migrations(conn)
+    with _safe_errors():
         if restoring:
             _require(not new)
             await _check_contract_version(conn)
@@ -964,7 +1028,7 @@ async def setup_database(conn, config=None, *, restoring: bool = False) -> Manag
             # A table cannot be altered while a row change waits for its
             # constraint trigger.
             await conn.execute("SET CONSTRAINTS ALL IMMEDIATE; SET CONSTRAINTS ALL DEFERRED")
-            await _apply_contract(conn)
+            await _apply_contract(conn, pending)
         if restoring:
             await _revoke_restored_security_state(conn)
         state = await _load_state(conn)

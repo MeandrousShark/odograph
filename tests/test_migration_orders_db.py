@@ -218,7 +218,7 @@ async def _end_state(pool, stages):
                 # What the commit between two real starts settles.
                 await conn.execute("SET CONSTRAINTS ALL IMMEDIATE; SET CONSTRAINTS ALL DEFERRED")
             # Today's contract holds only once every known migration is applied.
-            await roles_module._apply_contract(conn)
+            await roles_module._apply_contract(conn, ())
             await validate_application_contract(conn, await roles_module._load_state(conn))
             return await _state(conn)
 
@@ -255,6 +255,8 @@ def test_a_1x_migration_ends_the_same_before_and_after_the_2_0_ones(monkeypatch,
             await drop_and_recreate_schema(pool)
             with monkeypatch.context() as patch:
                 patch.setattr(db_module, "MIGRATIONS_DIR", floor)
+                # The migration that drops it is not among these files.
+                patch.setattr(roles_module, "RETIRED_FUNCTIONS", ())
                 await run_migrations(pool)
                 await prepare_application_roles(TEST_DB)
             await bootstrap_test_account(pool)
@@ -264,13 +266,16 @@ def test_a_1x_migration_ends_the_same_before_and_after_the_2_0_ones(monkeypatch,
             with monkeypatch.context() as patch:
                 if synthetic is not None:
                     patch.setattr(roles_module, "TABLES", {**roles_module.TABLES, **SYNTHETIC_TABLES})
+                    patch.setattr(roles_module, "RETIRED_FUNCTIONS", ())
                 first, last = await _both_orders(pool, tmp_path, late, synthetic)
             for part in first:
                 assert first[part] == last[part], part
             assert first.keys() == last.keys()
 
             # The comparison sees an order that matters.
-            first, last = await _both_orders(pool, tmp_path, 53, CONFLICTING)
+            with monkeypatch.context() as patch:
+                patch.setattr(roles_module, "RETIRED_FUNCTIONS", ())
+                first, last = await _both_orders(pool, tmp_path, 53, CONFLICTING)
             assert {part for part in first if first[part] != last[part]} == SEEN
             assert {row[0] for row in set(first["sequences"]) ^ set(last["sequences"])} == {
                 "places_id_seq", "trips_id_seq"}

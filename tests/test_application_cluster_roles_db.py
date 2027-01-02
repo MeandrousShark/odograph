@@ -15,7 +15,8 @@ from app.account_context import AccountPool, AccountPrincipal
 from app.accounts import create_admin
 from app.db import make_pool
 from app.role_setup import ALL_ROLES, RoleSetupError
-from conftest import run_migrations, full_schema_reset, reset_db
+from conftest import create_role_state, drop_and_recreate_schema, reset_db, run_migrations
+from tests.historical_schema import run_historical_migrations
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
 # Cases leave the first database's roles unprovisioned or refused; the
@@ -36,13 +37,16 @@ async def _two_databases(*, prepare_first=False, role_free_public=False):
         if role_free_public:
             # No public object may depend on the roles yet, or the second
             # database's setup refuses before it reaches the identity update.
-            await full_schema_reset(first)
+            # The app sets up roles on a migrated schema only as 1.x left it.
+            await drop_and_recreate_schema(first)
+            await run_historical_migrations(first)
         else:
             # Unprovisioned role state needs no replay of schema public.
             await reset_db(first)
             async with first.connection() as conn:
                 await conn.execute("DROP SCHEMA IF EXISTS odograph_service CASCADE")
         if prepare_first:
+            await create_role_state(first)
             await application_roles.prepare_application_roles(TEST_DB)
         async with await AsyncConnection.connect(TEST_DB, autocommit=True) as admin:
             await admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(sql.Identifier(name)))
@@ -50,7 +54,7 @@ async def _two_databases(*, prepare_first=False, role_free_public=False):
         await second.open(wait=True)
         # This unique database was just created above; migrate it without
         # broadening the reset helper's existing database-name allowlist.
-        await run_migrations(second)
+        await (run_historical_migrations if role_free_public else run_migrations)(second)
         yield first, second, second_url, name
     finally:
         await second.close()
@@ -131,6 +135,7 @@ async def _unused_roles(pool):
 def test_second_install_or_restore_refuses_without_changing_first_credentials(operation):
     async def run():
         async with _two_databases() as (first, second, second_url, _name):
+            await create_role_state(first)
             state = await application_roles.prepare_application_roles(TEST_DB)
             async with application_roles.application_role_pools(TEST_DB) as pools:
                 async with pools.control.connection() as conn:
@@ -239,7 +244,7 @@ def test_concurrent_installs_recheck_after_shared_role_updates_serialize(monkeyp
 
 def test_foreign_grant_committed_after_preflight_is_caught_by_second_check(monkeypatch):
     async def run():
-        async with _two_databases() as (first, second, _url, name):
+        async with _two_databases(role_free_public=True) as (first, second, _url, name):
             await _unused_roles(first)
             before = await _role_fingerprint(first)
             original = application_roles._check_role_database_ownership

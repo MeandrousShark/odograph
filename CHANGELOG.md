@@ -25,6 +25,8 @@ reproduced here.
 - A database or backup is also refused when it has a migration this release
   does not know, a damaged record of migrations, or data but no such record.
   The message says which, and what to do.
+- A database that lost the stored state of its restricted roles is refused, and
+  so is a backup of one. 1.x set the roles up again without a word.
 - An upgrade sets the database roles' rights in the same transaction as its
   migrations, so a failure in either leaves the database unchanged. It first
   refuses a database whose roles or tables were changed by hand.

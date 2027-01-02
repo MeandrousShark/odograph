@@ -21,7 +21,7 @@ from app.account_work import _lease_connection
 from app.capacity import AdmissionManager
 from app.db import make_pool
 from app.role_setup import RoleSetupError, _SafeConnection, role_conninfo
-from conftest import provisioned_role_pools, reset_db
+from conftest import create_role_state, drop_and_recreate_schema, provisioned_role_pools, reset_db
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(not TEST_DB, reason="requires disposable PostGIS")
@@ -36,6 +36,7 @@ async def _scenario(callback, *, live_pools=False, url=TEST_DB):
         # Fresh role state needs no replay of schema public.
         async with owner.connection() as conn:
             await conn.execute("DROP SCHEMA IF EXISTS odograph_service CASCADE")
+        await create_role_state(owner)
         state = await prepare_application_roles(url)
         # Opening live pools validates the contract again; only the cases about
         # them pay for that.
@@ -218,7 +219,7 @@ def test_restore_revokes_the_default_execute_on_a_function_outside_the_contract(
 
 @pytest.mark.usefixtures("restores_test_roles")
 def test_provisioning_failure_stays_generic_without_leaking_the_cause(monkeypatch):
-    async def broken_provision(conn):
+    async def broken_provision(*args):
         raise RuntimeError("scram-secret-should-never-leak")
 
     monkeypatch.setattr(application_roles, "_apply_contract", broken_provision)
@@ -227,9 +228,7 @@ def test_provisioning_failure_stays_generic_without_leaking_the_cause(monkeypatc
         owner = make_pool(TEST_DB)
         await owner.open(wait=True)
         try:
-            await reset_db(owner)
-            async with owner.connection() as conn:
-                await conn.execute("DROP SCHEMA IF EXISTS odograph_service CASCADE")
+            await drop_and_recreate_schema(owner)
             with pytest.raises(RoleSetupError) as exc_info:
                 await prepare_application_roles(TEST_DB)
             error = exc_info.value
