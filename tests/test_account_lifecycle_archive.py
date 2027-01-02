@@ -22,7 +22,6 @@ from app.application_roles import (
 )
 from app.api_grants import authenticate_access_token, create_grant, refresh_grant
 from app.db import make_pool
-from conftest import run_migrations
 from app.oidc_attempts import _digest
 from tests.auth_db_fixtures import auth_config
 from tests.test_account_context_archive import (
@@ -37,7 +36,6 @@ async def _seed_source(database_url):
     pool = make_pool(database_url)
     await pool.open(wait=True)
     try:
-        await run_migrations(pool)
         await prepare_application_roles(database_url)
         async with application_role_pools(database_url) as roles:
             async with roles.control.connection() as conn:
