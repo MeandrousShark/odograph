@@ -150,6 +150,7 @@ read_toc_entries() {
             printf "table:%s ", $6
             if ($NF ~ /^odograph_(migrate|bootstrap|control|runtime)$/) roles = 1
         }
+        $4 == "TABLE" && $5 == "odograph_service" { printf "table:odograph_service.%s ", $6 }
         $4 == "POLICY" && $5 == "public" { roles = 1 }
         END { if (roles) printf "role-setup "; print "end" }
     ' <<< "$toc")" || toc_entries=""
@@ -660,6 +661,11 @@ if [ "$image_policy" != "none" ]; then
                 echo "error: this archive is of a database that was set up before, but it lacks the managed role state (schema odograph_service). Nothing was changed. Use another backup." >&2
                 exit 1
             fi
+            if toc_has schema:odograph_service \
+                && ! { toc_has table:odograph_service.managed_role_state && toc_has table:odograph_service.recovery_metadata; }; then
+                echo "error: this archive lacks the managed role state (schema odograph_service is incomplete). Nothing was changed. Use another backup." >&2
+                exit 1
+            fi
             echo "Archive schema version $archive_version is supported by the app image (newest $image_version)."
             ;;
         unversioned)
@@ -777,12 +783,14 @@ echo "Restored schema version: $restored_version"
 
 recorded_version="${archive_version:-$restored_version}"
 # What the restore applied. The highest version alone can miss a migration with
-# a lower number. If it cannot be read, the highest version has to do.
+# a lower number.
 added_versions=""
+added_known=1
 if [ -n "$archive_version" ]; then
+    [ "$restored_version" != 0 ] || added_known=0
     archive_list="${archive_versions# }"
     added_versions="$($compose_cmd exec -T db psql -U mileage -d mileage -Atc \
-        "SELECT string_agg(version::text, ', ' ORDER BY version) FROM schema_migrations WHERE version <> ALL('{${archive_list// /,}}'::int[])" 2>/dev/null)" || added_versions=""
+        "SELECT string_agg(version::text, ', ' ORDER BY version) FROM schema_migrations WHERE version <> ALL('{${archive_list// /,}}'::int[])" 2>/dev/null)" || added_known=0
 fi
 manifest="${ARCHIVE}.manifest"
 if [ -f "$manifest" ]; then
@@ -795,7 +803,10 @@ if [ -f "$manifest" ]; then
     fi
 fi
 
-if [ "$restored_version" != "$recorded_version" ]; then
+if [ "$added_known" -eq 0 ]; then
+    echo "WARNING: could not read which migrations the restore applied, so an older release may refuse the database." >&2
+    echo "Restore complete. Next: start the release this restore used via: $compose_cmd up -d app"
+elif [ "$restored_version" != "$recorded_version" ]; then
     echo "The restore migrated the database from schema version $recorded_version to $restored_version, so an older release refuses it."
     echo "Restore complete. Next: start the release this restore used via: $compose_cmd up -d app"
 elif [ -n "$added_versions" ]; then

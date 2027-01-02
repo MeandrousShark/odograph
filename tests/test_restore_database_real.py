@@ -743,6 +743,23 @@ def test_an_archive_that_lost_its_role_state_is_refused_before_anything_changes(
     assert _cluster_state(server) == before
 
 
+@pytest.mark.parametrize("table", ["managed_role_state", "recovery_metadata"])
+def test_an_archive_with_half_a_role_state_is_refused_before_anything_changes(tmp_path, server, accounts_dump, table):
+    server.recreate()
+    _podman("exec", "-i", server.container, "pg_restore", "-U", "mileage", "-d", "mileage",
+            "--exit-on-error", stdin=accounts_dump[0])
+    half = _archive(server, f"--exclude-table=odograph_service.{table}")
+    server.recreate()
+    before = _cluster_state(server)
+
+    result = _restore(tmp_path, server, half)
+
+    assert result.returncode == 1
+    assert "lacks the managed role state" in result.stderr and "Nothing was changed" in result.stderr
+    assert server.relations() == "0"
+    assert _cluster_state(server) == before
+
+
 def test_an_archive_of_a_1x_database_that_never_had_roles_is_set_up_by_the_next_start(tmp_path, server):
     async def migrate():
         pool = make_pool(server.url)

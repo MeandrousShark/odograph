@@ -1344,7 +1344,11 @@ def test_backup_refuses_account_scoped_identity_before_dump(tmp_path):
 
 
 LEDGER_TOC = "2; 0 0 TABLE public schema_migrations mileage\n3; 0 0 TABLE DATA public schema_migrations mileage"
-OWNED_TOC = "1; 0 0 SCHEMA - odograph_service mileage\n" + LEDGER_TOC
+SERVICE_SCHEMA = "1; 0 0 SCHEMA - odograph_service mileage\n"
+STATE_TABLE, METADATA_TABLE = (
+    f"{number}; 1259 1 TABLE odograph_service {name} odograph_migrate\n"
+    for number, name in ((8, "managed_role_state"), (9, "recovery_metadata")))
+OWNED_TOC = SERVICE_SCHEMA + STATE_TABLE + METADATA_TABLE + LEDGER_TOC
 # What an image from before the schema policy, any 1.x release, answers.
 V1_IMAGE = {"FAKE_POLICY_ANSWER": "odograph-schema-policy none end"}
 
@@ -2349,6 +2353,19 @@ def test_restore_refuses_an_archive_that_lost_its_role_state(tmp_path, version, 
     _assert_nothing_touched(log)
 
 
+@pytest.mark.parametrize("table", [STATE_TABLE, METADATA_TABLE, ""], ids=["state-only", "metadata-only", "neither"])
+@pytest.mark.parametrize("version", [52, 100])
+def test_restore_refuses_an_archive_with_half_a_role_state(tmp_path, version, table):
+    versions = [*sorted(TO_52), *([100] if version == 100 else [])]
+    result, log = _restore_case(
+        tmp_path, FAKE_TOC_CONTENT=SERVICE_SCHEMA + table + LEDGER_TOC,
+        FAKE_ARCHIVE_VERSIONS=" ".join(map(str, versions)), **_policy(*sorted(TO_52), 100))
+
+    assert result.returncode == 1
+    assert "lacks the managed role state" in result.stderr and "Nothing was changed" in result.stderr
+    _assert_nothing_touched(log)
+
+
 @pytest.mark.parametrize("image", ["current", "1.x"])
 def test_restore_still_accepts_a_1x_archive_that_never_had_roles(tmp_path, image):
     policy = _policy(*sorted(TO_52), 100) if image == "current" else {"FAKE_IMAGE_VERSION": "52", **V1_IMAGE}
@@ -2365,14 +2382,25 @@ def test_restore_and_the_app_agree_on_the_first_2_0_migration():
     assert re.findall(r"^FIRST_2_0_MIGRATION=(\d+)$", source, re.M) == [str(FIRST_2_0_MIGRATION)]
 
 
+@pytest.mark.parametrize("failed", ["FAKE_ADDED_EXIT", "FAKE_SCHEMA_QUERY_EXIT"])
+def test_restore_that_cannot_read_what_it_applied_names_the_release_it_used(tmp_path, failed):
+    result, _ = _restore_case(
+        tmp_path, FAKE_SCHEMA_VERSION="100", FAKE_ARCHIVE_VERSIONS=" ".join(map(str, (*sorted(TO_52), 100))),
+        **{failed: "1"}, **_policy(*sorted(TO_52), 53, 100))
+
+    assert result.returncode == 0, result.stderr
+    assert "could not read which migrations the restore applied" in result.stderr
+    assert "start the release this restore used" in result.stdout
+    assert "exact application release" not in result.stdout and "The restore migrated" not in result.stdout
+
+
 @pytest.mark.parametrize(
-    ("added", "answer", "migrated"), [("53", "0", True), ("", "0", False), ("", "1", False)],
-    ids=["lower-number", "nothing", "unreadable"],
+    ("added", "migrated"), [("53", True), ("", False)], ids=["lower-number", "nothing"],
 )
-def test_restore_guidance_follows_the_set_of_migrations(tmp_path, added, answer, migrated):
+def test_restore_guidance_follows_the_set_of_migrations(tmp_path, added, migrated):
     result, _ = _restore_case(
         tmp_path, FAKE_TOC_CONTENT=OWNED_TOC, FAKE_SCHEMA_VERSION="100", FAKE_ADDED_VERSIONS=added,
-        FAKE_ADDED_EXIT=answer, FAKE_ARCHIVE_VERSIONS=" ".join(map(str, (*sorted(TO_52), 100))),
+        FAKE_ARCHIVE_VERSIONS=" ".join(map(str, (*sorted(TO_52), 100))),
         **_policy(*sorted(TO_52), 53, 100),
     )
 
