@@ -9,7 +9,7 @@ import pytest
 
 pytestmark = pytest.mark.ops
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / 'scripts/provision_roles.sh'
+SCRIPT = ROOT / 'tests/fixtures/p0_roles/provision_roles.sh'
 
 
 def test_shellcheck_reports_no_findings():
@@ -29,7 +29,7 @@ def test_wrapper_passes_only_fixed_mode_in_argv(tmp_path):
     result = subprocess.run(['bash',str(SCRIPT),'--fixture'],env={**os.environ,
         'PYTHON':str(fake),'ARG_FILE':str(output),'DATABASE_URL':url},capture_output=True,text=True)
     assert result.returncode == 0
-    assert output.read_text().splitlines() == ['-m','app.role_setup','--fixture']
+    assert output.read_text().splitlines() == ['-m','tests.p0_role_setup','--fixture']
     assert password not in result.stdout + result.stderr + output.read_text()
 
 
@@ -49,7 +49,7 @@ def test_missing_database_url_is_rejected():
 
 def test_wrapper_uses_python_on_path_without_a_local_virtualenv(tmp_path):
     checkout = tmp_path / "checkout"
-    scripts = checkout / "scripts"
+    scripts = checkout / "tests" / "fixtures" / "p0_roles"
     scripts.mkdir(parents=True)
     wrapper = scripts / SCRIPT.name
     shutil.copyfile(SCRIPT, wrapper)
@@ -66,4 +66,4 @@ def test_wrapper_uses_python_on_path_without_a_local_virtualenv(tmp_path):
         capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == 0, result.stderr
-    assert output.read_text().splitlines() == ["-m", "app.role_setup", "--fixture"]
+    assert output.read_text().splitlines() == ["-m", "tests.p0_role_setup", "--fixture"]
