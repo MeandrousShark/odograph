@@ -11,6 +11,7 @@ import asyncio
 import os
 import re
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -25,10 +26,11 @@ from starlette.responses import Response
 from app.accounts import create_admin, get_account
 from app.api_grants import authenticate_access_token, create_grant, refresh_grant
 from app.api_v1 import WebSessionMiddleware
-from app.application_roles import application_role_pools
+from app.application_roles import application_role_pools, prepare_application_roles
 from app.auth import AuthRedirect, require_user
-from app.db import MIGRATIONS_DIR, make_pool, run_migrations
+from app.db import MIGRATIONS_DIR, make_pool
 from tests.auth_db_fixtures import auth_config
+from tests.historical_schema import prepare_historical_roles, run_historical_migrations
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -91,8 +93,10 @@ esac
 # The image's own command. A release before the random part added only the
 # minimum, which a spread of one reproduces.
 APP_ROLES = """
-import os
+import os, pathlib
 import app.application_roles as roles
+import app.db as db
+db.MIGRATIONS_DIR = pathlib.Path(os.environ.get("IMAGE_MIGRATIONS", db.MIGRATIONS_DIR))
 roles.RESTORE_AUTH_VERSION_SPREAD = int(os.environ.get("VERSION_SPREAD", roles.RESTORE_AUTH_VERSION_SPREAD))
 roles.main()
 """
@@ -454,28 +458,46 @@ def _archive(server: _Database, *options: str) -> bytes:
 @pytest.fixture(scope="module")
 def accounts_dump(server):
     """An archive of the real schema with two signed-in accounts."""
-    async def seed() -> list[int]:
+    server.recreate()
+    asyncio.run(prepare_application_roles(server.url))
+    account_ids = asyncio.run(_seed_accounts(server))
+    issued = _Site(server.url).sign_in(account_ids)
+    assert _Site(server.url).works(issued) == [(True, True)] * 2
+    return _archive(server), account_ids, issued
+
+
+@pytest.fixture(scope="module")
+def older_dump(server):
+    """The same from the newest 1.x schema, as a 1.x release set it up."""
+    async def install():
         pool = make_pool(server.url)
         await pool.open(wait=True)
         try:
-            await run_migrations(pool)
-            async with application_role_pools(server.url) as roles:
-                async with roles.control.connection() as conn:
-                    first = (await create_admin(conn, "admin@example.invalid", "synthetic-hash"))["id"]
-            async with pool.connection() as conn:
-                second = (await (await conn.execute(
-                    "INSERT INTO accounts(email,password_hash,is_admin,auth_version) "
-                    "VALUES('member@example.invalid','synthetic-hash',false,7) RETURNING id")).fetchone())[0]
-                await conn.execute("INSERT INTO account_settings(account_id) VALUES(%s)", (second,))
-            return [first, second]
+            await run_historical_migrations(pool)
+            await prepare_historical_roles(server.url)
         finally:
             await pool.close()
 
     server.recreate()
-    account_ids = asyncio.run(seed())
-    issued = _Site(server.url).sign_in(account_ids)
-    assert _Site(server.url).works(issued) == [(True, True)] * 2
-    return _archive(server), account_ids, issued
+    asyncio.run(install())
+    account_ids = asyncio.run(_seed_accounts(server))
+    assert server.sql("SELECT max(version) FROM schema_migrations") == "52"
+    return _archive(server), account_ids
+
+
+async def _seed_accounts(server) -> list[int]:
+    pool = make_pool(server.url)
+    await pool.open(wait=True)
+    try:
+        async with pool.connection() as conn:
+            first = (await create_admin(conn, "admin@example.invalid", "synthetic-hash"))["id"]
+            second = (await (await conn.execute(
+                "INSERT INTO accounts(email,password_hash,is_admin,auth_version) "
+                "VALUES('member@example.invalid','synthetic-hash',false,7) RETURNING id")).fetchone())[0]
+            await conn.execute("INSERT INTO account_settings(account_id) VALUES(%s)", (second,))
+        return [first, second]
+    finally:
+        await pool.close()
 
 
 # Each leaves the archive's role schema and data as they are.
@@ -648,6 +670,141 @@ def test_restore_interrupted_before_the_roles_are_finalized_needs_a_fresh_databa
     fresh = _restore(tmp_path, server, archive)
     assert fresh.returncode == 0, fresh.stderr
     _assert_restored_and_signed_out(server, accounts_dump)
+
+
+SUPERSEDED = "public.issue_member_invitation(bigint,text,text)"
+
+
+def test_a_1x_archive_is_migrated_and_given_its_roles_before_the_restore_ends(tmp_path, server, older_dump):
+    archive, account_ids = older_dump
+    server.recreate()
+    (tmp_path / "archive.dump.manifest").write_text("schema_version=52\n")
+
+    result = _restore(tmp_path, server, archive)
+
+    assert result.returncode == 0, result.stderr
+    assert f"Restored schema version: {NEWEST_MIGRATION}" in result.stdout
+    assert f"migrated the database from schema version 52 to {NEWEST_MIGRATION}" in result.stdout
+    assert "start the release this restore used" in result.stdout
+    assert "startup migrations" not in result.stdout
+    # The manifest describes the archive, not what the restore made of it.
+    assert "manifest" not in result.stderr
+    assert server.sql(f"SELECT to_regprocedure('{SUPERSEDED}') IS NULL") == "t"
+    assert server.sql(
+        "SELECT count(*) FROM pg_proc p WHERE pronamespace='public'::regnamespace "
+        "AND has_function_privilege('odograph_runtime', p.oid, 'EXECUTE') "
+        "AND has_function_privilege('odograph_control', p.oid, 'EXECUTE') "
+        "AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid=p.oid AND d.deptype='e')") == "0"
+    versions = _versions(server)
+    assert all(versions[owner] >= MINIMUM_STEP for owner in account_ids)
+    site = _Site(server.url)
+    assert site.works(site.sign_in(account_ids)) == [(True, True)] * 2
+    # What the next start runs: nothing is pending and nothing has drifted.
+    asyncio.run(prepare_application_roles(server.url))
+
+
+def test_an_archive_of_the_same_schema_announces_no_later_migration(tmp_path, server, accounts_dump):
+    server.recreate()
+    result = _restore(tmp_path, server, accounts_dump[0])
+
+    assert result.returncode == 0, result.stderr
+    assert "migrated the database" not in result.stdout and "startup migrations" not in result.stdout
+
+
+def test_a_restore_that_applies_a_lower_number_says_that_it_migrated(tmp_path, server, accounts_dump):
+    newer = tmp_path / "image-migrations"
+    shutil.copytree(MIGRATIONS_DIR, newer)
+    (newer / "053_late.sql").write_text("-- migration-class: additive\n")
+    server.recreate()
+
+    result = _restore(tmp_path, server, accounts_dump[0], IMAGE_MIGRATIONS=str(newer))
+
+    assert result.returncode == 0, result.stderr
+    assert f"Restored schema version: {NEWEST_MIGRATION}" in result.stdout
+    assert "The restore applied migration 53" in result.stdout
+    assert "start the release this restore used" in result.stdout
+
+
+@pytest.mark.parametrize("dump", ["accounts_dump", "older_dump"], ids=["2.0", "1.x"])
+def test_an_archive_that_lost_its_role_state_is_refused_before_anything_changes(tmp_path, server, dump, request):
+    archive = request.getfixturevalue(dump)[0]
+    server.recreate()
+    _podman("exec", "-i", server.container, "pg_restore", "-U", "mileage", "-d", "mileage",
+            "--exit-on-error", stdin=archive)
+    lost = _archive(server, "--exclude-schema=odograph_service")
+    server.recreate()
+    before = _cluster_state(server)
+
+    result = _restore(tmp_path, server, lost)
+
+    assert result.returncode == 1
+    assert "lacks the managed role state" in result.stderr and "Nothing was changed" in result.stderr
+    assert server.relations() == "0"
+    assert _cluster_state(server) == before
+
+
+@pytest.mark.parametrize("table", ["managed_role_state", "recovery_metadata"])
+def test_an_archive_with_half_a_role_state_is_refused_before_anything_changes(tmp_path, server, accounts_dump, table):
+    server.recreate()
+    _podman("exec", "-i", server.container, "pg_restore", "-U", "mileage", "-d", "mileage",
+            "--exit-on-error", stdin=accounts_dump[0])
+    half = _archive(server, f"--exclude-table=odograph_service.{table}")
+    server.recreate()
+    before = _cluster_state(server)
+
+    result = _restore(tmp_path, server, half)
+
+    assert result.returncode == 1
+    assert "lacks the managed role state" in result.stderr and "Nothing was changed" in result.stderr
+    assert server.relations() == "0"
+    assert _cluster_state(server) == before
+
+
+def test_an_archive_of_a_1x_database_that_never_had_roles_is_set_up_by_the_next_start(tmp_path, server):
+    async def migrate():
+        pool = make_pool(server.url)
+        await pool.open(wait=True)
+        try:
+            await run_historical_migrations(pool)
+        finally:
+            await pool.close()
+
+    server.recreate()
+    asyncio.run(migrate())
+    archive = _archive(server)
+    server.recreate()
+
+    result = _restore(tmp_path, server, archive)
+
+    assert result.returncode == 0, result.stderr
+    assert "startup migrations, if any, will run" in result.stdout
+    asyncio.run(prepare_application_roles(server.url))
+    assert server.sql("SELECT max(version) FROM schema_migrations") == NEWEST_MIGRATION
+
+
+def test_a_migration_that_fails_after_the_load_needs_a_fresh_database(tmp_path, server, older_dump):
+    archive, account_ids = older_dump
+    newer = tmp_path / "image-migrations"
+    shutil.copytree(MIGRATIONS_DIR, newer)
+    (newer / f"{int(NEWEST_MIGRATION) + 1}_fails.sql").write_text("SELECT 1/0;")
+    server.recreate()
+
+    result = _restore(tmp_path, server, archive, IMAGE_MIGRATIONS=str(newer))
+
+    assert result.returncode == 1
+    assert "data restored, but restricted-role reconstruction, migrations" in result.stderr
+    assert "Keep the app stopped; restore into a fresh database" in result.stderr
+    assert "Restore complete" not in result.stdout
+    # Nothing of the step that failed is left, and no session was ended.
+    assert server.sql("SELECT max(version) FROM schema_migrations") == "52"
+    assert _versions(server) == dict(zip(account_ids, [1, 7]))
+    again = _restore(tmp_path, server, archive)
+    assert again.returncode == 1
+    assert "not empty; refusing to restore over existing data" in again.stderr
+
+    server.recreate()
+    fresh = _restore(tmp_path, server, archive)
+    assert fresh.returncode == 0, fresh.stderr
 
 
 def _plain_accounts_dump(server: _Database, version: str) -> bytes:

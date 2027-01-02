@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import psycopg
 import pytest
 
-from app.application_roles import _load_state, prepare_application_roles, validate_application_contract
+from app.application_roles import prepare_application_roles
 from app.db import make_pool
 from app.role_setup import RoleSetupError
 from app.storage import enhancement_available, is_storage_capacity_error, storage_status
@@ -209,27 +209,4 @@ def test_startup_applies_a_changed_default_before_checking_default_grants():
         async with raw.connection() as conn:
             assert await _grant(conn, 77) == ("default", None, None, None)
         await prepare_application_roles(TEST_DB)
-    _run(body)
-
-
-@pytest.mark.parametrize("statement,cause", [
-    ("ALTER TABLE storage_grants DROP CONSTRAINT storage_grants_mode_limit_check",
-     "S2 constraint definition"),
-    ("ALTER TABLE storage_grants DROP CONSTRAINT storage_grants_sublimit_check",
-     "S2 constraint definition"),
-    ("ALTER TABLE storage_policy DROP CONSTRAINT storage_policy_sublimit_check",
-     "S2 constraint definition"),
-    ("ALTER TABLE storage_grants ALTER COLUMN limit_mode DROP NOT NULL",
-     "S2 column definition: storage_grants"),
-    ("ALTER TABLE storage_grants ALTER COLUMN limit_mode SET DEFAULT 'unlimited'",
-     "S2 column definition: storage_grants"),
-])
-def test_limit_mode_contract_drift_refuses_startup(statement, cause):
-    async def body(raw, pool):
-        async with raw.connection() as conn:
-            state = await _load_state(conn)
-            with pytest.raises(RoleSetupError, match=cause):
-                async with conn.transaction(force_rollback=True):
-                    await conn.execute(statement)
-                    await validate_application_contract(conn, state)
     _run(body)

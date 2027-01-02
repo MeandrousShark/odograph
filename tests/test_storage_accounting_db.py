@@ -7,7 +7,7 @@ import pytest
 
 from app.account_context import account_id
 from app.db import make_pool
-from conftest import add_test_account, reset_account_db, seed_tracking_device
+from conftest import run_migrations, add_test_account, reset_account_db, seed_tracking_device
 from tests.historical_schema import run_historical_migrations
 
 TEST_DB = os.environ.get('TEST_DATABASE_URL')
@@ -198,7 +198,7 @@ def test_concurrent_same_account_updates_serialize_before_personal_row_locks():
 def test_forward_backfill_keeps_legacy_copied_labels_without_truncation(monkeypatch,tmp_path):
     import shutil
     import app.db as db_module
-    from app.db import MIGRATIONS_DIR, run_migrations
+    from app.db import MIGRATIONS_DIR
     from conftest import drop_and_recreate_schema, restore_test_schema
 
     old=tmp_path/'old'

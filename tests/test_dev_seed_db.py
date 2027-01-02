@@ -224,7 +224,7 @@ def test_refusal_comes_before_migrations_and_role_setup(monkeypatch):
             await reset_db(owner)
             async with owner.connection() as conn:
                 await create_admin(conn, "real@example.com", "unused-hash")
-            monkeypatch.setattr(dev_seed, "run_migrations", must_not_run)
+            monkeypatch.setattr(dev_seed, "prepare_application_roles", must_not_run)
             monkeypatch.setattr(dev_seed, "application_role_pools", must_not_run)
             with pytest.raises(RuntimeError, match="requires the synthetic development account"):
                 await main_async(TEST_DB)
@@ -248,7 +248,7 @@ def test_refuses_the_development_account_beside_an_invited_one(monkeypatch):
                 await conn.execute(
                     "INSERT INTO accounts (email, password_hash) VALUES ('invited@example.com', 'unused')"
                 )
-            monkeypatch.setattr(dev_seed, "run_migrations", must_not_run)
+            monkeypatch.setattr(dev_seed, "prepare_application_roles", must_not_run)
             monkeypatch.setattr(dev_seed, "application_role_pools", must_not_run)
             with pytest.raises(RuntimeError, match="requires the synthetic development account"):
                 await main_async(TEST_DB)
@@ -270,7 +270,7 @@ def test_refuses_a_finished_bootstrap_with_no_accounts_left(monkeypatch):
             async with owner.connection() as conn:
                 cur = await conn.execute("UPDATE instance_state SET bootstrap_completed_at = now()")
                 assert cur.rowcount == 1
-            monkeypatch.setattr(dev_seed, "run_migrations", must_not_run)
+            monkeypatch.setattr(dev_seed, "prepare_application_roles", must_not_run)
             monkeypatch.setattr(dev_seed, "application_role_pools", must_not_run)
             with pytest.raises(RuntimeError, match="requires the synthetic development account"):
                 await main_async(TEST_DB)

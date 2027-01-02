@@ -82,10 +82,10 @@ from psycopg.conninfo import conninfo_to_dict
 
 from app.config import DEMO_MODE_NOTICE
 from app.dashboard import WeekBounds, week_bounds
-from app.db import make_pool, run_migrations
+from app.db import make_pool
 from app.account_context import AccountPool, AccountPrincipal, account_id, control_connection
 from app.accounts import create_admin, account_exists, get_account_by_email, set_account_display_name
-from app.application_roles import application_role_pools
+from app.application_roles import application_role_pools, prepare_application_roles
 from app.capacity import AdmissionManager
 from app.local_auth import hash_password
 from app.detector.core import Params, Point, haversine_m
@@ -793,9 +793,9 @@ async def main_async(database_url: str, scenario: str | None = None) -> None:
     try:
         async with bootstrap_pool.connection() as conn:
             await _refuse_a_real_database(conn)
-        await run_migrations(bootstrap_pool)
     finally:
         await bootstrap_pool.close()
+    await prepare_application_roles(database_url)
     async with application_role_pools(database_url) as pools:
         async with control_connection(pools.control) as conn:
             account = await get_account_by_email(conn, DEV_EMAIL)

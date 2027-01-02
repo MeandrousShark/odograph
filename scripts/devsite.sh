@@ -458,18 +458,10 @@ cmd_migrate() {
     (cd "$REPO_ROOT" && "$PYTHON_BIN" -c '
 import asyncio
 import os
-from app.db import make_pool, run_migrations
+from app.application_roles import prepare_application_roles
 from app.config import Config
 
-async def _run():
-    pool = make_pool(os.environ["DATABASE_URL"])
-    await pool.open(wait=True)
-    try:
-        await run_migrations(pool, Config.from_env())
-    finally:
-        await pool.close()
-
-asyncio.run(_run())
+asyncio.run(prepare_application_roles(os.environ["DATABASE_URL"], storage_config=Config.from_env()))
 ')
     echo "Migrations applied."
 }

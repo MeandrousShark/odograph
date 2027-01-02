@@ -20,12 +20,12 @@ import pytest
 
 import app.application_roles as roles_module
 import app.db as db_module
-from app.application_roles import apply_application_roles, prepare_application_roles
+from app.application_roles import prepare_application_roles, validate_application_contract
 from app.db import (
-    MIGRATIONS_DIR, SCHEMA_FLOOR, SchemaTooNewError, apply_migrations, check_ledger, make_pool,
-    migration_connection, read_ledger, run_migrations,
+    MIGRATIONS_DIR, SCHEMA_FLOOR, SchemaTooNewError, apply_migrations, check_ledger,
+    lock_migrations, make_pool, read_ledger,
 )
-from conftest import bootstrap_test_account, drop_and_recreate_schema
+from conftest import run_migrations, bootstrap_test_account, drop_and_recreate_schema
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
 pytestmark = [
@@ -92,7 +92,7 @@ SEEN = {"relations", "columns", "comments", "default privileges", "schemas", "se
 ORDERS = {"synthetic": (53, SYNTHETIC)}
 # The synthetic 053's entry in the role contract. A shipped migration brings its
 # own in app/application_roles.py.
-SYNTHETIC_REFERENCE_TABLES = ("synthetic_reference",)
+SYNTHETIC_TABLES = {"synthetic_reference": "reference"}
 
 SEED = """
 INSERT INTO tracking_devices (account_id, label) VALUES (41, 'phone');
@@ -199,8 +199,9 @@ async def _state(conn):
 
 async def _end_state(pool, stages):
     """Start a release with each stage's files in turn, then undo it all."""
-    async with migration_connection(pool) as conn:
+    async with pool.connection() as conn:
         async with conn.transaction(force_rollback=True):
+            await lock_migrations(conn)
             # A draw from a sequence outlives a rollback, unless the transaction
             # first gives the sequence new storage of its own.
             for (name,) in await (await conn.execute("SELECT seqrelid::regclass::text FROM pg_sequence")).fetchall():
@@ -209,13 +210,16 @@ async def _end_state(pool, stages):
                 await conn.execute("SELECT setval(%s, %s, %s)", (name, *position))
             for paths in stages:
                 known = {db_module._migration_version(path) for path in paths}
-                check_ledger(await read_ledger(conn), known)
-                await apply_migrations(conn, paths)
+                ledger = await read_ledger(conn)
+                check_ledger(ledger, known)
+                await apply_migrations(
+                    conn, [path for path in paths if db_module._migration_version(path) not in ledger])
                 assert await read_ledger(conn) == known
                 # What the commit between two real starts settles.
                 await conn.execute("SET CONSTRAINTS ALL IMMEDIATE; SET CONSTRAINTS ALL DEFERRED")
             # Today's contract holds only once every known migration is applied.
-            await apply_application_roles(conn)
+            await roles_module._apply_contract(conn, ())
+            await validate_application_contract(conn, await roles_module._load_state(conn))
             return await _state(conn)
 
 
@@ -251,6 +255,8 @@ def test_a_1x_migration_ends_the_same_before_and_after_the_2_0_ones(monkeypatch,
             await drop_and_recreate_schema(pool)
             with monkeypatch.context() as patch:
                 patch.setattr(db_module, "MIGRATIONS_DIR", floor)
+                # The migration that drops it is not among these files.
+                patch.setattr(roles_module, "RETIRED_FUNCTIONS", ())
                 await run_migrations(pool)
                 await prepare_application_roles(TEST_DB)
             await bootstrap_test_account(pool)
@@ -259,15 +265,17 @@ def test_a_1x_migration_ends_the_same_before_and_after_the_2_0_ones(monkeypatch,
 
             with monkeypatch.context() as patch:
                 if synthetic is not None:
-                    for name in ("TABLES", "REFERENCE_TABLES"):
-                        patch.setattr(roles_module, name, getattr(roles_module, name) + SYNTHETIC_REFERENCE_TABLES)
+                    patch.setattr(roles_module, "TABLES", {**roles_module.TABLES, **SYNTHETIC_TABLES})
+                    patch.setattr(roles_module, "RETIRED_FUNCTIONS", ())
                 first, last = await _both_orders(pool, tmp_path, late, synthetic)
             for part in first:
                 assert first[part] == last[part], part
             assert first.keys() == last.keys()
 
             # The comparison sees an order that matters.
-            first, last = await _both_orders(pool, tmp_path, 53, CONFLICTING)
+            with monkeypatch.context() as patch:
+                patch.setattr(roles_module, "RETIRED_FUNCTIONS", ())
+                first, last = await _both_orders(pool, tmp_path, 53, CONFLICTING)
             assert {part for part in first if first[part] != last[part]} == SEEN
             assert {row[0] for row in set(first["sequences"]) ^ set(last["sequences"])} == {
                 "places_id_seq", "trips_id_seq"}

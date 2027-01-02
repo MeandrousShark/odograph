@@ -2,7 +2,7 @@
 
 Nothing here touches schema public. The fixture builds its own schema, its
 own representative parent/child tables, and the four managed roles from
-app/role_setup.py, then drops all of it again. That matters
+tests/p0_role_setup.py, then drops all of it again. That matters
 twice over: tests/conftest.py's reset machinery truncates public and raises
 on schema objects left behind there, and roles are cluster-wide, so they
 survive every reset in this suite and would follow a leak into every later
@@ -36,7 +36,7 @@ from app.account_context import (
     current_account_context,
     runtime_privilege_problems,
 )
-from app.role_setup import ALL_ROLES, SQL_DIR, _prepare
+from tests.p0_role_setup import ALL_ROLES, SQL_DIR, _prepare
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
 pytestmark = [

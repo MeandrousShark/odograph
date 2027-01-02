@@ -14,7 +14,8 @@ from app.accounts import create_admin
 from app.application_roles import (
     finalize_application_restore, prepare_application_restore, prepare_application_roles,
 )
-from app.db import MIGRATIONS_DIR, make_pool, run_migrations
+from app.db import MIGRATIONS_DIR, make_pool
+from conftest import run_migrations
 from tests.historical_schema import (
     finalize_historical_restore, prepare_historical_roles, run_historical_migrations,
 )

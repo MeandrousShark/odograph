@@ -1,5 +1,5 @@
 -- Versioned p0-v1 security contract for the fixed disposable fixture.
--- Role identities and managed secrets are owned by app.role_setup.
+-- Role identities and managed secrets are owned by tests/p0_role_setup.py.
 DO $provision$
 DECLARE
  obj record;

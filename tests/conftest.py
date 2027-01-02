@@ -33,7 +33,10 @@ from psycopg import sql
 from psycopg_pool import AsyncConnectionPool
 import pytest
 
-from app.db import MIGRATIONS_DIR, make_pool, run_migrations
+from app.db import (
+    FIRST_2_0_MIGRATION, MIGRATIONS_DIR, apply_migrations, lock_migrations, make_pool, pending_migrations,
+    read_ledger,
+)
 from app.local_auth import hash_password
 from app.account_context import (
     CONTROL_ROLE, RUNTIME_ROLE, AccountPool, AccountPrincipal, account_id,
@@ -317,11 +320,41 @@ async def _restore_seed_snapshot(
         await conn.execute("SELECT setval(%s,%s,%s)", ("public." + sequence, value, called))
 
 
+async def run_migrations(pool, config=None) -> None:
+    """Migrate without applying the role contract, which the app never does.
+
+    For tests that need a schema before its roles, and for one migration.
+    """
+    async with pool.connection() as conn:
+        await lock_migrations(conn)
+        pending = await pending_migrations(conn)
+        await apply_migrations(conn, pending.values(), config)
+
+
 @timing_records.timed("provision_roles")
 async def provision_test_roles(pool) -> None:
     """Provision the real restricted roles on a freshly migrated test schema."""
     from app.application_roles import prepare_application_roles
+    await create_role_state(pool)
     await prepare_application_roles(pool.conninfo)
+
+
+async def create_role_state(pool) -> None:
+    """Give a migrated schema without role state its state, roles and contract.
+
+    The app refuses such a database once it has a 2.0 migration, because it
+    never commits one. Tests that migrate first and add the roles later, or
+    replace the role state, call this in between.
+    """
+    from app import application_roles as roles
+    async with pool.connection() as conn:
+        applied = await read_ledger(conn) or {0}
+        if max(applied) < FIRST_2_0_MIGRATION or await roles._has_role_state(conn):
+            return
+        await roles._check_role_database_ownership(conn)
+        await roles._create_role_state(conn)
+        await roles._create_identities(conn)
+        await roles._apply_contract(conn, ())
 
 
 async def _is_provisioned(conn) -> bool:
@@ -531,8 +564,8 @@ async def provisioned_role_pools(pool):
     """Real control and runtime pools for one block, then closed.
 
     A stand-in for app.application_roles.application_role_pools() in tests
-    that are not about it: that validates the role contract on every new
-    connection, which costs most of a second per test.
+    that are not about it: that validates the role contract three times, which
+    adds up over the suite.
     tests/test_application_roles_db.py covers the real pools.
     """
     try:

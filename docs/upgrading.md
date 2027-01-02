@@ -205,16 +205,18 @@ an install the rehearsal cannot run on.
 
 ## What happens on its own
 
-- **Migrations** run at startup in one transaction. A failed migration rolls
-  back completely, so the database is unchanged: read the error, fix the
-  cause, and start again or go back to the previous image. A migration that
+- **Migrations** run at startup in one transaction, together with the
+  database roles' rights. A failure in either rolls back completely, so the
+  database is unchanged: read the error, fix the cause, and start again or go
+  back to the previous image. A migration that
   commits is permanent; there are no down migrations.
 - **Databases a release does not support are refused** before anything
   changes. Since 1.0, an image refuses to start against a database a newer
   release has migrated. 2.0 also refuses one older than 1.9.1, one with a
   migration it does not know, one whose record of migrations is damaged, and
-  one that holds data but no such record. The message names what was found and
-  what to do.
+  one that holds data but no such record. A database that was set up before but
+  lost its `odograph_service` schema, which holds the restricted roles'
+  passwords, is refused too. The message names what was found and what to do.
 - **Detector version changes**, below.
 
 ## Detector version changes

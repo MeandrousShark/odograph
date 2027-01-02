@@ -59,7 +59,17 @@ PostGIS must meet these conditions, or startup refuses to serve:
   them.
 
 On every start Odograph validates the roles, grants, ownership and row-level
-security, and refuses to serve if they do not match.
+security, and refuses to serve if they do not match. It sets them only on a
+new install, on a start that upgrades the database and in a restore, and an
+upgrade first refuses a database whose roles or tables were changed by hand.
+
+While it runs, Odograph repeats the validation every hour. A confirmed
+mismatch is logged, makes `/healthz` fail and stops the process after about
+ten seconds. If the container restarts, startup refuses with the same cause:
+undo the change it names. The check of each role stops after three seconds,
+though a server that does not answer can hold its connection longer. A check
+that stopped or could not reach the database is logged and tried again an hour
+later.
 
 ### Logical storage accounting
 

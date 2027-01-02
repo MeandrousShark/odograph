@@ -14,11 +14,11 @@ from psycopg import errors
 
 from app.account_settings import AccountSettings, CONFIG_PREFERENCE_COLUMNS
 from app.accounts import create_admin, get_account
-from app.db import MIGRATIONS_DIR, make_pool, run_migrations
+from app.db import MIGRATIONS_DIR, make_pool
 from app.invitations import issue_invitation, redeem_invitation
 from app.local_auth import verify_password
 from app.ownership import OwnershipMigrationError, import_legacy_configuration
-from conftest import LATEST_SCHEMA_VERSION, drop_and_recreate_schema, provisioned_role_pools
+from conftest import run_migrations, LATEST_SCHEMA_VERSION, drop_and_recreate_schema, provisioned_role_pools
 from tests.historical_schema import run_historical_migrations
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
@@ -94,6 +94,7 @@ async def _legacy_upgrade_admits_member():
             await conn.execute(
                 "INSERT INTO accounts(id,email,password_hash) VALUES(42,'legacy@example.test','hash')")
         await run_historical_migrations(pool, _legacy_config())
+        await run_migrations(pool)
         assert await _fetch(pool, "SELECT max(version) FROM schema_migrations") == [(LATEST_SCHEMA_VERSION,)]
         assert await _fetch(
             pool,

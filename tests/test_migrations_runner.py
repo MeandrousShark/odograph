@@ -1,8 +1,8 @@
-"""Non-DB tests for app.db.run_migrations's filename validation.
+"""Non-DB tests for the migration runner's filename and ledger checks.
 
-Validation runs before any pool connection is opened, so this can be
-exercised without a real database: a `FakePool` whose `.connection()` would
-raise if ever called proves nothing was applied.
+Filenames are validated before the first statement, so this can be exercised
+without a real database: a `FakeConnection` whose `execute()` would raise if
+ever called proves nothing was applied.
 """
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import asyncio
 
 import pytest
 
+from app.application_roles import setup_database
 from app.db import (
     DETECTOR_ACCOUNT_LOCK_CLASS_ID,
     DETECTOR_ADVISORY_LOCK_KEY,
@@ -30,14 +31,13 @@ from app.db import (
     check_ledger,
     known_migrations,
     newest_migration_version,
-    run_migrations,
 )
 from tests.ledger_cases import LEDGER_CASES, TO_52
 
 
-class FakePool:
-    def connection(self):
-        raise AssertionError("run_migrations touched the pool before validating filenames")
+class FakeConnection:
+    async def execute(self, *args, **kwargs):
+        raise AssertionError("setup touched the database before validating filenames")
 
 
 def test_advisory_lock_registry_preserves_every_deployed_key():
@@ -70,7 +70,7 @@ def test_bad_migration_filename_rejected_before_applying_anything(tmp_path, monk
     monkeypatch.setattr(db_module, "MIGRATIONS_DIR", tmp_path)
 
     with pytest.raises(ValueError, match="not_numbered.sql"):
-        asyncio.run(run_migrations(FakePool()))
+        asyncio.run(setup_database(FakeConnection()))
     with pytest.raises(ValueError, match="not_numbered.sql"):
         known_migrations()
 

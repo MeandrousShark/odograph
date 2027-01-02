@@ -12,8 +12,9 @@ import pytest
 from psycopg import Error
 
 import app.invitations as invitations
-from app.application_roles import INVITATION_FUNCTIONS, SQL_DIR
+from app.application_roles import SQL_DIR
 from app.db import INVITATION_EMAIL_LOCK_CLASS_ID
+from tests.contract_1x import INVITATION_FUNCTIONS
 
 
 def test_migrations_match_current_invitation_functions():

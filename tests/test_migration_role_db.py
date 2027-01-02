@@ -9,8 +9,8 @@ import pytest
 from psycopg import AsyncConnection, sql
 from psycopg.conninfo import make_conninfo
 
-from app.db import MigrationRoleError, check_migration_role, make_pool, run_migrations
-from conftest import reset_account_db
+from app.db import MigrationRoleError, check_migration_role, make_pool
+from conftest import run_migrations, reset_account_db
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(not TEST_DB, reason="requires disposable PostGIS")

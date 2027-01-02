@@ -9,9 +9,8 @@ import pytest
 from psycopg import errors
 
 import app.db as db_module
-from app import application_roles
 from app.application_roles import prepare_application_roles
-from app.db import MIGRATIONS_DIR, make_pool, run_migrations
+from app.db import MIGRATIONS_DIR, make_pool
 from app.role_setup import RoleSetupError
 from app.storage import is_storage_capacity_error, storage_status
 from app.storage_limits import (
@@ -21,8 +20,9 @@ from app.storage_limits import (
     list_account_storage,
     set_account_storage_limit,
 )
-from conftest import (add_test_account, drop_and_recreate_schema, reset_account_db,
+from conftest import (run_migrations, add_test_account, drop_and_recreate_schema, reset_account_db,
                       restore_test_schema, restricted_role_pools)
+from tests import contract_1x
 from tests.historical_schema import prepare_historical_roles, run_historical_migrations
 
 
@@ -403,8 +403,9 @@ def test_upgrade_from_schema_46_adds_the_editor_without_reprovisioning(monkeypat
                 raise AssertionError("upgrade must validate rather than provision")
 
             with monkeypatch.context() as patch:
-                patch.setattr(application_roles, "_provision", forbidden_reprovision)
-                await prepare_application_roles(TEST_DB)
+                patch.setattr(contract_1x, "_provision", forbidden_reprovision)
+                await prepare_historical_roles(TEST_DB)
+            await prepare_application_roles(TEST_DB)
             async with raw.connection() as conn:
                 assert await (await conn.execute(
                     "SELECT * FROM storage_grants ORDER BY account_id")).fetchall() == grants

@@ -25,7 +25,7 @@ log = logging.getLogger(__name__)
 # with the reason it does not; tests/test_portable_sources.py requires one of
 # the two. The schema version is only a guard: a change to what a bundle holds
 # raises FORMAT_VERSION.
-ACCEPTED_SOURCES = frozenset({(3, 52)})
+ACCEPTED_SOURCES = frozenset({(3, 52), (3, 100)})
 REFUSED_SCHEMAS: dict[int, str] = {}
 
 

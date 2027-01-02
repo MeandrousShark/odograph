@@ -110,11 +110,16 @@ and refuses a database that already holds application data. It checks the
 archive's `.sha256` first, which must sit beside it. Before changing anything
 it refuses an archive from a release newer than the installed one. 2.0 also
 refuses one from before 1.9.1 ([Upgrading to 2.0](upgrading.md#upgrading-to-20))
-and one whose record of migrations is missing or damaged. The data loads in one transaction. It then
-recreates the restricted roles and validates the security contract, and prints
-the restored schema version. Do not let a backup job write the same file
-meanwhile: the script refuses an archive that changed after it was checked.
-Starting the app runs any migrations the release adds.
+and one whose record of migrations is missing or damaged, or that lacks the
+`odograph_service` schema although its roles had been set up. The data loads in
+one transaction. It then
+recreates the restricted roles, runs any migrations the release adds and
+validates the security contract, and prints the restored schema version. Once
+it has migrated the data, an older release refuses the database. Do not let a
+backup job write the same file meanwhile: the script refuses an archive that
+changed after it was checked.
+
+A 1.x release leaves its migrations to the next start of the app.
 
 If the load fails, the script checks the database and says which applies:
 
@@ -124,8 +129,8 @@ If the load fails, the script checks the database and says which applies:
   again. If it refuses because the database is not empty, restore into a new
   project as in [Disaster recovery](#disaster-recovery).
 
-If the script reports that data was restored but security validation or signing
-out old sessions failed, or that the archive changed while it was loading, the
+If the script reports that data was restored but a migration, security
+validation or signing out old sessions failed, or that the archive changed while it was loading, the
 restore did not succeed. Keep the app stopped and restore into another fresh
 database with the matching release. Do not loosen permissions or row-level
 security to get past it.

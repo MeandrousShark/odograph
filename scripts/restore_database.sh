@@ -124,6 +124,8 @@ verify_checksum() {
 # of the archive first: Podman can drop the output of a command that ends
 # with input left, and still report success.
 COMPLETE_MARKER="; odograph-output-complete"
+# The same number as in app/db.py.
+FIRST_2_0_MIGRATION=100
 
 read_toc() {
     local output
@@ -138,12 +140,19 @@ read_toc() {
 
 # Reads the contents once into words such as "schema:tiger ". A failed read must
 # not look like a missing entry, which would skip a check that depends on it.
+# "role-setup" stands for what only the role setup leaves on a public table: a
+# policy, or a managed role as its owner.
 read_toc_entries() {
     toc_entries="$(awk '
         $4 == "EXTENSION" { printf "extension:%s ", $6 }
         $4 == "SCHEMA" { printf "schema:%s ", $6 }
-        $4 == "TABLE" && $5 == "public" { printf "table:%s ", $6 }
-        END { print "end" }
+        $4 == "TABLE" && $5 == "public" {
+            printf "table:%s ", $6
+            if ($NF ~ /^odograph_(migrate|bootstrap|control|runtime)$/) roles = 1
+        }
+        $4 == "TABLE" && $5 == "odograph_service" { printf "table:odograph_service.%s ", $6 }
+        $4 == "POLICY" && $5 == "public" { roles = 1 }
+        END { if (roles) printf "role-setup "; print "end" }
     ' <<< "$toc")" || toc_entries=""
     case "$toc_entries" in
         *end) ;;
@@ -446,7 +455,7 @@ cleanup_restore_tmp() {
 }
 
 report_unfinished_restore() {
-    echo "error: data restored, but restricted-role reconstruction, security validation or signing out old sessions failed or did not finish. Keep the app stopped; restore into a fresh database with the matching application image." >&2
+    echo "error: data restored, but restricted-role reconstruction, migrations, security validation or signing out old sessions failed or did not finish. Keep the app stopped; restore into a fresh database with the matching application image." >&2
 }
 
 # The load runs in its own process group, so this also stops the runtime
@@ -644,6 +653,19 @@ if [ "$image_policy" != "none" ]; then
     archive_state="$(classify_archive "$image_policy")" || archive_state=""
     case "$archive_state" in
         supported)
+            # The app refuses such a database too (_check_new_install in
+            # app/application_roles.py). Without either sign the archive is of a
+            # 1.x database that never had its roles, which the app sets up.
+            if ! toc_has schema:odograph_service \
+                && { [ "$archive_version" -ge "$FIRST_2_0_MIGRATION" ] || toc_has role-setup; }; then
+                echo "error: this archive is of a database that was set up before, but it lacks the managed role state (schema odograph_service). Nothing was changed. Use another backup." >&2
+                exit 1
+            fi
+            if toc_has schema:odograph_service \
+                && ! { toc_has table:odograph_service.managed_role_state && toc_has table:odograph_service.recovery_metadata; }; then
+                echo "error: this archive lacks the managed role state (schema odograph_service is incomplete). Nothing was changed. Use another backup." >&2
+                exit 1
+            fi
             echo "Archive schema version $archive_version is supported by the app image (newest $image_version)."
             ;;
         unversioned)
@@ -687,8 +709,9 @@ fi
 owned_archive=0
 if toc_has schema:odograph_service; then
     owned_archive=1
-    # Use the matching app image as a one-off tool; never start its server or
-    # apply migrations while reconstructing the archived security contract.
+    # The app image as a one-off tool, never its server. This creates the
+    # cluster's roles, which the archive's policies name. Migrations and grants
+    # wait for finalize-restore, after the load.
     if ! $compose_cmd run --rm --no-deps -T app python -m app.application_roles prepare-restore; then
         echo "error: restricted role preparation failed; no archive SQL was applied. Use the application image matching this backup." >&2
         exit 1
@@ -758,15 +781,42 @@ if [ -z "$restored_version" ]; then
 fi
 echo "Restored schema version: $restored_version"
 
+recorded_version="${archive_version:-$restored_version}"
+# What the restore applied. The highest version alone can miss a migration with
+# a lower number.
+added_versions=""
+added_known=1
+if [ -n "$archive_version" ]; then
+    [ "$restored_version" != 0 ] || added_known=0
+    archive_list="${archive_versions# }"
+    added_versions="$($compose_cmd exec -T db psql -U mileage -d mileage -Atc \
+        "SELECT string_agg(version::text, ', ' ORDER BY version) FROM schema_migrations WHERE version <> ALL('{${archive_list// /,}}'::int[])" 2>/dev/null)" || added_known=0
+fi
 manifest="${ARCHIVE}.manifest"
 if [ -f "$manifest" ]; then
     manifest_version="$(grep -m1 '^schema_version=' "$manifest" | cut -d= -f2-)"
-    # The database is the source of truth; a mismatch is worth flagging
-    # loudly but must not undo an already-committed restore.
-    if [ -n "$manifest_version" ] && [ "$manifest_version" != "$restored_version" ]; then
-        echo "WARNING: manifest schema_version ($manifest_version) does not match the restored database's schema_version ($restored_version)." >&2
+    # The archive's own record, since the restore may have migrated past it. A
+    # mismatch is worth flagging loudly but must not undo an already-committed
+    # restore.
+    if [ -n "$manifest_version" ] && [ "$manifest_version" != "$recorded_version" ]; then
+        echo "WARNING: manifest schema_version ($manifest_version) does not match the archive's schema_version ($recorded_version)." >&2
     fi
 fi
 
-echo "Restore complete. Next: start the exact application release that produced this backup (or the documented upgrade target) via: $compose_cmd up -d app"
-echo "That release's own startup migrations, if any, will run from here forward."
+if [ "$added_known" -eq 0 ]; then
+    echo "WARNING: could not read which migrations the restore applied, so an older release may refuse the database." >&2
+    echo "Restore complete. Next: start the release this restore used via: $compose_cmd up -d app"
+elif [ "$restored_version" != "$recorded_version" ]; then
+    echo "The restore migrated the database from schema version $recorded_version to $restored_version, so an older release refuses it."
+    echo "Restore complete. Next: start the release this restore used via: $compose_cmd up -d app"
+elif [ -n "$added_versions" ]; then
+    echo "The restore applied migration $added_versions to the database, so a release without it refuses the database."
+    echo "Restore complete. Next: start the release this restore used via: $compose_cmd up -d app"
+else
+    echo "Restore complete. Next: start the exact application release that produced this backup (or the documented upgrade target) via: $compose_cmd up -d app"
+    # An image older than the schema policy leaves the migrations to its start,
+    # and so does an archive from before the restricted roles.
+    if [ -z "${image_version:-}" ] || [ "$restored_version" -lt "$image_version" ]; then
+        echo "That release's own startup migrations, if any, will run from here forward."
+    fi
+fi

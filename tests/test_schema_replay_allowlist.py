@@ -35,10 +35,11 @@ _SCHEMA_REPLAY_MODULE_STEMS = {
     "test_migration_orders_db",  # schema 52, then later migrations in two orders
     "test_migrations_concurrency_db",
     "test_ownership_db",  # legacy schema 25 upgrades
+    "test_role_contract_db",  # schema 52 upgrades and refused or undone migrations
     "test_role_setup_db",  # account context scenarios drop the roles
     "test_schema_empty_db",  # first start on an empty database
     "test_storage_accounting_db",  # schema 39 forward backfill
-    "test_storage_ceilings_db",  # schema 40 and 41 role contracts, upgrade from 45
+    "test_storage_ceilings_db",  # upgrade from 45
     "test_storage_limit_editor_db",  # upgrade from 46
     "test_storage_roles_db",  # committed accounting trigger drift
     "test_upgrade_contract_db",  # historical provisioned upgrades

@@ -285,7 +285,43 @@ compose_base() {
     (cd "$BASE_DIR" && $compose_cmd "${files[@]}" "$@")
 }
 
+# Prints the project's app containers, without those of "compose run". Takes -q
+# for the running ones or -aq. Not every Compose labels a one-off container.
+app_containers() {
+    local filters=(--filter "label=com.docker.compose.project=$PROJECT" --filter label=com.docker.compose.service=app)
+    local one_off all
+    one_off="$("$runtime" ps -aq "${filters[@]}" --filter label=com.docker.compose.oneoff=True)" || return 1
+    all="$("$runtime" ps "$1" "${filters[@]}")" || return 1
+    awk 'NR == FNR { one_off[$0] = 1; next } $0 != "" && !($0 in one_off)' <(printf '%s\n' "$one_off") - <<< "$all"
+}
+
+# Prints the one running db container. Both Compose frontends label services;
+# podman-compose ps has no service filter.
+db_container() {
+    local id
+    id="$("$runtime" ps -q --filter "label=com.docker.compose.project=$PROJECT" \
+        --filter label=com.docker.compose.service=db)" || return 1
+    if [ -z "$id" ] || [ "$(wc -l <<< "$id")" -ne 1 ]; then
+        echo "error: expected exactly one running db container for project '$PROJECT'" >&2
+        return 1
+    fi
+    printf '%s\n' "$id"
+}
+
+# Docker Compose can start the other side's stopped container again although
+# the image is a new one. Only this container goes: --force-recreate can take
+# the database with it on podman-compose. Without -f a running app stays.
+remove_stopped_app() {
+    local id
+    id="$(app_containers -aq)" || step_fail "could not list the app containers of project '$PROJECT'"
+    [ -n "$id" ] || return 0
+    [ "$(wc -l <<< "$id")" -eq 1 ] \
+        || step_fail "expected at most one app container for project '$PROJECT'"
+    "$runtime" rm "$id" >/dev/null || step_fail "could not remove the stopped app container"
+}
+
 start_base_app() {
+    remove_stopped_app
     if [ -n "$BASE_IMAGE" ]; then
         compose_base up -d --no-build "$@"
     else
@@ -295,13 +331,20 @@ start_base_app() {
 
 # The candidate's database is up by now and holds the drill's detector lock, so
 # starting the app must not touch it. podman-compose 1.3.0 accepts --no-deps
-# but ignores it; there the running database simply stays.
+# but ignores it. There an "up" from another checkout replaces the database,
+# unless an app container still depends on it. So the step removes the old app
+# before it starts the candidate's database, and the lock comes after that.
 start_candidate_app() {
+    local step="$1" before after
+    before="$(db_container)" || step_fail "$step: could not identify the database container"
     if [ -n "$CANDIDATE_IMAGE" ]; then
         compose_cand up -d --no-build --no-deps app
     else
         compose_cand up -d --build --no-deps app
     fi
+    after="$(db_container)" || step_fail "$step: could not identify the database container after the candidate app started"
+    [ "$before" = "$after" ] \
+        || step_fail "$step: starting the candidate app replaced the database container ($before -> $after)"
 }
 
 # Same rule as compose_base above: each side keeps its own file set stable for
@@ -605,27 +648,32 @@ for path in paths:
     digest.update(f"{path}\0{hashlib.sha256(path.read_bytes()).hexdigest()}\n".encode())
 print("odograph-app-files", digest.hexdigest())'
 
-# A restore runs the app image and never builds it, and source builds of base
-# and candidate share one tag. This builds the checkout's own image and fails
-# unless the image Compose runs holds that checkout's files. A published image
-# must also be the very image that was asked for. The container is kept until
-# its image was read, since only it shows what Compose resolved.
-prepare_app_image() {
-    local step="$1" dir="$2" release="$3" published="$CANDIDATE_IMAGE" expected output found
-    local container="${PROJECT}-image-check" wanted="" resolved=""
-    [ "$dir" != "$BASE_DIR" ] || published="$BASE_IMAGE"
-    if [ -z "$published" ]; then
-        compose_dir "$dir" build app >/dev/null \
-            || step_fail "$step: could not build the $release app image before the restore"
-    fi
+published_image() {
+    if [ "$1" = "$BASE_DIR" ]; then printf '%s\n' "$BASE_IMAGE"; else printf '%s\n' "$CANDIDATE_IMAGE"; fi
+}
+
+published_image_id() {
+    "$runtime" image inspect --format '{{.Id}}' "$1"
+}
+
+# Sets COMPOSE_APP_IMAGE_ID to the image Compose runs for a checkout, and fails
+# unless it holds that checkout's files. Source builds of base and candidate
+# share one tag. A published image must also be the very image that was asked
+# for. The container is kept until its image was read, since only it shows what
+# Compose resolved.
+COMPOSE_APP_IMAGE_ID=""
+check_compose_app_image() {
+    local step="$1" dir="$2" release="$3" subject="$4" published expected output found wanted=""
+    local container="${PROJECT}-image-check"
+    published="$(published_image "$dir")"
     expected="$(cd "$dir" && python3 -c "$APP_FILES_DIGEST")" \
         || step_fail "$step: could not read the $release app files"
     output="$(compose_dir "$dir" run --name "$container" --no-deps -T app python -c "$APP_FILES_DIGEST")" \
         || step_fail "$step: could not read the files of the $release app image"
+    COMPOSE_APP_IMAGE_ID="$("$runtime" inspect --format '{{.Image}}' "$container")" \
+        || step_fail "$step: could not read which image Compose ran for the $release"
     if [ -n "$published" ]; then
-        resolved="$("$runtime" inspect --format '{{.Image}}' "$container")" \
-            || step_fail "$step: could not read which image Compose ran for the $release"
-        wanted="$("$runtime" image inspect --format '{{.Id}}' "$published")" \
+        wanted="$(published_image_id "$published")" \
             || step_fail "$step: could not read the identity of the published $release image"
     fi
     # The client can return just before the runtime counts the container as over.
@@ -633,12 +681,45 @@ prepare_app_image() {
         || step_fail "$step: could not remove the container that read the $release app image"
     found="$(awk '$1 == "odograph-app-files"' <<< "$output")"
     [ "$found" = "$expected" ] \
-        || step_fail "$step: the app image the restore would use is not the $release's"
+        || step_fail "$step: $subject is not the $release's"
     if [ -n "$published" ]; then
-        [ -n "$wanted" ] && [ "$resolved" = "$wanted" ] \
-            || step_fail "$step: the app image the restore would use is not the published $release image"
+        [ -n "$wanted" ] && [ "$COMPOSE_APP_IMAGE_ID" = "$wanted" ] \
+            || step_fail "$step: $subject is not the published $release image"
     fi
+}
+
+# A restore runs the app image and never builds it.
+prepare_app_image() {
+    local step="$1" dir="$2" release="$3" published
+    published="$(published_image "$dir")"
+    if [ -z "$published" ]; then
+        compose_dir "$dir" build app >/dev/null \
+            || step_fail "$step: could not build the $release app image before the restore"
+    fi
+    check_compose_app_image "$step" "$dir" "$release" "the app image the restore would use"
     step_pass "$step: the restore uses the $release app image${published:+, $published}"
+}
+
+# Fails unless the running app container was made from this side's image, the
+# one just built or the published one. Health and a login prove neither.
+assert_running_app_image() {
+    local step="$1" dir="$2" release="$3" published wanted id running
+    published="$(published_image "$dir")"
+    if [ -n "$published" ]; then
+        wanted="$(published_image_id "$published")" \
+            || step_fail "$step: could not read the identity of the published $release image"
+    else
+        check_compose_app_image "$step" "$dir" "$release" "the app image Compose would start"
+        wanted="$COMPOSE_APP_IMAGE_ID"
+    fi
+    id="$(app_containers -q)" || step_fail "$step: could not list the running app container"
+    [ -n "$id" ] && [ "$(wc -l <<< "$id")" -eq 1 ] \
+        || step_fail "$step: expected exactly one running app container"
+    running="$("$runtime" inspect --format '{{.Image}}' "$id")" \
+        || step_fail "$step: could not read the image of the running app"
+    [ -n "$wanted" ] && [ "$running" = "$wanted" ] \
+        || step_fail "$step: the running app uses image $running, not the $release's $wanted"
+    step_pass "$step: the running app uses the $release image"
 }
 
 db_query() {
@@ -1856,13 +1937,7 @@ assert_same_database_identity() {
 
 capture_db_image_identity() {
     local outfile="$2" container_id image_id
-    # Both Compose frontends label services; podman-compose ps has no service filter.
-    container_id="$($runtime ps -q --filter "label=com.docker.compose.project=$PROJECT" \
-        --filter label=com.docker.compose.service=db)" || return 1
-    if [ -z "$container_id" ] || [ "$(printf '%s\n' "$container_id" | wc -l | tr -d '[:space:]')" -ne 1 ]; then
-        echo "error: expected exactly one running db container for project '$PROJECT'" >&2
-        return 1
-    fi
+    container_id="$(db_container)" || return 1
     image_id="$($runtime inspect --format '{{.Image}}' "$container_id" | tr -d '[:space:]')" || return 1
     [ -n "$image_id" ] || {
         echo "error: no db image identity was returned for container '$container_id'" >&2
@@ -1960,6 +2035,7 @@ EOF
 
     start_base_app db app
     wait_for_healthz 240 || step_fail "step 1: base install did not become healthy at ${BASE_URL}/healthz"
+    assert_running_app_image "step 1" "$BASE_DIR" "base release"
     if [ -n "$DATABASE_IMAGE_MODE" ]; then
         capture_db_image_identity "$BASE_DIR" "$SCRATCH/base-db-before-image-change.txt" \
             || step_fail "step 1: could not capture the original base db image identity"
@@ -2123,6 +2199,7 @@ step6_post_restore_check() {
     # later candidate build (step 7) leaves behind.
     start_base_app app
     wait_for_healthz 120 || step_fail "step 6: restored app did not become healthy"
+    assert_running_app_image "step 6" "$BASE_DIR" "base release"
 
     login_local_admin "$ADMIN_EMAIL" "$ADMIN_PASSWORD" \
         || step_fail "step 6: local admin sign-in failed after restore"
@@ -2454,6 +2531,7 @@ step7_upgrade() {
         swap) step7_database_image_swap ;;
         *)
             compose_base stop app
+            remove_stopped_app
             # Some Compose frontends recreate the db container for the other
             # checkout, which has to happen before the lock is taken in it.
             compose_cand up -d db || step_fail "step 7: db did not start for the candidate"
@@ -2467,8 +2545,9 @@ step7_upgrade() {
     if [ "$IMAGE_ONLY" -eq 1 ]; then
         assert_image_only_install
     fi
-    start_candidate_app
+    start_candidate_app "step 7"
     wait_for_healthz 120 || step_fail "step 7: candidate app did not become healthy"
+    assert_running_app_image "step 7" "$CAND_DIR" "candidate"
 
     expected="$(candidate_versions)" \
         || step_fail "step 7: could not read the migrations the candidate knows"
@@ -2559,6 +2638,7 @@ step8_rollback() {
 
     start_base_app app
     wait_for_healthz 120 || step_fail "step 8: rolled-back base app did not become healthy"
+    assert_running_app_image "step 8" "$BASE_DIR" "base release"
     assert_sign_ins_refused "step 8" "after the second restore" before-backup between-restores after-upgrade
     if tracks_account_versions; then
         step_pass "step 8: the second restore gave every account another version and ended every earlier session"
@@ -2619,6 +2699,7 @@ step8_rollback() {
 step9_restore_into_candidate() {
     local expected v lock_key
     compose_base down
+    remove_stopped_app
     remove_stamp_volumes
     compose_cand up -d db || step_fail "step 9: db did not start for the fresh candidate install"
     wait_for_pg_ready "$CAND_DIR" 180 || step_fail "step 9: fresh candidate db did not become ready"
@@ -2632,8 +2713,9 @@ step9_restore_into_candidate() {
         || step_fail "step 9: could not read DETECTOR_ADVISORY_LOCK_KEY from the candidate app/db.py"
     hold_detector_lock "$lock_key" \
         || step_fail "step 9: could not hold the detector lock before the candidate starts"
-    start_candidate_app
+    start_candidate_app "step 9"
     wait_for_healthz 120 || step_fail "step 9: candidate app did not become healthy on the restored archive"
+    assert_running_app_image "step 9" "$CAND_DIR" "candidate"
     expected="$(candidate_versions)" \
         || step_fail "step 9: could not read the migrations the candidate knows"
     assert_ledger_is "step 9" "$CAND_DIR" "$expected" candidate

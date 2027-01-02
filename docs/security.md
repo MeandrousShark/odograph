@@ -36,7 +36,8 @@ nothing here defends against a hostile operator.
   are private to it, including from the administrator. Requests run as
   restricted database roles under row-level security enabled and forced on
   every account-owned table, and queries also filter by owner. Startup
-  refuses to serve if the role contract does not validate. See
+  refuses to serve if the role contract does not validate, and a running app
+  checks it again every hour. See
   [Database roles](configuration.md#account-ownership-and-database-roles).
 - **Rate limits.** Failed sign-in, API token and ingest attempts are limited
   per client address, in memory, so they do not stop an attacker spread over

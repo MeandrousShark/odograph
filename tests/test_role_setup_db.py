@@ -10,7 +10,7 @@ import pytest
 from psycopg import errors
 from psycopg.conninfo import make_conninfo
 
-from app import role_setup as roles
+from tests import p0_role_setup as roles
 from app.account_context import account_connection, control_connection
 from tests.test_account_context_db import (
     ACCOUNT_A, CONTROL_ROLE, RUNTIME_ROLE, TEST_DB, drop_fixture, expect_denied,

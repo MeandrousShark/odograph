@@ -288,6 +288,17 @@ case "${1-}" in
         ;;
     up)
         printf '%s\n' "${PWD##*/}" > "$FAKE_PROJECT_FILE"
+        # podman-compose 1.3.0 also starts the database with the app. It replaces
+        # one from another checkout, which Podman refuses while an app depends on it.
+        case "${0##*/} $original " in
+            "podman-compose "*|*" db "*)
+                if [ ! -f "$FAKE_DB_CONTAINER" ]; then
+                    printf 'db-of-%s\n' "$PWD" > "$FAKE_DB_CONTAINER"
+                elif [ "${0##*/}" = podman-compose ] && [ ! -f "$FAKE_APP_CONTAINER" ]; then
+                    printf 'db-of-%s\n' "$PWD" > "$FAKE_DB_CONTAINER"
+                fi
+                ;;
+        esac
         case " $original " in
             *" db "*)
                 if [ -n "${FAKE_DB_EVENTS:-}" ]; then
@@ -312,6 +323,17 @@ case "${1-}" in
                 esac
                 printf '%s\n' "$side" > "$FAKE_ACTIVE_APP"
                 case " $original " in *" --build "*) build_app_image ;; esac
+                # As Docker Compose does, an existing container starts again with
+                # the image it was made from.
+                if [ ! -f "$FAKE_APP_CONTAINER" ]; then
+                    if [ -n "$published" ]; then
+                        sed -n "s/^ *image: '\(.*\)'$/\1/p" "$published" > "$FAKE_APP_CONTAINER"
+                    else
+                        cat "$FAKE_APP_IMAGE" > "$FAKE_APP_CONTAINER"
+                    fi
+                fi
+                : > "$FAKE_APP_CONTAINER.running"
+                case "$PWD:${FAKE_APP_FAULT:-}" in */cand/*:database-replaced) echo new-db > "$FAKE_DB_CONTAINER" ;; esac
                 if [ -n "${FAKE_INSTALL_CAPTURE:-}" ]; then
                     cat compose.yaml .env > "$FAKE_INSTALL_CAPTURE-$side"
                 fi
@@ -330,13 +352,24 @@ case "${1-}" in
         esac
         exit "${FAKE_UP_EXIT:-42}"
         ;;
-    down|stop|start)
+    down)
+        rm -f "$FAKE_APP_CONTAINER" "$FAKE_APP_CONTAINER.running" "$FAKE_DB_CONTAINER"
+        ;;
+    stop)
+        rm -f "$FAKE_APP_CONTAINER.running"
+        ;;
+    start)
+        : > "$FAKE_APP_CONTAINER.running"
         ;;
     run)
         case "$original" in *" run --name ${COMPOSE_PROJECT_NAME}-image-check --no-deps -T app python -c "*odograph-app-files*)
             image="$PWD"
             [ -n "$published" ] || image="$(cat "$FAKE_APP_IMAGE")"
-            sed -n "s/^ *image: '\(.*\)'$/\1/p" ${published:+"$published"} /dev/null > "$FAKE_CHECKED_IMAGE"
+            if [ -n "$published" ]; then
+                sed -n "s/^ *image: '\(.*\)'$/\1/p" "$published" > "$FAKE_CHECKED_IMAGE"
+            else
+                printf '%s\n' "$image" > "$FAKE_CHECKED_IMAGE"
+            fi
             cd "$image" && exec python3 -c "${!#}"
         ;; esac
         [ "$original" = "${original%% run *} run --rm --no-deps -T app python - QA-IPHONE test" ] || exit 95
@@ -549,14 +582,32 @@ esac
 
 _RUNTIME_PREFLIGHT = r"""
 if [ "${1-}" = ps ]; then
+    case "$*" in
+        *label=com.docker.compose.oneoff=True)
+            [ "${FAKE_APP_FAULT:-}" != one-off ] || echo one-off-container; exit 0 ;;
+        *label=com.docker.compose.service=app)
+            [ "${FAKE_APP_FAULT:-}" != one-off ] || echo one-off-container ;;
+    esac
+    case "$*" in
+        "ps -q "*label=com.docker.compose.service=app)
+            [ ! -f "$FAKE_APP_CONTAINER.running" ] || echo app-container; exit 0 ;;
+        "ps -aq "*label=com.docker.compose.service=app)
+            [ ! -f "$FAKE_APP_CONTAINER" ] || echo app-container; exit 0 ;;
+    esac
     case "$*" in *label=com.docker.compose.service=db*) ;; *) exit 98;; esac
-    printf '%s\n' db-container
+    cat "$FAKE_DB_CONTAINER"
     exit 0
 fi
 # A container and an image both answer with the identity of the image's name.
 case "$*" in
     "inspect --format {{.Image}} "*-image-check) echo "${FAKE_RESOLVED_IMAGE:-id of $(cat "$FAKE_CHECKED_IMAGE")}"; exit 0 ;;
     "image inspect --format {{.Id}} "*) echo "id of ${!#}"; exit 0 ;;
+    "inspect --format {{.Image}} app-container") echo "id of $(cat "$FAKE_APP_CONTAINER")"; exit 0 ;;
+    "rm app-container")
+        [ ! -f "$FAKE_APP_CONTAINER.running" ] || exit 2
+        [ "${FAKE_APP_FAULT:-}" != rm-refused ] || exit 2
+        [ "${FAKE_APP_FAULT:-}" = container-stays ] || rm -f "$FAKE_APP_CONTAINER"
+        exit 0 ;;
     "rm -f "*-image-check) exit 0 ;;
 esac
 if [ "${1-}" = volume ] && [ "${FAKE_VOLUME_FAILURE:-}" = 1 ] && [ -f "$FAKE_DB_EVENTS" ]; then
@@ -800,6 +851,8 @@ def _run(
         "FAKE_SIGNUP_EMAIL": str(tmp_path / "signup-email"),
         "FAKE_VERSION_READS": str(tmp_path / "version-reads"),
         "FAKE_APP_IMAGE": str(tmp_path / "app-image"),
+        "FAKE_DB_CONTAINER": str(tmp_path / "db-container"),
+        "FAKE_APP_CONTAINER": str(tmp_path / "app-container"),
         "FAKE_CHECKED_IMAGE": str(tmp_path / "checked-image"),
         "FAKE_SPENT_TOKENS": str(tmp_path / "spent-tokens"),
         "FAKE_ISSUANCE_SCRIPT": str(tmp_path / "issuance.py"),
@@ -2303,6 +2356,70 @@ def test_drill_fails_when_a_restore_would_run_the_other_app_image(tmp_path, fail
     assert len(restores) == {"candidate": 3, "rollback": 4}[failed]
 
 
+_PUBLISHED = {
+    "source": [],
+    "published": ["--base-image", "registry.example.test/odograph@sha256:" + "a" * 64,
+                  "--candidate-image", "registry.example.test/odograph@sha256:" + "b" * 64],
+}
+
+
+@pytest.mark.parametrize("images", _PUBLISHED)
+@pytest.mark.parametrize("frontend", ["docker", "podman"])
+def test_every_switch_of_the_app_removes_the_old_container_and_checks_the_new_one(tmp_path, frontend, images):
+    repo, base_ref, candidate_ref = _install_repo(tmp_path, modern_auth=True)
+    result, log, _, _ = _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref, *_PUBLISHED[images]], tmp_path,
+        frontend=frontend, fail_up=False, modern_auth=True)
+
+    assert result.returncode == 0, result.stderr
+    for step, release in ((1, "base release"), (6, "base release"), (7, "candidate"),
+                          (8, "base release"), (9, "candidate")):
+        assert f"[PASS] step {step}: the running app uses the {release} image" in result.stdout
+    lines = log.read_text().splitlines()
+    # Everywhere else the whole project was taken down before.
+    [removed] = [i for i, line in enumerate(lines) if line == f"runtime|{frontend}|rm app-container"]
+    # Before the candidate's database, which its removal can let Compose replace.
+    database, *_, app = [line for line in lines[removed:] if line.startswith("compose|") and " up " in line][:2]
+    assert "/cand/" in database and database.endswith(" up -d db")
+    assert "/cand/" in app and app.endswith("--no-deps app")
+    assert not any("--force-recreate" in line for line in lines)
+
+
+def test_drill_fails_when_the_candidate_app_start_replaces_the_database(tmp_path):
+    repo, base_ref, candidate_ref = _install_repo(tmp_path, modern_auth=True)
+    result, _, _, _ = _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref], tmp_path,
+        fail_up=False, modern_auth=True, extra_env={"FAKE_APP_FAULT": "database-replaced"})
+
+    assert result.returncode != 0
+    assert "[FAIL] step 7: starting the candidate app replaced the database container" in result.stderr
+
+
+def test_drill_leaves_one_off_app_containers_alone(tmp_path):
+    repo, base_ref, candidate_ref = _install_repo(tmp_path, modern_auth=True)
+    result, log, _, _ = _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref], tmp_path,
+        fail_up=False, modern_auth=True, extra_env={"FAKE_APP_FAULT": "one-off"})
+
+    assert result.returncode == 0, result.stderr
+    assert "rm one-off-container" not in log.read_text()
+
+
+@pytest.mark.parametrize("images", _PUBLISHED)
+@pytest.mark.parametrize(("fault", "message"), [
+    ("container-stays", "step 7: the running app uses image id of "),
+    ("rm-refused", "could not remove the stopped app container"),
+])
+def test_drill_fails_when_the_base_app_would_run_as_the_candidate(tmp_path, images, fault, message):
+    repo, base_ref, candidate_ref = _install_repo(tmp_path, modern_auth=True)
+    result, _, _, _ = _run(
+        repo, ["--base", base_ref, "--candidate", candidate_ref, *_PUBLISHED[images]], tmp_path,
+        fail_up=False, modern_auth=True, extra_env={"FAKE_APP_FAULT": fault})
+
+    assert result.returncode != 0
+    assert f"[FAIL] {message}" in result.stderr
+
+
 _BASE_WITH_GAP = " ".join(map(str, [*range(1, 53), 54]))
 
 
@@ -2755,7 +2872,7 @@ def test_step_7a_applies_the_rate_correction_in_both_branches(
         "verify_detector_reprocess() { :; }; verify_defaulted_additions() { :; }; wait_for_pg_ready() { :; }\n"
         "detector_lock_key_of() { echo 1; }; hold_detector_lock() { :; }; detector_lock_is_held() { :; }\n"
         "release_detector_lock() { :; }; replay_detector() { :; }; assert_seeded_edits() { :; }\n"
-        "start_candidate_app() { :; }; step7_sign_ins() { :; }; assert_replay_covered() { :; }\n"
+        "remove_stopped_app() { :; }; start_candidate_app() { :; }; assert_running_app_image() { :; }; step7_sign_ins() { :; }; assert_replay_covered() { :; }\n"
         'capture_manifest() { cp "$SCRATCH/candidate-rows.txt" "$2"; }\n'
         f"{step_7a}}}\nstep7_upgrade",
     )

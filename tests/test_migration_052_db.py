@@ -12,11 +12,11 @@ import app.db as db_module
 from app.account_context import AccountPool, AccountPrincipal
 from app.accounts import create_admin
 from app.application_roles import prepare_application_roles
-from app.db import MIGRATIONS_DIR, make_pool, run_migrations
+from app.db import MIGRATIONS_DIR, make_pool
 from app.invitations import issue_invitation, redeem_invitation
 from app.portable import importer
 from app.portable.normalize import normalize_bundle
-from conftest import drop_and_recreate_schema, provisioned_role_pools
+from conftest import run_migrations, drop_and_recreate_schema, provisioned_role_pools
 from tests.historical_schema import prepare_historical_roles, run_historical_migrations
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")

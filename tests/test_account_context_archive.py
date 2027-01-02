@@ -28,7 +28,7 @@ from app.account_context import (
     account_connection,
     control_connection,
 )
-from app.role_setup import (
+from tests.p0_role_setup import (
     ALL_ROLES,
     BOOTSTRAP_ROLE,
     FIXTURE_SCHEMA,

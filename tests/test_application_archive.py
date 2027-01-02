@@ -11,11 +11,10 @@ from psycopg import sql
 
 from app.account_context import AccountPool, AccountPrincipal
 from app.application_roles import (
-    OWNED_TABLES, PROTECTED_TABLES, RESTORE_AUTH_VERSION_STEP, TABLES, _policy_contract, application_role_pools,
-    finalize_application_restore,
-    prepare_application_restore,
+    OWNED_TABLES, RESTORE_AUTH_VERSION_STEP, TABLES, application_role_pools, contract_entries,
+    finalize_application_restore, prepare_application_restore, prepare_application_roles,
 )
-from app.db import make_pool, run_migrations
+from app.db import make_pool
 from app.portable.export import _fetch_export_trips
 from test_account_context_archive import (
     DB_OWNER, DB_OWNER_PASSWORD, _Clusters, _assert_pg16_clients,
@@ -54,7 +53,7 @@ async def _seed(database_url):
     pool = make_pool(database_url)
     await pool.open(wait=True)
     try:
-        await run_migrations(pool)
+        await prepare_application_roles(database_url)
         async with application_role_pools(database_url) as roles:
             async with roles.control.connection() as conn:
                 first = await create_admin(conn, "a@example.invalid", "synthetic-hash")
@@ -185,8 +184,10 @@ def test_application_archive_preserves_rows_credentials_sequences_and_restricted
                 "enhancement_limit_bytes=1 WHERE account_id=73")
         before = _snapshot(source.database_url)
         security_before = _row_security(source.database_url)
-        assert [row[0] for row in security_before[0] if row[1:] == (True, True)] == sorted(OWNED_TABLES + PROTECTED_TABLES)
-        assert {row[:2] for row in security_before[1]} == set(_policy_contract())
+        assert [row[0] for row in security_before[0] if row[1:] == (True, True)] == sorted(
+            table for table, entry in contract_entries().items() if entry.policies is not None)
+        assert {row[:2] for row in security_before[1]} == {
+            (table, name) for table, entry in contract_entries().items() for name in entry.policies or ()}
         archive = tmp_path / "application.dump"
         result = _dump_archive(source, user=DB_OWNER, password=DB_OWNER_PASSWORD, archive=archive)
         assert result.returncode == 0, result.stderr.decode(errors="replace")

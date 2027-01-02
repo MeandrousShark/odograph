@@ -11,8 +11,8 @@ import os
 
 import pytest
 
-from app.db import known_migrations, make_pool, run_migrations
-from conftest import drop_and_recreate_schema
+from app.db import known_migrations, make_pool
+from conftest import run_migrations, drop_and_recreate_schema
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
 pytestmark = [

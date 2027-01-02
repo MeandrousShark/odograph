@@ -24,9 +24,9 @@ import app.reprocess_detector as reprocess_detector
 import app.resnap as resnap
 from app.db import (
     MIGRATIONS_DIR, SCHEMA_FLOOR, SchemaDamagedError, SchemaTooNewError, SchemaTooOldError,
-    SchemaUnversionedError, known_migrations, make_pool, newest_migration_version, run_migrations,
+    SchemaUnversionedError, known_migrations, make_pool, newest_migration_version,
 )
-from conftest import reset_db
+from conftest import run_migrations, reset_db
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(not TEST_DB, reason="requires disposable PostGIS")
@@ -38,7 +38,7 @@ MARKER_TABLE = "schema_ceiling_marker"
 # the versions the refused database still records.
 REFUSED = {
     "newer": (f"INSERT INTO schema_migrations (version) VALUES ({NEWEST + 1})",
-              SchemaTooNewError(NEWEST + 1, NEWEST), [*range(1, NEWEST + 1), NEWEST + 1]),
+              SchemaTooNewError(NEWEST + 1, NEWEST), [*sorted(known_migrations()), NEWEST + 1]),
     "too-old": (f"DELETE FROM schema_migrations WHERE version >= {SCHEMA_FLOOR}",
                 SchemaTooOldError(SCHEMA_FLOOR - 1), [*range(1, SCHEMA_FLOOR)]),
     "damaged": ("DELETE FROM schema_migrations WHERE version = 30",
@@ -197,6 +197,9 @@ def test_startup_refuses_before_the_role_contract(monkeypatch):
                  "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET"):
         monkeypatch.delenv(name, raising=False)
 
+    async def role_step_reached(conn):
+        raise AssertionError("startup reached the role contract")
+
     def role_pools_reached(*args, **kwargs):
         raise AssertionError("startup reached the role contract")
 
@@ -204,7 +207,8 @@ def test_startup_refuses_before_the_role_contract(monkeypatch):
         # A newer release's new table would fail the role contract with an
         # unrelated relation-set error if startup reached it.
         app = create_app(Config.from_env())
-        monkeypatch.setattr(main_module, "application_role_pools", role_pools_reached)
+        monkeypatch.setattr(main_module, "open_role_pools", role_pools_reached)
+        monkeypatch.setattr(application_roles, "_has_role_state", role_step_reached)
         for statement, error, _ in REFUSED.values():
             async with pool.connection() as conn:
                 await conn.execute(statement)

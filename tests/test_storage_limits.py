@@ -3,7 +3,7 @@ from decimal import Decimal
 
 import pytest
 
-from app.application_roles import MIGRATIONS_DIR
+from app.db import MIGRATIONS_DIR
 from app.storage_limits import (
     GIB,
     LOCK_TIMEOUT_S,
