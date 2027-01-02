@@ -198,6 +198,14 @@ def set_review_count(response: Response, review_count: int | None) -> Response:
     return response
 
 
+def single_line_value(stored: str | None) -> str:
+    """What a browser posts back for a stored text value nobody edited in a
+    single-line input, which drops line breaks and keeps every other
+    character, surrounding spaces included.
+    """
+    return (stored or "").replace("\r", "").replace("\n", "")
+
+
 def _poke_snap_worker(request: Request) -> None:
     """Wake snapping only after a direct UI reprocess has committed.
 

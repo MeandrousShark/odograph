@@ -247,6 +247,9 @@ class SecurityMailAdmission:
     async def drain(self) -> None:
         while self._tasks:
             await asyncio.gather(*tuple(self._tasks), return_exceptions=True)
+            # gather can return at once when every task is finished. Their done
+            # callbacks, which empty the set, still need a turn of the loop.
+            await asyncio.sleep(0)
 
 
 def reset_message(mailer: Mailer, link_base: str, token: str):

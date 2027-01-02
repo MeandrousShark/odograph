@@ -69,6 +69,7 @@ from app.ui._common import (
     normalize_trip_label,
     parse_date_range,
     set_review_count,
+    single_line_value,
 )
 from app.ui.manual import (
     MANUAL_ROUTE_UNAVAILABLE_NOTICE,
@@ -142,7 +143,7 @@ async def _fetch_trip_card_context(
 
 def _trip_edit_values(trip: dict, tz: ZoneInfo) -> dict[str, str]:
     """The edit form's field values for a stored trip. A save compares the
-    submitted times and distance with these to tell what was edited."""
+    submitted text, times and distance with these to tell what was edited."""
     started_at = trip["started_at"].astimezone(tz)
     ended_at = trip["ended_at"].astimezone(tz)
     return {
@@ -158,6 +159,10 @@ def _trip_edit_values(trip: dict, tz: ZoneInfo) -> dict[str, str]:
         "start_label": trip.get("start_label") or "",
         "end_label": trip.get("end_label") or "",
     }
+
+
+def _unified_line_breaks(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 async def _submitted_label_fields(
@@ -924,7 +929,7 @@ def register(router: APIRouter) -> None:
             # update service; only the form's own text parsing happens here.
             field_errors: dict[str, str] = {}
             changes: dict[str, object] = {
-                "category": category, "exclusion": exclusion, "purpose": purpose, "notes": notes,
+                "category": category, "exclusion": exclusion,
             }
             try:
                 changes["vehicle_id"] = int(vehicle_id) if vehicle_id else None
@@ -936,6 +941,16 @@ def register(router: APIRouter) -> None:
                     async with conn.transaction():
                         stored = await lock_trip(conn, trip_id)
                         manual = stored["source"] == "manual"
+                        tz = request.state.config.display_tz
+                        shown = _trip_edit_values(stored, tz)
+                        # Stored text can hold spaces and line breaks that a
+                        # save would trim (an import keeps text as supplied),
+                        # so an unedited value is left out. A textarea posts
+                        # CRLF or LF, depending on who submits the form.
+                        if purpose != single_line_value(shown["purpose"]):
+                            changes["purpose"] = purpose
+                        if _unified_line_breaks(notes) != _unified_line_breaks(shown["notes"]):
+                            changes["notes"] = notes
                         # A label field this request never submitted (None
                         # from `_submitted_label_fields`) stays out of the
                         # changes, so the stored label is left alone. A
@@ -952,8 +967,6 @@ def register(router: APIRouter) -> None:
                             # The form shows minutes and tenths of a mile, so
                             # writing back an unedited value would lose
                             # precision. The date and both times are one value.
-                            tz = request.state.config.display_tz
-                            shown = _trip_edit_values(stored, tz)
                             if any(values[name] != shown[name]
                                    for name in ("date", "start_time", "end_time")):
                                 try:
